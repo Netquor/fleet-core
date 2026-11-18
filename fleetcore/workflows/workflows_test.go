@@ -13,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	docmongo "github.com/micromdm/nanomdm/docstore/mongo"
 	"github.com/micromdm/nanomdm/fleetcore/admin"
 	"github.com/micromdm/nanomdm/fleetcore/blueprints"
 	"github.com/micromdm/nanomdm/fleetcore/seal"
 	"github.com/micromdm/nanomdm/fleetcore/vault"
+	"github.com/micromdm/nanomdm/fleetcore/vault/docstorage"
 	"github.com/micromdm/nanomdm/mdm"
 	"github.com/micromdm/plist"
 	"github.com/smallstep/pkcs7"
@@ -82,10 +84,15 @@ func setup(t *testing.T) *env {
 	}
 	ring, _ := seal.NewKeyring(bytes.Repeat([]byte{8}, 32))
 	sealer := ring.For("acme")
-	v, err := vault.NewStore(ctx, db, "acme")
+	be, err := docmongo.New(ctx, db, docstorage.Specs())
 	if err != nil {
 		t.Fatal(err)
 	}
+	vrepo, err := docstorage.New(be, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := vault.NewStore(vrepo)
 	v.Sealer = sealer
 	enq := &rec{}
 	s, err := New(ctx, db, "acme", st, enq, v, nil)

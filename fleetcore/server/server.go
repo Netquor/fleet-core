@@ -22,6 +22,8 @@ import (
 	nanoapi "github.com/micromdm/nanomdm/api"
 	"github.com/micromdm/nanomdm/certverify"
 	"github.com/micromdm/nanomdm/cryptoutil"
+	"github.com/micromdm/nanomdm/docstore"
+	docmongo "github.com/micromdm/nanomdm/docstore/mongo"
 	"github.com/micromdm/nanomdm/fleetcore/acme"
 	"github.com/micromdm/nanomdm/fleetcore/admin"
 	"github.com/micromdm/nanomdm/fleetcore/applicability"
@@ -39,6 +41,7 @@ import (
 	"github.com/micromdm/nanomdm/fleetcore/seal"
 	"github.com/micromdm/nanomdm/fleetcore/userauth"
 	"github.com/micromdm/nanomdm/fleetcore/vault"
+	"github.com/micromdm/nanomdm/fleetcore/vault/docstorage"
 	"github.com/micromdm/nanomdm/fleetcore/vpp"
 	"github.com/micromdm/nanomdm/fleetcore/workflows"
 	httpapi "github.com/micromdm/nanomdm/http/api"
@@ -88,6 +91,9 @@ type Config struct {
 	// PKIDB and PKITenant: where the CA lives (MongoDB). Tenant empty: the database is one tenant's.
 	PKIDB     *mongo.Database
 	PKITenant string
+	// Docs is the document backend (docstore) that packages ported to the generic document port store into: today the vault. The composition root chooses it by configuration (FLEETCORE_STORE).
+	// Nil: MongoDB, in PKIDB, with the collections prefixed "docs_"; secrets and the audit trail that earlier versions kept in vault_secrets and vault_audit are copied over once at start.
+	Docs docstore.Backend
 	// CAPass encrypts the CA's private key at rest; empty stores it unencrypted (development only).
 	CAPass string
 	CA     pki.CAOptions
@@ -364,10 +370,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.Metrics != nil {
 		engine.Observe = cfg.Metrics.Reconciled
 	}
-	vaultStore, err := vault.NewStore(ctx, cfg.PKIDB, cfg.PKITenant)
+	vaultRepo, err := openVaultRepo(ctx, cfg, logger)
 	if err != nil {
 		return nil, fmt.Errorf("vault: %w", err)
 	}
+	vaultStore := vault.NewStore(vaultRepo)
 	if sealer != nil {
 		vaultStore.Sealer = sealer
 	}
@@ -835,4 +842,36 @@ func (s *Server) Rekey(ctx context.Context) (map[string]int, error) {
 		}
 	}
 	return out, nil
+}
+
+// DocsPrefix is the collection prefix of the document backend that the server makes itself on MongoDB.
+const DocsPrefix = "docs_"
+
+// openVaultRepo builds the vault's repository over the configured document backend. With none configured it uses MongoDB (the PKIDB database) and brings the vault of earlier versions along.
+func openVaultRepo(ctx context.Context, cfg Config, logger log.Logger) (*docstorage.Repo, error) {
+	be, legacy := cfg.Docs, false
+	if be == nil {
+		var err error
+		if be, err = docmongo.New(ctx, cfg.PKIDB, docstorage.Specs(), docmongo.WithPrefix(DocsPrefix)); err != nil {
+			return nil, err
+		}
+		legacy = true
+	}
+	repo, err := docstorage.New(be, cfg.PKITenant)
+	if err != nil {
+		return nil, err
+	}
+	if legacy {
+		secrets, audits, err := repo.ImportLegacyMongo(ctx, cfg.PKIDB, cfg.PKITenant)
+		if err != nil {
+			return nil, fmt.Errorf("import the earlier vault: %w", err)
+		}
+		if secrets+audits > 0 {
+			logger.Info("msg", "vault: copied the earlier collections into the document store", "secrets", secrets, "audit_entries", audits)
+		}
+		if n := repo.LegacySkipped(); n > 0 {
+			logger.Info("msg", "vault: skipped earlier secret rows that carry no version", "skipped", n)
+		}
+	}
+	return repo, nil
 }

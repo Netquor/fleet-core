@@ -33,6 +33,8 @@ Every option is a flag or an environment variable.
 | `FLEETCORE_URL` | `-url` | public address devices use (required) |
 | `FLEETCORE_MONGO_URI` | `-mongo` | MongoDB connection string |
 | `FLEETCORE_DB` | `-db` | database name (default `fleetcore`) |
+| `FLEETCORE_STORE` | `-store` | database for the features stored through the document port: `mongo` (default) or `postgres`. Today that is the vault; everything else stays on MongoDB. See [storage-backends](storage-backends.md) |
+| `FLEETCORE_PG_URL` | `-pg-url` | PostgreSQL connection URL, required with `-store=postgres` (for example `postgres://user:pass@host:5432/fleetcore`) |
 | `FLEETCORE_TENANT` | `-tenant` | tenant id, when tenants share a database; empty when the database belongs to one tenant |
 | `FLEETCORE_TOPIC` | `-topic` | the push certificate's topic |
 | `FLEETCORE_ORG` | `-org` | organization name on the CA and the profile |

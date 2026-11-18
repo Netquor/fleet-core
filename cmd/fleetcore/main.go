@@ -88,6 +88,8 @@ func main() {
 		acmeEnroll     = flag.Bool("acme-for-enrollment", os.Getenv("FLEETCORE_ACME_FOR_ENROLLMENT") != "", "enrollment profiles ask for the identity by ACME instead of SCEP (iOS 16, macOS 13.1 or later)")
 		acmeOpen       = flag.Bool("acme-allow-unassigned", os.Getenv("FLEETCORE_ACME_ALLOW_UNASSIGNED") != "", "any genuine Apple device may get a certificate, not only those assigned by Apple Business Manager")
 		mongoCA        = flag.String("mongo-ca", env("FLEETCORE_MONGO_CA", ""), "CA certificate that signed the MongoDB servers' certificates")
+		storeKind      = flag.String("store", env("FLEETCORE_STORE", "mongo"), "database that holds the features stored through the document port (today: the vault): mongo or postgres. Everything else stays on MongoDB")
+		pgURL          = flag.String("pg-url", env("FLEETCORE_PG_URL", ""), "PostgreSQL connection URL, when -store=postgres")
 		dbName         = flag.String("db", env("FLEETCORE_DB", "fleetcore"), "database name")
 		tenant         = flag.String("tenant", env("FLEETCORE_TENANT", ""), "tenant id (shared-collections mode); empty: the database belongs to one tenant")
 		caPass         = flag.String("ca-pass", env("FLEETCORE_CA_PASS", ""), "passphrase that encrypts the CA key at rest")
@@ -115,6 +117,17 @@ func main() {
 		fmt.Fprintln(os.Stderr, "fleetcore: -url (or FLEETCORE_URL) is required")
 		os.Exit(2)
 	}
+	switch *storeKind {
+	case "mongo":
+	case "postgres":
+		if *pgURL == "" {
+			fmt.Fprintln(os.Stderr, "fleetcore: -store=postgres needs -pg-url (or FLEETCORE_PG_URL)")
+			os.Exit(2)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "fleetcore: -store must be mongo or postgres, not %q\n", *storeKind)
+		os.Exit(2)
+	}
 	logger := stdlogfmt.New(stdlogfmt.WithDebugFlag(*debug))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -137,6 +150,11 @@ func main() {
 		fatal(logger, err)
 	}
 	defer mc.Disconnect(context.Background())
+	docs, closeDocs, err := openDocs(ctx, *storeKind, *pgURL)
+	if err != nil {
+		fatal(logger, err)
+	}
+	defer closeDocs()
 	opts := []mongodb.Option{mongodb.WithClient(mc), mongodb.WithDatabase(*dbName)}
 	if sealer != nil {
 		opts = append(opts, mongodb.WithSealer(sealer))
@@ -181,6 +199,9 @@ func main() {
 	}
 	if *relayHook != "" {
 		relaySinks = append(relaySinks, relay.Sink{Name: "webhook", Out: &relay.Webhook{URL: *relayHook, Secret: []byte(*relaySec)}, Types: relayTypes})
+	}
+	if *storeKind == "postgres" && (len(relaySinks) > 0 || *metricsOn) {
+		logger.Info("msg", "-store=postgres: the event relay's vault.access events and the vault gauges in /metrics read MongoDB and stay empty for vault data stored in Postgres")
 	}
 	var migrateCAs []byte
 	if *migrateCA != "" {
@@ -232,7 +253,7 @@ func main() {
 		byodCfg = &server.BYODConfig{Auth: &byod.OIDC{Issuer: *byodIssuer, JWKSURL: *byodJWKS, Audience: *byodAud, Claim: *byodClaim}, LoginURL: *byodLogin}
 	}
 	srv, err := server.New(ctx, server.Config{
-		BaseURL: *base, Organization: *org, Topic: *topic, Storage: store, PKIDB: mc.Database(*dbName), PKITenant: *tenant,
+		BaseURL: *base, Organization: *org, Topic: *topic, Storage: store, PKIDB: mc.Database(*dbName), PKITenant: *tenant, Docs: docs,
 		CAPass: *caPass, CertSource: server.CertSource(*source), CertHeader: *header, APIKey: *apiKey, Logger: logger, Debug: *debug, Version: version, NoFeeds: *noFeeds, Sealer: sealer, AdminCA: adminPool, BYOD: byodCfg, MAIDDEPName: *maidDEP, ACME: acmeCfg, UserAuth: uaCfg, Migration: *migration, MigrateCAs: migrateCAs,
 		APIKeys: namedKeys, Metrics: metricSet, MetricsToken: *metricsToken, RelaySinks: relaySinks, EventsAllowPrivate: *eventsPrivate, EnrollAuthorize: enrollAuthorizer(*enrollSec, *enrollURL, *enrollOpen), SeparateCheckin: *sepCheckin, SCEPValidityDays: *scepDays, ChallengeTTL: *challengeT, AllowRetroactive: *retroactiv, WebhookURL: *webhookURL, WebhookHMACKey: *webhookKey,
 	})

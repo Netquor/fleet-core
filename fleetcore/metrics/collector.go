@@ -439,19 +439,20 @@ func vppC(ctx context.Context, g *gatherer) error {
 }
 
 func vaultC(ctx context.Context, g *gatherer) error {
-	rows, err := g.d.group(ctx, "vault_secrets", bson.D{}, "kind")
+	// The vault lives in the document store (see vault/docstorage): collections prefixed docs_, the body under doc, times as dates under k. With the vault on Postgres these read zero: the gauges follow MongoDB only.
+	rows, err := g.d.group(ctx, "docs_vault_secrets", bson.D{}, "doc.kind")
 	if err != nil {
 		return err
 	}
 	for _, r := range rows {
-		g.gauge("vault_secrets", "Stored device secrets by kind (versions included).", num(r), []string{"kind"}, or(lab(r, "kind"), "unknown"))
+		g.gauge("vault_secrets", "Stored device secrets by kind (versions included).", num(r), []string{"kind"}, or(lab(r, "doc_kind"), "unknown"))
 	}
-	audit, err := g.d.group(ctx, "vault_audit", bson.D{{Key: "at", Value: bson.D{{Key: "$gte", Value: g.d.now().Add(-24 * time.Hour)}}}}, "action")
+	audit, err := g.d.group(ctx, "docs_vault_audit", bson.D{{Key: "k.at", Value: bson.D{{Key: "$gte", Value: g.d.now().Add(-24 * time.Hour)}}}}, "doc.action")
 	if err != nil {
 		return err
 	}
 	for _, r := range audit {
-		g.gauge("vault_access_24h", "Vault accesses in the last 24 hours by action (store, reveal...).", num(r), []string{"action"}, or(lab(r, "action"), "unknown"))
+		g.gauge("vault_access_24h", "Vault accesses in the last 24 hours by action (store, reveal...).", num(r), []string{"action"}, or(lab(r, "doc_action"), "unknown"))
 	}
 	return nil
 }

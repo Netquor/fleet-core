@@ -8,14 +8,10 @@ import (
 	"errors"
 	"math/big"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/micromdm/nanomdm/fleetcore/seal"
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 // Kinds of secret.
@@ -29,80 +25,46 @@ const (
 
 // Meta describes a stored secret without revealing it.
 type Meta struct {
-	Device    string    `bson:"device" json:"device"`
-	Kind      string    `bson:"kind" json:"kind"`
-	Version   int       `bson:"version" json:"version"`
-	Current   bool      `bson:"current" json:"current"`
-	CreatedAt time.Time `bson:"created_at" json:"created_at"`
-	CreatedBy string    `bson:"created_by" json:"created_by"`
+	Device    string    `json:"device"`
+	Kind      string    `json:"kind"`
+	Version   int       `json:"version"`
+	Current   bool      `json:"current"`
+	CreatedAt time.Time `json:"created_at"`
+	CreatedBy string    `json:"created_by"`
 }
 
 // Access is one entry of the audit trail.
 type Access struct {
-	Device string    `bson:"device" json:"device"`
-	Kind   string    `bson:"kind" json:"kind"`
-	Action string    `bson:"action" json:"action"` // stored, revealed
-	Who    string    `bson:"who" json:"who"`
-	Reason string    `bson:"reason,omitempty" json:"reason,omitempty"`
-	At     time.Time `bson:"at" json:"at"`
+	Device string    `json:"device"`
+	Kind   string    `json:"kind"`
+	Action string    `json:"action"` // stored, revealed
+	Who    string    `json:"who"`
+	Reason string    `json:"reason,omitempty"`
+	At     time.Time `json:"at"`
 }
 
-// Store keeps the secrets and the audit trail in MongoDB. With a tenant, tenants share the collections.
+// Store keeps the secrets and the audit trail. Sealing happens here, above the storage: the repository only ever holds sealed values.
+// The repository is bound to one tenant when it is made, so nothing here names a tenant.
 type Store struct {
-	db     *mongo.Database
-	tid    string
+	repo   Repository
 	Sealer seal.Interface
 	Now    func() time.Time
 }
 
-// NewStore returns the store and makes its indexes. tenant may be empty.
-func NewStore(ctx context.Context, db *mongo.Database, tenant string) (*Store, error) {
-	s := &Store{db: db, tid: tenant}
-	lead := func(k bson.D) bson.D {
-		if tenant == "" {
-			return k
-		}
-		return append(bson.D{{Key: "t", Value: 1}}, k...)
-	}
-	if _, err := db.Collection("vault_secrets").Indexes().CreateOne(ctx, mongo.IndexModel{Keys: lead(bson.D{{Key: "device", Value: 1}, {Key: "kind", Value: 1}, {Key: "version", Value: -1}}), Options: options.Index().SetUnique(true)}); err != nil {
-		return nil, err
-	}
-	if _, err := db.Collection("vault_audit").Indexes().CreateOne(ctx, mongo.IndexModel{Keys: lead(bson.D{{Key: "device", Value: 1}, {Key: "at", Value: -1}})}); err != nil {
-		return nil, err
-	}
-	return s, nil
-}
+// NewStore returns a store over a repository (see vault/docstorage for the one built on the document port).
+func NewStore(repo Repository) *Store { return &Store{repo: repo} }
 
 func (s *Store) now() time.Time {
 	if s.Now != nil {
-		return s.Now()
+		return s.Now().UTC()
 	}
 	return time.Now().UTC()
 }
 
-func (s *Store) key(parts ...string) string {
-	k := strings.Join(parts, "\x1f")
-	if s.tid == "" {
-		return k
-	}
-	return s.tid + "\x1f" + k
-}
-
-func (s *Store) scope(f bson.D) bson.D {
-	if s.tid == "" {
-		return f
-	}
-	return append(bson.D{{Key: "t", Value: s.tid}}, f...)
-}
-
-func (s *Store) stamp(d bson.D) bson.D {
-	if s.tid == "" {
-		return d
-	}
-	return append(bson.D{{Key: "t", Value: s.tid}}, d...)
-}
-
 func purpose(kind string) string { return "vault." + kind }
+
+// maxPutAttempts bounds the retries when another writer takes the version number first.
+const maxPutAttempts = 8
 
 // Put stores a new version of a secret and makes it the current one. by says who or what stored it.
 func (s *Store) Put(ctx context.Context, device, kind, value, by string) (int, error) {
@@ -110,49 +72,34 @@ func (s *Store) Put(ctx context.Context, device, kind, value, by string) (int, e
 	if err != nil {
 		return 0, err
 	}
-	cur, err := s.latest(ctx, device, kind)
-	if err != nil {
-		return 0, err
+	for attempt := 0; attempt < maxPutAttempts; attempt++ {
+		latest, err := s.repo.LatestVersion(ctx, device, kind)
+		if err != nil {
+			return 0, err
+		}
+		rec := SecretRecord{Device: device, Kind: kind, Version: latest + 1, Sealed: sealed, CreatedAt: s.now(), CreatedBy: by}
+		err = s.repo.SaveSecret(ctx, rec)
+		if errors.Is(err, ErrVersionTaken) {
+			continue // a concurrent Put won this number: take the next
+		}
+		if err != nil {
+			return 0, err
+		}
+		return rec.Version, s.audit(ctx, device, kind, "stored", by, "")
 	}
-	version := 1
-	if cur != nil {
-		version = cur.Version + 1
-	}
-	doc := s.stamp(bson.D{{Key: "_id", Value: s.key(device, kind, itoa(version))}, {Key: "device", Value: device}, {Key: "kind", Value: kind}, {Key: "version", Value: version}, {Key: "current", Value: true},
-		{Key: "value", Value: sealed}, {Key: "created_at", Value: s.now()}, {Key: "created_by", Value: by}})
-	if _, err := s.db.Collection("vault_secrets").InsertOne(ctx, doc); err != nil {
-		return 0, err
-	}
-	if _, err := s.db.Collection("vault_secrets").UpdateMany(ctx, s.scope(bson.D{{Key: "device", Value: device}, {Key: "kind", Value: kind}, {Key: "version", Value: bson.D{{Key: "$lt", Value: version}}}}), bson.D{{Key: "$set", Value: bson.D{{Key: "current", Value: false}}}}); err != nil {
-		return 0, err
-	}
-	return version, s.audit(ctx, device, kind, "stored", by, "")
-}
-
-func itoa(n int) string { return strconv.Itoa(n) }
-
-func (s *Store) latest(ctx context.Context, device, kind string) (*Meta, error) {
-	var m Meta
-	err := s.db.Collection("vault_secrets").FindOne(ctx, s.scope(bson.D{{Key: "device", Value: device}, {Key: "kind", Value: kind}}), options.FindOne().SetSort(bson.D{{Key: "version", Value: -1}})).Decode(&m)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return nil, nil
-	}
-	return &m, err
+	return 0, ErrVersionTaken
 }
 
 // Peek returns the current version of a secret for the server's own use (a workflow that needs the old key to rotate it). It is not audited: nothing a person sees comes through here.
 func (s *Store) Peek(ctx context.Context, device, kind string) (string, bool, error) {
-	var d struct {
-		Value string `bson:"value"`
-	}
-	err := s.db.Collection("vault_secrets").FindOne(ctx, s.scope(bson.D{{Key: "device", Value: device}, {Key: "kind", Value: kind}, {Key: "current", Value: true}})).Decode(&d)
-	if errors.Is(err, mongo.ErrNoDocuments) {
+	rec, err := s.repo.LoadSecret(ctx, device, kind, 0)
+	if errors.Is(err, ErrNotFound) {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
 	}
-	b, err := seal.Get(s.Sealer, purpose(kind), d.Value)
+	b, err := seal.Get(s.Sealer, purpose(kind), rec.Sealed)
 	return string(b), err == nil, err
 }
 
@@ -164,20 +111,7 @@ func (s *Store) Reveal(ctx context.Context, device, kind string, version int, wh
 	if strings.TrimSpace(reason) == "" {
 		return "", nil, ErrNoReason
 	}
-	f := bson.D{{Key: "device", Value: device}, {Key: "kind", Value: kind}}
-	if version > 0 {
-		f = append(f, bson.E{Key: "version", Value: version})
-	} else {
-		f = append(f, bson.E{Key: "current", Value: true})
-	}
-	var d struct {
-		Meta  `bson:",inline"`
-		Value string `bson:"value"`
-	}
-	err := s.db.Collection("vault_secrets").FindOne(ctx, s.scope(f)).Decode(&d)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return "", nil, mongo.ErrNoDocuments
-	}
+	rec, err := s.repo.LoadSecret(ctx, device, kind, version)
 	if err != nil {
 		return "", nil, err
 	}
@@ -185,13 +119,13 @@ func (s *Store) Reveal(ctx context.Context, device, kind string, version int, wh
 	if err := s.audit(ctx, device, kind, "revealed", who, reason); err != nil {
 		return "", nil, err
 	}
-	b, err := seal.Get(s.Sealer, purpose(kind), d.Value)
-	return string(b), &d.Meta, err
+	b, err := seal.Get(s.Sealer, purpose(kind), rec.Sealed)
+	meta := rec.Meta()
+	return string(b), &meta, err
 }
 
 func (s *Store) audit(ctx context.Context, device, kind, action, who, reason string) error {
-	_, err := s.db.Collection("vault_audit").InsertOne(ctx, s.stamp(bson.D{{Key: "device", Value: device}, {Key: "kind", Value: kind}, {Key: "action", Value: action}, {Key: "who", Value: who}, {Key: "reason", Value: reason}, {Key: "at", Value: s.now()}}))
-	return err
+	return s.repo.AppendAccess(ctx, Access{Device: device, Kind: kind, Action: action, Who: who, Reason: reason, At: s.now()})
 }
 
 // Record writes an audit entry for a secret that lives elsewhere (the bootstrap token in the MDM storage).
@@ -199,15 +133,15 @@ func (s *Store) Record(ctx context.Context, device, kind, action, who, reason st
 	return s.audit(ctx, device, kind, action, who, reason)
 }
 
-// List returns what is stored for a device, without values.
+// List returns what is stored for a device, without values: by kind, newest version first.
 func (s *Store) List(ctx context.Context, device string) ([]Meta, error) {
-	cur, err := s.db.Collection("vault_secrets").Find(ctx, s.scope(bson.D{{Key: "device", Value: device}}), options.Find().SetProjection(bson.D{{Key: "value", Value: 0}}))
+	recs, err := s.repo.ListSecrets(ctx, device)
 	if err != nil {
 		return nil, err
 	}
-	var out []Meta
-	if err := cur.All(ctx, &out); err != nil {
-		return nil, err
+	out := make([]Meta, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, r.Meta())
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Kind != out[j].Kind {
@@ -223,12 +157,7 @@ func (s *Store) Audit(ctx context.Context, device string, limit int) ([]Access, 
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	cur, err := s.db.Collection("vault_audit").Find(ctx, s.scope(bson.D{{Key: "device", Value: device}}), options.Find().SetSort(bson.D{{Key: "at", Value: -1}}).SetLimit(int64(limit)))
-	if err != nil {
-		return nil, err
-	}
-	var out []Access
-	return out, cur.All(ctx, &out)
+	return s.repo.ListAccess(ctx, device, limit)
 }
 
 // Password makes a random password of n characters from letters and digits that cannot be misread.

@@ -15,7 +15,10 @@ import (
 	"testing"
 	"time"
 
+	docmongo "github.com/micromdm/nanomdm/docstore/mongo"
 	"github.com/micromdm/nanomdm/fleetcore/seal"
+	"github.com/micromdm/nanomdm/fleetcore/vault"
+	"github.com/micromdm/nanomdm/fleetcore/vault/docstorage"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -287,5 +290,42 @@ func TestStreamAndURLSafety(t *testing.T) {
 	n, _ := resp.Body.Read(buf)
 	if !strings.Contains(string(buf[:n]), "event: device.renamed") || !strings.Contains(string(buf[:n]), "id: 1") {
 		t.Errorf("stream: %q", buf[:n])
+	}
+}
+
+// A vault access written through the document store (collection docs_vault_audit, the entry under "doc") becomes a vault.access event, and an entry copied from the earlier layout does not.
+func TestVaultAccessFromTheDocumentStore(t *testing.T) {
+	db := testDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	be, err := docmongo.New(ctx, db, docstorage.Specs(), docmongo.WithPrefix("docs_"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := docstorage.New(be, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewStore(ctx, db, "acme", seal.Plain().For("acme"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &collector{}
+	r := &Relay{DB: db, Tenant: "acme", Store: st, Sinks: []Sink{{Name: "all", Out: out}}, Holder: "a"}
+	go r.Run(ctx)
+	time.Sleep(2 * time.Second)
+	if err := repo.AppendAccess(ctx, vault.Access{Device: "D1", Kind: "filevault", Action: "reveal", Who: "alice", Reason: "locked out", At: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	got := out.wait(t, 1)
+	e := got[0]
+	if e.Type != "vault.access" || e.Key != "D1" {
+		t.Fatalf("event %+v", e)
+	}
+	b, _ := json.Marshal(e.Data)
+	for _, w := range []string{`"device":"D1"`, `"kind":"filevault"`, `"action":"reveal"`, `"who":"alice"`} {
+		if !strings.Contains(string(b), w) {
+			t.Errorf("data %s lacks %s", b, w)
+		}
 	}
 }

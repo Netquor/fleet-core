@@ -3,10 +3,12 @@ package relay
 import (
 	"strings"
 	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // watched are the collections the change stream follows.
-var watched = []string{"enrollments", "enrollment_queue", "cert_auth_associations", "bp_devices", "bp_applied", "bp_blueprints", "bp_revisions", "bp_groups", "vault_audit", "dep_devices", "os_releases", "schema_sets", "applicability"}
+var watched = []string{"enrollments", "enrollment_queue", "cert_auth_associations", "bp_devices", "bp_applied", "bp_blueprints", "bp_revisions", "bp_groups", "vault_audit", "docs_vault_audit", "dep_devices", "os_releases", "schema_sets", "applicability"}
 
 func idTail(c *changed) string {
 	if k, ok := c.DocumentKey.ID.(string); ok {
@@ -114,10 +116,21 @@ func (r *Relay) mapChange(c *changed) []Event {
 		} else if insert || update {
 			add("group.saved", id, map[string]any{"group": id})
 		}
-	case "vault_audit":
-		if insert {
-			d := str(c.Full, "device")
-			add("vault.access", d, map[string]any{"device": d, "kind": str(c.Full, "kind"), "action": str(c.Full, "action"), "who": str(c.Full, "who"), "reason": str(c.Full, "reason")})
+	case "vault_audit", "docs_vault_audit":
+		// docs_vault_audit is the document store's layout: the entry sits under "doc". vault_audit is the layout of earlier versions.
+		e := c.Full
+		switch sub := c.Full["doc"].(type) {
+		case bson.M:
+			e = sub
+		case bson.D: // the change stream decodes a nested document as an ordered document
+			e = bson.M{}
+			for _, kv := range sub {
+				e[kv.Key] = kv.Value
+			}
+		}
+		if imported := strings.HasPrefix(str(c.Full, "id"), "legacy-"); insert && !imported { // entries copied from the earlier layout are history, not new accesses
+			d := str(e, "device")
+			add("vault.access", d, map[string]any{"device": d, "kind": str(e, "kind"), "action": str(e, "action"), "who": str(e, "who"), "reason": str(e, "reason")})
 		}
 	case "dep_devices":
 		serial := str(c.Full, "serial_number")

@@ -48,7 +48,7 @@ func fail(w http.ResponseWriter, err error) {
 		write(w, 422, map[string]any{"error": err.Error()})
 	case errors.As(err, &u):
 		write(w, 422, map[string]any{"error": err.Error()})
-	case errors.Is(err, blueprints.ErrNotFound), errors.Is(err, mongo.ErrNoDocuments):
+	case errors.Is(err, blueprints.ErrNotFound), errors.Is(err, mongo.ErrNoDocuments), errors.Is(err, vault.ErrNotFound):
 		write(w, 404, map[string]any{"error": "not found"})
 	case errors.Is(err, vault.ErrNoReason):
 		write(w, 400, map[string]any{"error": err.Error()})

@@ -9,7 +9,10 @@ import (
 	"testing"
 	"time"
 
+	docmongo "github.com/micromdm/nanomdm/docstore/mongo"
 	"github.com/micromdm/nanomdm/fleetcore/osreleases"
+	"github.com/micromdm/nanomdm/fleetcore/vault"
+	"github.com/micromdm/nanomdm/fleetcore/vault/docstorage"
 	"github.com/micromdm/nanomdm/mdm"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -140,6 +143,21 @@ func TestDatabaseCollectors(t *testing.T) {
 	)
 	ins("enrollment_queue", bson.D{{Key: "id", Value: "E1"}, {Key: "command_uuid", Value: "C1"}, {Key: "active", Value: true}, {Key: "created_at", Value: now.Add(-time.Minute)}})
 	ins("bp_applied", bson.D{{Key: "device", Value: "D1"}, {Key: "kind", Value: "profile"}, {Key: "delivery", Value: "profile"}, {Key: "state", Value: "failed"}, {Key: "attempts", Value: 5}})
+	// The vault is stored through the document store (docs_ collections, body under doc).
+	be, err := docmongo.New(ctx, db, docstorage.Specs(), docmongo.WithPrefix("docs_"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vrepo, err := docstorage.New(be, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vrepo.SaveSecret(ctx, vault.SecretRecord{Device: "D1", Kind: "filevault", Version: 1, Sealed: "x", CreatedAt: now, CreatedBy: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vrepo.AppendAccess(ctx, vault.Access{Device: "D1", Kind: "filevault", Action: "reveal", Who: "alice", At: now}); err != nil {
+		t.Fatal(err)
+	}
 	cat := &osreleases.Catalog{}
 	cat.Replace([]osreleases.Release{{Platform: "macOS", Version: "15.1", Major: 15, Num: 15_001_000, PublishedAt: now}})
 
@@ -168,6 +186,8 @@ func TestDatabaseCollectors(t *testing.T) {
 	check(`fleetcore_command_queue{status=Queued}`, 1)
 	check(`fleetcore_blueprint_applications_given_up{}`, 1)
 	check(`fleetcore_devices_os_currency{platform=macOS,state=behind_in_major}`, 1)
+	check(`fleetcore_vault_secrets{kind=filevault}`, 1)
+	check(`fleetcore_vault_access_24h{action=reveal}`, 1)
 	check(`fleetcore_scrape_collector_success{collector=devices}`, 1)
 	for k := range got {
 		if strings.Contains(k, "scrape_collector_success") && got[k] != 1 {

@@ -42,6 +42,14 @@ func pageSize(raw string) int {
 	return n
 }
 
+// pageSizeOr is pageSize with another default.
+func pageSizeOr(raw string, def int) int {
+	if n, _ := strconv.Atoi(raw); n > 0 && n <= 1000 {
+		return n
+	}
+	return def
+}
+
 func fail(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]any{"error": msg})
 }
@@ -228,7 +236,7 @@ func (a *API) Handler() http.Handler {
 		w.WriteHeader(204)
 	})
 	mux.HandleFunc("GET /blueprints/{id}/revisions", func(w http.ResponseWriter, r *http.Request) {
-		revs, err := st.Revisions(r.Context(), r.PathValue("id"), 50)
+		revs, err := st.Revisions(r.Context(), r.PathValue("id"), pageSizeOr(r.URL.Query().Get("limit"), 50))
 		if err != nil {
 			fail(w, 500, err.Error())
 			return
@@ -244,6 +252,20 @@ func (a *API) Handler() http.Handler {
 			out[i] = row{b.Revision, b.UpdatedAt, b.UpdatedBy, len(b.Items)}
 		}
 		writeJSON(w, 200, map[string]any{"revisions": out})
+	})
+	// GET /blueprints/{id}/revisions/{n}: the whole blueprint as that revision saved it (items with their profile bodies), also for a blueprint that was deleted since.
+	mux.HandleFunc("GET /blueprints/{id}/revisions/{n}", func(w http.ResponseWriter, r *http.Request) {
+		n, err := strconv.Atoi(r.PathValue("n"))
+		if err != nil || n < 1 {
+			fail(w, 400, "the revision is a number, 1 or more")
+			return
+		}
+		b, err := st.Revision(r.Context(), r.PathValue("id"), n)
+		if err != nil {
+			storeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, b)
 	})
 	mux.HandleFunc("POST /blueprints/{id}/rollback", func(w http.ResponseWriter, r *http.Request) {
 		want, err := strconv.Atoi(r.URL.Query().Get("revision"))
@@ -272,13 +294,13 @@ func (a *API) Handler() http.Handler {
 		}
 		fail(w, 404, "no such revision")
 	})
-	mux.HandleFunc("GET /blueprints/{id}/preview", func(w http.ResponseWriter, r *http.Request) {
-		b, err := st.GetBlueprint(r.Context(), r.PathValue("id"))
+	// preview answers how many devices a blueprint's scope reaches, a sample of them, and how its rings would reach them. It reads only.
+	preview := func(w http.ResponseWriter, r *http.Request, b *Blueprint) {
+		env, err := e.Env(r.Context())
 		if err != nil {
-			storeErr(w, err)
+			fail(w, 500, err.Error())
 			return
 		}
-		env, _ := e.Env(r.Context())
 		scope, err := b.Scope.Expand(env)
 		if err != nil {
 			fail(w, 422, err.Error())
@@ -290,6 +312,9 @@ func (a *API) Handler() http.Handler {
 			return
 		}
 		sample, _ := st.QueryDevices(r.Context(), scope, "", 20)
+		if sample == nil {
+			sample = []Device{}
+		}
 		// How the staged rollout would reach the devices in scope (up to the first 10,000).
 		rings := map[string]int{}
 		after, seen := "", 0
@@ -316,6 +341,71 @@ func (a *API) Handler() http.Handler {
 			after = page[len(page)-1].ID
 		}
 		writeJSON(w, 200, map[string]any{"devices_in_scope": total, "sample": sample, "rollout": rings})
+	}
+	mux.HandleFunc("GET /blueprints/{id}/preview", func(w http.ResponseWriter, r *http.Request) {
+		b, err := st.GetBlueprint(r.Context(), r.PathValue("id"))
+		if err != nil {
+			storeErr(w, err)
+			return
+		}
+		preview(w, r, b)
+	})
+	// POST /blueprints/preview takes a draft {id?, scope, rings?, items?} that is not saved and answers like the saved preview. Nothing is written. The scope and the rings are checked
+	// as a save checks them (422). id seeds the rings' device buckets, so the draft of an existing blueprint reaches the same devices the saved one does; items are accepted so the
+	// whole draft can be posted, and are not evaluated (a save checks them).
+	mux.HandleFunc("POST /blueprints/preview", func(w http.ResponseWriter, r *http.Request) {
+		var b Blueprint
+		if !decode(w, r, &b) {
+			return
+		}
+		if err := b.Scope.Validate(); err != nil {
+			fail(w, 422, "scope: "+err.Error())
+			return
+		}
+		if err := validateRings(b.Rings); err != nil {
+			fail(w, 422, err.Error())
+			return
+		}
+		b.RolloutAt = e.Now()
+		preview(w, r, &b)
+	})
+	// GET /blueprints/presets: the Platform SSO presets a platform_sso item can name and the parameters each takes.
+	mux.HandleFunc("GET /blueprints/presets", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"presets": SSOPresetList()})
+	})
+	// ---- applications: what each blueprint item did on each device, paged ----
+	listApps := func(w http.ResponseWriter, r *http.Request, blueprint string) {
+		q := r.URL.Query()
+		if st := q.Get("state"); st != "" && !ValidState(st) {
+			fail(w, 422, "state is one of "+strings.Join(ApplicationStates, ", "))
+			return
+		}
+		page, err := st.ListApplications(r.Context(), ApplicationQuery{Blueprint: blueprint, State: q.Get("state"), Q: q.Get("q"), After: q.Get("cursor"), Limit: pageSize(q.Get("limit"))})
+		switch {
+		case errors.Is(err, ErrBadCursor):
+			fail(w, 400, err.Error())
+		case err != nil:
+			fail(w, 500, err.Error())
+		default:
+			writeJSON(w, 200, page)
+		}
+	}
+	// GET /blueprints/{id}/applications?state=&q=&limit=&cursor=
+	mux.HandleFunc("GET /blueprints/{id}/applications", func(w http.ResponseWriter, r *http.Request) {
+		b, err := st.GetBlueprint(r.Context(), r.PathValue("id"))
+		if err != nil {
+			storeErr(w, err)
+			return
+		}
+		listApps(w, r, b.ID)
+	})
+	// GET /applications?state=&blueprint=&q=&limit=&cursor=: across blueprints. The state is required, so the listing is by an index: ?state=failed is the fleet's failures.
+	mux.HandleFunc("GET /applications", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("state") == "" {
+			fail(w, 422, "state is required (one of "+strings.Join(ApplicationStates, ", ")+")")
+			return
+		}
+		listApps(w, r, r.URL.Query().Get("blueprint"))
 	})
 	mux.HandleFunc("GET /blueprints/{id}/status", func(w http.ResponseWriter, r *http.Request) {
 		b, err := st.GetBlueprint(r.Context(), r.PathValue("id"))

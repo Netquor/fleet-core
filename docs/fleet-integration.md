@@ -208,9 +208,100 @@ Fields: `ids.id` is the normalized enrollment ID (the device's UDID; `UDID:GUID`
 | `command_result` | `mdm.Connect` | `acknowledge_event.status` is `Acknowledged`, `Error`, `CommandFormatError` or `NotNow`; `command_uuid` is set |
 | `idle` | `mdm.Connect` | `acknowledge_event.status` is `Idle`, no `command_uuid`: the device checked in with nothing to report |
 
+## Blueprints for the console
+
+What the console needs on top of the blueprint CRUD. Errors are `{"error": "message"}`.
+
+### `GET /v1/blueprints/{id}/revisions[?limit=]` and `GET /v1/blueprints/{id}/revisions/{n}`
+
+The listing is `{"revisions": [{"revision": 3, "updated_at": "…", "updated_by": "api key (Jay)", "items": 2}]}`, newest first (`limit` default 50, at most 1000). One revision is the whole blueprint document as it was saved, the same JSON as `GET /v1/blueprints/{id}` (items with their `payload` bytes, base64):
+
+```json
+{"id": "mac-baseline", "name": "Mac baseline", "enabled": true, "priority": 0,
+ "scope": {"field": "platform", "op": "eq", "value": "macOS"},
+ "items": [{"id": "pw", "kind": "declaration", "declaration_type": "com.apple.configuration.passcode.settings",
+            "declaration": {"RequirePasscode": true, "MinimumLength": 6}}],
+ "revision": 2, "updated_at": "2026-11-18T09:00:00Z", "updated_by": "api key (Jay)", "rollout_at": "2026-11-18T09:00:00Z"}
+```
+
+`400` when `n` is not a number of 1 or more; `404` for a revision that does not exist. It works after the blueprint was deleted (the history is kept). `POST /v1/blueprints/{id}/rollback?revision=N` restores one.
+
+### `POST /v1/blueprints/preview`
+
+Who an unsaved draft would reach; no writes. Request (`scope` and `rings` are checked like a save; `id` is optional and seeds the rings' device buckets, so pass the id of the blueprint being edited to match what the saved blueprint reaches; `items` are accepted and ignored):
+
+```json
+{"id": "mac-baseline",
+ "scope": {"field": "platform", "op": "eq", "value": "macOS"},
+ "rings": [{"name": "pilot", "percent": 10, "after_seconds": 0}, {"name": "everyone", "percent": 100, "after_seconds": 86400}],
+ "items": []}
+```
+
+`200`, the same as `GET /v1/blueprints/{id}/preview`:
+
+```json
+{"devices_in_scope": 120,
+ "sample": [{"id": "00008103-001234567890001E", "serial": "C02…", "name": "kim-mbp", "platform": "macOS", "os_version": "15.1", "active": true}],
+ "rollout": {"immediately": 12, "after 24h0m0s": 108}}
+```
+
+`sample` is up to 20 devices (an empty list, never null); `rollout` counts active devices (the first 10,000 in scope) by `immediately`, `after <duration>` or `not reached`. `400` for a body that is not JSON; `422` for a scope that does not validate or expand, or rings that do not (percent 1 to 100, no two rings ending at the same percent, no negative delay).
+
+### `GET /v1/blueprints/{id}/applications` and `GET /v1/applications`
+
+Per-device item states, paged, so Fleet need not scan every device. One row is one item on one device:
+
+```
+GET /v1/blueprints/{id}/applications?state=&q=&limit=&cursor=
+GET /v1/applications?state=failed[&blueprint=&q=&limit=&cursor=]
+```
+
+`state` is `pending`, `applied`, `failed`, `removing`, `not_applicable` or `licensing`. `q` is literal text, case-insensitive, matched in the device ID, item ID, identifier, error and note. The fleet-wide route requires `state` (`422` without it) so that it is always answered by an index; `blueprint=` narrows it. `limit` is 100 by default, at most 1000. Rows are ordered by blueprint, device, item, and a page never skips or repeats rows while data changes.
+
+```json
+{"applications": [{
+   "device": "00008103-001234567890001E", "device_name": "kim-mbp", "serial": "C02XL1ABJ1WK",
+   "blueprint": "mac-baseline", "item": "wifi", "kind": "profile", "identifier": "com.example.wifi",
+   "hash": "9d1c0b7f3a52e4118c0d77aa", "delivery": "profile", "state": "failed",
+   "context": "macOS 15.1", "command_uuid": "6B2F…", "attempts": 3, "error": "payload rejected",
+   "updated_at": "2026-11-18T09:00:07Z"}],
+ "next": "WyJtYWMtYmFzZWxpbmUi…"}
+```
+
+`delivery` is `profile` or `declarative`; `note` says what was left out or why the item does not apply; `device_name` and `serial` come from the inventory and are absent for a device that is gone. `next` is an opaque cursor (empty on the last page): send it back as `cursor=`. `400` for a cursor this server did not give; `404` (per blueprint) for an unknown blueprint; `422` for an unknown state. The counts by state stay at `GET /v1/blueprints/{id}/status`.
+
+### Declaration items need their object
+
+An item of kind `declaration` must carry its `declaration` object. A missing, `null` or empty one is refused on create (`POST`) and save (`PUT`) with `422` `{"error": "item pw: a declaration needs its declaration object, the configuration's keys"}`, and nothing is stored, no revision either. Keys are then checked against Apple's schema as before.
+
+### `GET /v1/blueprints/presets`
+
+The Platform SSO presets for `platform_sso` items, by name, with a JSON Schema for each one's parameters:
+
+```json
+{"presets": [
+  {"name": "entra", "title": "Microsoft Entra ID (Company Portal single sign-on extension)", "note": "…",
+   "parameters": {"type": "object", "properties": {}, "required": []}},
+  {"name": "okta", "title": "Okta (Okta Verify single sign-on extension)", "note": "…",
+   "parameters": {"type": "object", "properties": {"domain": {"type": "string", "minLength": 1}}, "required": ["domain"]}}
+]}
+```
+
+An item names one: `{"kind": "platform_sso", "preset": "okta", "parameters": {"domain": "example.okta.com"}}`; a missing parameter or an unknown preset is a `422` on save. Every parameter is a required string. `presets` and `preview` are route names and cannot be blueprint ids.
+
+### `GET /v1/vpp/tokens`
+
+The stored Apps and Books tokens, for the `vpp_token` field of `app` items. Never the secret:
+
+```json
+{"tokens": [{"name": "hq", "org_name": "Acme Inc", "location_name": "HQ", "expires": "2027-06-01T00:00:00Z", "added_at": "2026-11-01T10:00:00Z"}]}
+```
+
+Exactly these five fields, ordered by name; `PUT /v1/vpp/tokens/{name}` takes `{"token": "<file from Apple Business Manager>"}` and answers the same five fields.
+
 ## The rest of the API Fleet uses
 
-Unchanged and documented in [api-reference.md](api-reference.md): `GET|POST|PUT|DELETE /v1/blueprints[/{id}]` (profiles, declarations and assets are items of blueprints), `/v1/blueprints/{id}/revisions`, `/rollback`, `/preview`, `/status`, `/v1/groups`, `/v1/ddm/*`, `/v1/dep/*`, `/v1/vpp/*`, `/v1/events`, `/v1/devices/{id}/…` workflows (lost mode, secrets, recovery lock).
+Unchanged and documented in [api-reference.md](api-reference.md): `GET|POST|PUT|DELETE /v1/blueprints[/{id}]` (profiles, declarations and assets are items of blueprints), `/v1/blueprints/{id}/rollback`, `/preview`, `/status`, `/v1/groups`, `/v1/ddm/*`, `/v1/dep/*`, `/v1/vpp/*`, `/v1/events`, `/v1/devices/{id}/…` workflows (lost mode, secrets, recovery lock).
 
 A blueprint id can be used again after the blueprint was deleted: its revision numbers carry on from the old history (`POST` answers `201`).
 

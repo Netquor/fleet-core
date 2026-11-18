@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -176,10 +177,28 @@ func TestLicensing(t *testing.T) {
 	api := httptest.NewServer(http.StripPrefix("/v1", lic.Handler()))
 	defer api.Close()
 	res, _ := http.Get(api.URL + "/v1/vpp/tokens")
+	listing, _ := io.ReadAll(res.Body)
 	var tl struct{ Tokens []TokenInfo }
-	json.NewDecoder(res.Body).Decode(&tl)
+	json.Unmarshal(listing, &tl)
 	if len(tl.Tokens) != 1 || tl.Tokens[0].Name != "hq" {
 		t.Errorf("tokens: %+v", tl)
+	}
+	// The listing names tokens and says when they expire; the token itself (as Apple issued it, or the bearer inside it) is never in it.
+	var shape struct {
+		Tokens []map[string]any `json:"tokens"`
+	}
+	json.Unmarshal(listing, &shape)
+	for _, row := range shape.Tokens {
+		for k := range row {
+			switch k {
+			case "name", "org_name", "location_name", "expires", "added_at":
+			default:
+				t.Errorf("the token listing has an unexpected field %q", k)
+			}
+		}
+	}
+	if strings.Contains(string(listing), "secret-bearer") || strings.Contains(string(listing), sToken("Example", time.Now())[:12]) {
+		t.Errorf("the token listing leaks the token: %s", listing)
 	}
 	res, _ = http.Get(api.URL + "/v1/vpp/hq/assets?adam_id=497799835")
 	b := new(strings.Builder)

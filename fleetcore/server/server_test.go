@@ -417,6 +417,25 @@ func TestEnrollEndToEnd(t *testing.T) {
 	if _, b := api("GET", "/v1/blueprints/tmp", ""); !strings.Contains(b, `"revision":3`) {
 		t.Errorf("the revision did not carry on: %.200s", b)
 	}
+	// what the console reads: one past revision, a draft preview, the preset list, the application listings
+	if code, b := api("GET", "/v1/blueprints/tmp/revisions/2", ""); code != 200 || !strings.Contains(b, `"revision":2`) {
+		t.Errorf("one revision: %d %.200s", code, b)
+	}
+	if code, b := api("POST", "/v1/blueprints/preview", `{"scope":{"field":"platform","op":"eq","value":"macOS"}}`); code != 200 || !strings.Contains(b, `"devices_in_scope":1`) {
+		t.Errorf("draft preview: %d %.200s", code, b)
+	}
+	if code, b := api("GET", "/v1/blueprints/presets", ""); code != 200 || !strings.Contains(b, `"okta"`) {
+		t.Errorf("presets: %d %.200s", code, b)
+	}
+	if code, b := api("GET", "/v1/blueprints/wifi/applications", ""); code != 200 || !strings.Contains(b, `"applications"`) {
+		t.Errorf("blueprint applications: %d %.200s", code, b)
+	}
+	if code, b := api("GET", "/v1/applications?state=failed", ""); code != 200 || !strings.Contains(b, `"applications":[]`) {
+		t.Errorf("failed applications: %d %.200s", code, b)
+	}
+	if code, _ := api("POST", "/v1/blueprints", `{"id":"half","scope":{},"items":[{"id":"pw","kind":"declaration","declaration_type":"com.apple.configuration.passcode.settings"}]}`); code != 422 {
+		t.Errorf("a declaration without its object got %d, want 422", code)
+	}
 	got := ""
 	for i := 0; i < 100 && got == ""; i++ {
 		code, b := post("/mdm", mdmCT, id, idle, false)

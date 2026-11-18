@@ -18,6 +18,9 @@ func (b *Blueprint) Prepare() error {
 	if !idPattern.MatchString(b.ID) {
 		return fmt.Errorf("id must be 1-64 letters, digits, dot, dash or underscore")
 	}
+	if b.ID == "presets" || b.ID == "preview" {
+		return fmt.Errorf("%q is the name of a route and cannot be a blueprint id", b.ID)
+	}
 	if b.Name == "" {
 		b.Name = b.ID
 	}
@@ -61,6 +64,9 @@ func (b *Blueprint) Prepare() error {
 				return fmt.Errorf("item %s: %s", it.ID, ps[0].Error())
 			}
 		case "declaration":
+			if len(it.Declaration) == 0 {
+				return fmt.Errorf("item %s: a declaration needs its declaration object, the configuration's keys", it.ID)
+			}
 			def, ok := schemas.Current().Declaration(it.DeclarationType)
 			if !ok || (def.Kind != "configuration" && def.Kind != "management") {
 				return fmt.Errorf("item %s: %q is not a declarative management configuration or management type", it.ID, it.DeclarationType)
@@ -178,8 +184,13 @@ func (b *Blueprint) Prepare() error {
 			return fmt.Errorf("status_items: %q is not a status item in Apple's schema", name)
 		}
 	}
+	return validateRings(b.Rings)
+}
+
+// validateRings checks a staged rollout: each ring ends at its own percent, 1 to 100, after a delay that is not negative.
+func validateRings(in []Ring) error {
 	last := 0
-	rings := append([]Ring(nil), b.Rings...)
+	rings := append([]Ring(nil), in...)
 	sort.Slice(rings, func(i, j int) bool { return rings[i].Percent < rings[j].Percent })
 	for _, r := range rings {
 		if r.Percent < 1 || r.Percent > 100 || r.AfterSeconds < 0 {

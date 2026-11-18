@@ -69,7 +69,10 @@ func NewStore(ctx context.Context, db *mongo.Database, tenant string) (*Store, e
 		cRevisions:  {{Keys: lead(bson.D{{Key: "blueprint", Value: 1}, {Key: "revision", Value: -1}}), Options: options.Index().SetUnique(true)}},
 		cApplied: {
 			{Keys: lead(bson.D{{Key: "device", Value: 1}})},
-			{Keys: lead(bson.D{{Key: "blueprint", Value: 1}, {Key: "state", Value: 1}})},
+			// One blueprint's applications by device and item, with or without a state (the paged listing, the status counts), and the fleet's applications in one state.
+			{Keys: lead(bson.D{{Key: "blueprint", Value: 1}, {Key: "state", Value: 1}, {Key: "device", Value: 1}, {Key: "item", Value: 1}})},
+			{Keys: lead(bson.D{{Key: "blueprint", Value: 1}, {Key: "device", Value: 1}, {Key: "item", Value: 1}})},
+			{Keys: lead(bson.D{{Key: "state", Value: 1}, {Key: "blueprint", Value: 1}, {Key: "device", Value: 1}, {Key: "item", Value: 1}})},
 			{Keys: lead(bson.D{{Key: "command_uuid", Value: 1}})},
 		},
 	} {
@@ -489,27 +492,55 @@ func (s *Store) Revisions(ctx context.Context, id string, limit int) ([]Blueprin
 	if err != nil {
 		return nil, err
 	}
-	var rows []struct {
-		Doc Blueprint `bson:"doc"`
-		Enc string    `bson:"doc_enc"`
-	}
+	var rows []revisionRow
 	if err := cur.All(ctx, &rows); err != nil {
 		return nil, err
 	}
 	out := make([]Blueprint, len(rows))
 	for i, r := range rows {
-		out[i] = r.Doc
-		if r.Enc != "" {
-			raw, err := seal.Get(s.Sealer, "blueprint.revision", r.Enc)
-			if err != nil {
-				return nil, err
-			}
-			if err := json.Unmarshal(raw, &out[i]); err != nil {
-				return nil, err
-			}
+		if out[i], err = s.openRevision(r); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
+}
+
+// revisionRow is a stored revision: the blueprint as it was, sealed when the store has a sealer.
+type revisionRow struct {
+	Doc Blueprint `bson:"doc"`
+	Enc string    `bson:"doc_enc"`
+}
+
+func (s *Store) openRevision(r revisionRow) (Blueprint, error) {
+	b := r.Doc
+	if r.Enc != "" {
+		raw, err := seal.Get(s.Sealer, "blueprint.revision", r.Enc)
+		if err != nil {
+			return Blueprint{}, err
+		}
+		b = Blueprint{}
+		if err := json.Unmarshal(raw, &b); err != nil {
+			return Blueprint{}, err
+		}
+	}
+	for i := range b.Items {
+		b.Items[i].normalize()
+	}
+	return b, nil
+}
+
+// Revision returns one revision of a blueprint as it was saved, ErrNotFound if there is none (the blueprint may have been deleted: its history is kept).
+func (s *Store) Revision(ctx context.Context, id string, n int) (*Blueprint, error) {
+	var row revisionRow
+	err := s.db.Collection(cRevisions).FindOne(ctx, s.scope(bson.D{{Key: "blueprint", Value: id}, {Key: "revision", Value: n}})).Decode(&row)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	b, err := s.openRevision(row)
+	return &b, err
 }
 
 // ---- applications ----

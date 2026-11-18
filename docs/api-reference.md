@@ -1067,7 +1067,7 @@ Per kind:
 | `command` | Request type | `request_type` | string | A command in the catalog. Unknown is a 422; commands marked destructive (can lose data or lock someone out) are refused |
 | | Parameters | `params` | object | Command parameters, checked against the command's schema. Sent once per change of the item, not on every drift check |
 | `declaration` | Type | `declaration_type` | string | A configuration or management declaration type in Apple's schemas, for example `com.apple.configuration.passcode.settings` |
-| | Payload | `declaration` | object | Declaration payload, checked against the schema. May contain `"$asset:<item id>"` strings, which must name an `asset` item of the same blueprint |
+| | Payload | `declaration` | object | Declaration payload, required: a missing, `null` or empty object is a 422 (`a declaration needs its declaration object`), and nothing is stored. Checked against the schema. May contain `"$asset:<item id>"` strings, which must name an `asset` item of the same blueprint |
 | | No activation | `no_activation` | bool | Do not create the activation automatically |
 | `asset` | Type | `declaration_type` | string | An asset type, for example `com.apple.asset.credential.userpassword` |
 | | Data | `asset_data` | base64 | Optional. With it the server hosts the data and writes the asset `Reference` (URL, size, hash) itself; the type must have a `Reference` key |
@@ -1154,12 +1154,22 @@ curl -u fleetcore:$API_KEY -X DELETE "$API/blueprints/mac-baseline"
 
 #### GET /v1/blueprints/{id}/revisions
 
-Up to the 50 newest revisions, newest first.
+The newest revisions, newest first. Query: `limit` (default 50, at most 1000).
 
-Response `200`: `{"revisions": [{"revision": 3, "updated_at": "...", "updated_by": "fleetcore", "items": 2}]}` (`items` is the item count). An unknown blueprint returns an empty list, not 404.
+Response `200`: `{"revisions": [{"revision": 3, "updated_at": "...", "updated_by": "fleetcore", "items": 2}]}` (`items` is the item count). An unknown blueprint returns an empty list, not 404. Read one revision's content with the next route.
 
 ```sh
 curl -u fleetcore:$API_KEY "$API/blueprints/mac-baseline/revisions"
+```
+
+#### GET /v1/blueprints/{id}/revisions/{n}
+
+One revision as it was saved: the whole blueprint document (the shape of `GET /v1/blueprints/{id}`, items with their `payload` bytes), for a diff or a restore preview. It also works for a blueprint that was deleted, because the history is kept; a revision number is never reused.
+
+Response `200`: the Blueprint. Errors: `400` `n` is not a number, 1 or more; `404` no such revision (or blueprint).
+
+```sh
+curl -u fleetcore:$API_KEY "$API/blueprints/mac-baseline/revisions/2"
 ```
 
 #### POST /v1/blueprints/{id}/rollback
@@ -1190,6 +1200,70 @@ Errors: `404` unknown blueprint; `422` scope cannot be expanded.
 
 ```sh
 curl -u fleetcore:$API_KEY "$API/blueprints/mac-baseline/preview"
+```
+
+#### POST /v1/blueprints/preview
+
+Previews a draft that is not saved: nothing is written (no blueprint, no revision, no device is touched). The answer is the same as the saved preview above.
+
+Request: `{"id": "mac-baseline", "scope": {...}, "rings": [{"name": "pilot", "percent": 10, "after_seconds": 0}], "items": [...]}`. `scope` and `rings` are checked as a save checks them. `id` is optional and only seeds the stable per-device bucket the rings use: give the id of the blueprint being edited and the draft reaches the same devices the saved blueprint does. `items` are accepted so the whole draft can be posted as it is, and are neither validated nor used (a save validates them). `rollout` counts "immediately" for the devices reached when the draft would be saved.
+
+Errors: `400` the body is not JSON; `422` the scope does not validate or expand (`scope: ...`), or the rings do not (`rings: percent is 1-100 ...`, `rings: two rings end at N percent`).
+
+```sh
+curl -u fleetcore:$API_KEY -X POST "$API/blueprints/preview" -H 'Content-Type: application/json' \
+  -d '{"scope":{"field":"platform","op":"eq","value":"macOS"},"rings":[{"percent":10,"after_seconds":0},{"percent":100,"after_seconds":86400}]}'
+```
+
+`preview` and `presets` are route names, so they are not accepted as blueprint ids (`422`).
+
+#### GET /v1/blueprints/presets
+
+The Platform SSO presets a `platform_sso` item can name in `preset`, with the parameters each takes, by name.
+
+Response `200`:
+
+```json
+{"presets": [
+  {"name": "entra", "title": "Microsoft Entra ID (Company Portal single sign-on extension)", "note": "Platform SSO needs macOS 14 or later ...",
+   "parameters": {"type": "object", "properties": {}, "required": []}},
+  {"name": "okta", "title": "Okta (Okta Verify single sign-on extension)", "note": "...",
+   "parameters": {"type": "object", "properties": {"domain": {"type": "string", "minLength": 1}}, "required": ["domain"]}}
+]}
+```
+
+`parameters` is a JSON Schema for the item's `parameters` map: every parameter a preset needs is a required string that fills the `{{name}}` placeholders of the preset. A preset that needs nothing has an empty `required`. The item sends `{"kind": "platform_sso", "preset": "okta", "parameters": {"domain": "example.okta.com"}}`.
+
+#### GET /v1/blueprints/{id}/applications
+
+What the blueprint's items did on each device (an *application* is one item on one device), in pages ordered by device, then item.
+
+Query: `state` (`pending`, `applied`, `failed`, `removing`, `not_applicable`, `licensing`), `q` (literal text, case-insensitive, matched in the device ID, item ID, identifier, error and note), `limit` (default 100, at most 1000), `cursor`.
+
+Response `200`:
+
+```json
+{"applications": [{
+   "device": "00008103-001234567890001E", "device_name": "kim-mbp", "serial": "C02XL1ABJ1WK",
+   "blueprint": "mac-baseline", "item": "wifi", "kind": "profile", "identifier": "com.example.wifi",
+   "hash": "9d1c0b7f3a52e4118c0d77aa", "delivery": "profile", "state": "failed",
+   "context": "macOS 15.1", "note": "", "command_uuid": "6B2F...", "attempts": 3,
+   "error": "payload rejected", "updated_at": "2026-11-18T09:00:07Z"}],
+ "next": "WyJtYWMtYmFzZWxpbmUiLCIwMDAwODEwMy0wMDEyMzQ1Njc4OTAwMDFFIiwid2lmaSJd"}
+```
+
+`device_name` and `serial` come from the inventory (absent if the device is gone). `next` is empty on the last page; a page never skips or repeats rows while applications change. The listing is by an index on the Mongo store (blueprint, state, device, item). Errors: `400` a cursor this server did not give; `404` unknown blueprint; `422` unknown state.
+
+```sh
+curl -u fleetcore:$API_KEY "$API/blueprints/mac-baseline/applications?state=failed&limit=50"
+```
+
+#### GET /v1/applications
+
+The same rows across blueprints, ordered by blueprint, device, item. `state` is required, so that the listing is always answered from an index: `GET /v1/applications?state=failed` is every failure in the fleet. Query: `state`, `blueprint` (limit to one), `q`, `limit`, `cursor`. Response and errors as above, and `422` when `state` is missing.
+
+```sh
+curl -u fleetcore:$API_KEY "$HOST/v1/applications?state=failed"
 ```
 
 #### GET /v1/blueprints/{id}/status
@@ -1942,7 +2016,7 @@ Source: `fleetcore/vpp/http.go`, `store.go`, `client.go`. Mounted at `/v1/vpp/`.
 
 #### `GET /v1/vpp/tokens`
 
-Response `200`: `{"tokens": [...]}` with `name`, `org_name`, `location_name`, `expires`, `added_at`. `500` on storage error.
+Response `200`: `{"tokens": [...]}` ordered by name, each with exactly `name`, `org_name`, `location_name`, `expires`, `added_at`. The token itself, as Apple issued it or the bearer inside it, is never in the answer (a test checks the exact field list). `500` on storage error.
 
 ```sh
 curl -u fleetcore:$API_KEY $HOST/v1/vpp/tokens

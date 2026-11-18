@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/micromdm/plist"
@@ -32,6 +33,36 @@ func SSOPresets() map[string]SSOPreset {
 	m := map[string]SSOPreset{}
 	_ = json.Unmarshal(ssoPresetsJSON, &m)
 	return m
+}
+
+// SSOPresetInfo describes a preset for a client: what to call it and the JSON Schema of the parameters an item gives it.
+type SSOPresetInfo struct {
+	Name  string `json:"name"`
+	Title string `json:"title"`
+	Note  string `json:"note,omitempty"`
+	// Parameters is a JSON Schema (type object) for the item's parameters: every parameter the preset needs is a required string.
+	Parameters map[string]any `json:"parameters"`
+}
+
+// SSOPresetList lists the presets with their parameter schemas, by name.
+func SSOPresetList() []SSOPresetInfo {
+	presets := SSOPresets()
+	names := make([]string, 0, len(presets))
+	for n := range presets {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := make([]SSOPresetInfo, 0, len(names))
+	for _, n := range names {
+		p := presets[n]
+		props, required := map[string]any{}, []string{}
+		for _, name := range p.Parameters {
+			props[name] = map[string]any{"type": "string", "minLength": 1}
+			required = append(required, name)
+		}
+		out = append(out, SSOPresetInfo{Name: n, Title: p.Title, Note: p.Note, Parameters: map[string]any{"type": "object", "properties": props, "required": required}})
+	}
+	return out
 }
 
 var placeholder = regexp.MustCompile(`\{\{\s*([a-zA-Z0-9_]+)\s*\}\}`)

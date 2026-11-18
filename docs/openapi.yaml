@@ -368,6 +368,140 @@ paths:
                   last_delivered_at: {type: string, format: date-time}
                   last_error: {type: string}
                   last_error_at: {type: string, format: date-time}
+  /v1/blueprints/{id}/revisions/{n}:
+    get:
+      description: One revision of a blueprint as it was saved, with every item's content (profile bodies, declarations). Also for a blueprint that was deleted since, because its history is kept.
+      security:
+        - basicAuth: []
+      parameters:
+        - {in: path, name: id, required: true, schema: {type: string}}
+        - {in: path, name: "n", required: true, schema: {type: integer, minimum: 1}}
+      responses:
+        '200':
+          description: The blueprint document of that revision (the same shape as GET /v1/blueprints/{id}).
+          content:
+            application/json:
+              schema: {type: object}
+        '400': {description: "n is not a number, 1 or more."}
+        '404': {description: No such revision.}
+  /v1/blueprints/preview:
+    post:
+      description: Preview a draft that is not saved. Answers like GET /v1/blueprints/{id}/preview and writes nothing. The scope and the rings are checked as a save checks them; items are accepted and not evaluated.
+      security:
+        - basicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                id: {type: string, description: "Seeds the rings' device buckets; give the id of the blueprint being edited to see the devices the saved one reaches."}
+                scope: {type: object, description: "A scope rule; {} is all devices."}
+                rings:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      name: {type: string}
+                      percent: {type: integer, minimum: 1, maximum: 100}
+                      after_seconds: {type: integer, minimum: 0}
+                items: {type: array, items: {type: object}}
+      responses:
+        '200':
+          description: Who the draft would reach.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BlueprintPreview'
+        '400': {description: The body is not JSON.}
+        '422': {description: The scope or the rings are not valid.}
+  /v1/blueprints/presets:
+    get:
+      description: The Platform SSO presets a platform_sso item can name, with the JSON Schema of the parameters each takes.
+      security:
+        - basicAuth: []
+      responses:
+        '200':
+          description: The presets, by name.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  presets:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string}
+                        title: {type: string}
+                        note: {type: string}
+                        parameters: {type: object, description: "JSON Schema (type object); every parameter the preset needs is a required string."}
+  /v1/blueprints/{id}/applications:
+    get:
+      description: What the items of one blueprint did on each device, by device and item, in pages.
+      security:
+        - basicAuth: []
+      parameters:
+        - {in: path, name: id, required: true, schema: {type: string}}
+        - {in: query, name: state, schema: {$ref: '#/components/schemas/ApplicationState'}}
+        - {in: query, name: q, schema: {type: string}, description: "Literal text, case-insensitive, matched in the device ID, item ID, identifier, error and note."}
+        - {in: query, name: limit, schema: {type: integer}, description: Default 100, at most 1000.}
+        - {in: query, name: cursor, schema: {type: string}}
+      responses:
+        '200':
+          description: A page of applications.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApplicationPage'
+        '400': {description: The cursor is not one this server gave.}
+        '404': {description: Unknown blueprint.}
+        '422': {description: Unknown state.}
+  /v1/applications:
+    get:
+      description: Applications across blueprints in one state, in pages. GET /v1/applications?state=failed is the fleet's failures.
+      security:
+        - basicAuth: []
+      parameters:
+        - {in: query, name: state, required: true, schema: {$ref: '#/components/schemas/ApplicationState'}}
+        - {in: query, name: blueprint, schema: {type: string}}
+        - {in: query, name: q, schema: {type: string}, description: "Literal text, case-insensitive, matched in the device ID, item ID, identifier, error and note."}
+        - {in: query, name: limit, schema: {type: integer}, description: Default 100, at most 1000.}
+        - {in: query, name: cursor, schema: {type: string}}
+      responses:
+        '200':
+          description: A page of applications.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApplicationPage'
+        '400': {description: The cursor is not one this server gave.}
+        '422': {description: The state is missing or unknown.}
+  /v1/vpp/tokens:
+    get:
+      description: The stored Apps and Books tokens. Never their contents.
+      security:
+        - basicAuth: []
+      responses:
+        '200':
+          description: The tokens, by name.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tokens:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string}
+                        org_name: {type: string}
+                        location_name: {type: string}
+                        expires: {type: string, format: date-time}
+                        added_at: {type: string, format: date-time}
   /version:
     get:
       description: Returns the running fleetcore version
@@ -428,6 +562,42 @@ components:
           schema:
             $ref: '#/components/schemas/APIResult'
   schemas:
+    ApplicationState:
+      type: string
+      enum: [pending, applied, failed, removing, not_applicable, licensing]
+    BlueprintPreview:
+      type: object
+      properties:
+        devices_in_scope: {type: integer}
+        sample: {type: array, items: {type: object}, description: Up to 20 devices matching the scope.}
+        rollout:
+          type: object
+          additionalProperties: {type: integer}
+          description: 'Active devices by when the rings reach them: "immediately", "after 1h0m0s", "not reached".'
+    ApplicationPage:
+      type: object
+      properties:
+        applications:
+          type: array
+          items:
+            type: object
+            properties:
+              device: {type: string}
+              device_name: {type: string}
+              serial: {type: string}
+              blueprint: {type: string}
+              item: {type: string}
+              kind: {type: string}
+              identifier: {type: string}
+              hash: {type: string}
+              delivery: {type: string}
+              state: {$ref: '#/components/schemas/ApplicationState'}
+              note: {type: string}
+              command_uuid: {type: string}
+              attempts: {type: integer}
+              error: {type: string}
+              updated_at: {type: string, format: date-time}
+        next: {type: string, description: Cursor of the next page; empty on the last.}
     APIResult:
       type: object
       properties:

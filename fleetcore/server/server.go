@@ -777,7 +777,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		for _, p := range []string{"/v1/events", "/v1/events/", "/v1/event-subscriptions", "/v1/event-subscriptions/"} {
 			mux.Handle(p, evHandler)
 		}
-		for _, p := range []string{"/v1/blueprints", "/v1/blueprints/", "/v1/groups", "/v1/groups/", "/v1/devices", "/v1/devices/", "/v1/applicability", "/v1/applicability/", "/v1/schemas", "/v1/schemas/", "/v1/os-releases", "/v1/os-releases/", "/v1/ddm/"} {
+		for _, p := range []string{"/v1/blueprints", "/v1/blueprints/", "/v1/applications", "/v1/groups", "/v1/groups/", "/v1/devices", "/v1/devices/", "/v1/applicability", "/v1/applicability/", "/v1/schemas", "/v1/schemas/", "/v1/os-releases", "/v1/os-releases/", "/v1/ddm/"} {
 			mux.Handle(p, bpHandler)
 		}
 	}

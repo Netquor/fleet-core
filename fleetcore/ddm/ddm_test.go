@@ -7,9 +7,9 @@ import (
 	"os"
 	"testing"
 
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/service"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/service"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
@@ -21,9 +21,9 @@ func req(ctx context.Context, id string) *mdm.Request {
 }
 
 func TestProtocol(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	mc, err := mongo.Connect(options.Client().ApplyURI(uri))

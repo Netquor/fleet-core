@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	docmongo "github.com/micromdm/nanomdm/docstore/mongo"
-	"github.com/micromdm/nanomdm/fleetcore/seal"
-	"github.com/micromdm/nanomdm/fleetcore/vault"
-	"github.com/micromdm/nanomdm/fleetcore/vault/docstorage"
+	docmongo "github.com/netquor/fleetcore/docstore/mongo"
+	"github.com/netquor/fleetcore/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/vault"
+	"github.com/netquor/fleetcore/fleetcore/vault/docstorage"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 

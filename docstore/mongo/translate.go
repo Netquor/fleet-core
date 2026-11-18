@@ -6,7 +6,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	"github.com/micromdm/nanomdm/docstore"
+	"github.com/netquor/fleetcore/docstore"
 )
 
 // Stored layout of one document (one MongoDB document per docstore document):

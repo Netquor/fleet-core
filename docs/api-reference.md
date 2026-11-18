@@ -1,6 +1,6 @@
 # fleetcore API reference
 
-Every HTTP endpoint fleetcore serves and every request it makes to a system you run. For how to run and configure it see [fleetcore.md](fleetcore.md); for what is built and what is not see [fleetcore-roadmap.md](fleetcore-roadmap.md). The NanoMDM API that fleetcore mounts (`/v1/push`, `/v1/enqueue`, `/v1/pushcert`...) is also described by [openapi.yaml](openapi.yaml).
+Every HTTP endpoint fleetcore serves and every request it makes to a system you run. For how to run and configure it see [fleetcore.md](fleetcore.md); for what is built and what is not see [fleetcore-roadmap.md](fleetcore-roadmap.md). The push, enqueue and push certificate endpoints are also described by [openapi.yaml](openapi.yaml), and what Fleet calls and receives by [fleet-integration.md](fleet-integration.md).
 
 Written from the code (`fleetcore/server/server.go` and the packages it mounts) and checked against it; no endpoint here was exercised against real devices. Paths are relative to the public base URL.
 
@@ -30,20 +30,20 @@ Written from the code (`fleetcore/server/server.go` and the packages it mounts) 
   - [Apple schemas](#apple-schemas)
   - [Declarative management (DDM)](#declarative-management-ddm)
   - [OS releases](#os-releases)
-- [Commands, listings, workflows, apps and NanoMDM's API](#commands-listings-workflows-apps-and-nanomdms-api)
+- [Commands, listings, workflows, apps, push and the push certificate](#commands-listings-workflows-apps-push-and-the-push-certificate)
   - [JSON command API](#json-command-api)
   - [Listings](#listings)
   - [Device workflows](#device-workflows)
   - [Apps and Books (VPP)](#apps-and-books-vpp)
-  - [Migration](#migration)
-  - [NanoMDM's own API](#nanomdms-own-api)
+  - [Enrollment links](#enrollment-links)
+  - [Push, raw commands and the push certificate](#push-raw-commands-and-the-push-certificate)
 - [Events and subscriptions](#events-and-subscriptions)
   - [The event](#the-event)
   - [Subscriptions](#subscriptions)
 - [Metrics](#metrics)
 - [What fleetcore calls: events and bridges](#what-fleetcore-calls-events-and-bridges)
   - [Event sinks (`-relay-nats`, `-relay-webhook`)](#event-sinks--relay-nats--relay-webhook)
-  - [MicroMDM-compatible webhook (embedding only)](#micromdm-compatible-webhook-embedding-only)
+  - [Webhook events (`-webhook-url`)](#webhook-events--webhook-url)
   - [UserAuthenticate bridge (`-ua-verify-url`)](#userauthenticate-bridge--ua-verify-url)
   - [Apple services fleetcore calls](#apple-services-fleetcore-calls)
 - [Behaviors worth knowing](#behaviors-worth-knowing)
@@ -95,7 +95,7 @@ The MDM endpoints (`/mdm`, `/checkin`, `/ddm/profile/`, `/ddm/asset/`) identify 
 
 Both `cmd/fleetcore` and `server.Config` default `-cert-source` to `tls`. `header` requires `-cert-header` or startup fails.
 
-After extraction, `CertVerifyMiddleware` verifies the certificate against the device-identity CA (plus `-migrate-ca` CAs while migrating) with client-auth key usage. A missing or invalid certificate answers `400` (never `401`, deliberately: a 401 can make a device unenroll). Then the `certauth` service ties the certificate hash to the enrollment ID on the first `Authenticate` check-in and rejects a different certificate for an existing enrollment (`Config.AllowRetroactive` lets a device that enrolled before certificates were checked be associated later; no CLI flag sets it). `/ddm/profile/` and `/ddm/asset/` additionally require the certificate to map to a known enrollment, else `400`.
+After extraction, `CertVerifyMiddleware` verifies the certificate against the device-identity CA with client-auth key usage. A missing or invalid certificate answers `400` (never `401`, deliberately: a 401 can make a device unenroll). Then the `certauth` service ties the certificate hash to the enrollment ID on the first `Authenticate` check-in and rejects a different certificate for an existing enrollment (`Config.AllowRetroactive` lets a device that enrolled before certificates were checked be associated later; no CLI flag sets it). `/ddm/profile/` and `/ddm/asset/` additionally require the certificate to map to a known enrollment, else `400`.
 
 Device identity for each endpoint family:
 
@@ -114,14 +114,14 @@ Device identity for each endpoint family:
 |---|---|
 | Content type | Management API: request and response bodies are JSON (`Content-Type: application/json`). Device endpoints: XML property lists, `.mobileconfig` (`application/x-apple-aspen-config`), JSON (declarative management, ACME), PEM, as described per endpoint. |
 | Error body (fleetcore handlers) | `{"error": "message"}` with a non-2xx status. Used by the blueprints, workflows, commands and DEP-profile handlers. |
-| Error body (NanoDEP handlers under `/v1/dep`) | `{"error": "message"}` with status **500** for almost every failure (a missing resource is not a 404). A few failures use the plain-text status line (`Bad Request`, `Method Not Allowed`). |
+| Error body (the DEP library's handlers under `/v1/dep`) | `{"error": "message"}` with status **500** for almost every failure (a missing resource is not a 404). A few failures use the plain-text status line (`Bad Request`, `Method Not Allowed`). |
 | Error body (device, enrollment, `/scep`) | Plain text (`http.Error`), a short message or the standard status text. |
 | Error body (ACME) | RFC 7807 `application/problem+json`: `{"type":"urn:ietf:params:acme:error:<kind>","detail":"...","status":N}` plus a fresh `Replay-Nonce`. |
 | Check-in and command errors | Plain status text. A bad plist is `400`; any other failure is `500`; declarative-management errors carry the status chosen by the handler (`400`, `404`). |
 | Bytes | Base64 in JSON (standard alphabet, padded) for fleetcore handlers that carry binary values; ACME uses unpadded base64url throughout (`attObj`, `csr`, JWS parts). In plists, `<data>` is base64 as usual. |
 | Timestamps | RFC 3339 in UTC (for example `2026-10-18T14:03:00Z`) in fleetcore JSON. DEP OAuth token expiry (`access_token_expiry`) is RFC 3339 as well. |
-| Pagination | There is no single convention. fleetcore history endpoints use `?limit=&cursor=` and return `{"<items>": [...], "next": "<cursor>"}` (for example `GET /v1/commands`). NanoDEP `GET /v1/dep/names` uses `?limit=&offset=` (offset-based only; a `cursor` is refused) and returns `{"dep_names":[...]}` (default limit 100). `GET /v1/dep/devices/{name}` is unpaginated and capped at 1000 rows. |
-| Methods | The standard-library mux serves the exact paths listed; a wrong method gets `405` where the handler checks it (`/enroll`, `/v1/dep/sync/`, NanoDEP method muxes) and is otherwise ignored. |
+| Pagination | There is no single convention. fleetcore history endpoints use `?limit=&cursor=` and return `{"<items>": [...], "next": "<cursor>"}` (for example `GET /v1/commands`). the DEP library `GET /v1/dep/names` uses `?limit=&offset=` (offset-based only; a `cursor` is refused) and returns `{"dep_names":[...]}` (default limit 100). `GET /v1/dep/devices/{name}` is unpaginated and capped at 1000 rows. |
+| Methods | The standard-library mux serves the exact paths listed; a wrong method gets `405` where the handler checks it (`/enroll`, `/v1/dep/sync/`, the DEP library method muxes) and is otherwise ignored. |
 | Tenancy | A server belongs to one tenant (`-tenant` only selects the storage layout). There is no tenant field in any request. |
 | Secrets | Stored sealed with the tenant key (`-master-key`, `-tenant-keys`) or the CA passphrase; API responses described here return them in clear where stated. |
 
@@ -157,7 +157,7 @@ curl https://mdm.example.com/version
 |---|---|
 | Caller | operators and devices that need to trust the device-identity CA (for example to configure a proxy or a mutual-TLS front end) |
 | Auth | none |
-| Response | `200`, `application/x-pem-file`: the device-identity CA certificate; while migrating (`-migrate-ca`) the old CAs are appended |
+| Response | `200`, `application/x-pem-file`: the device-identity CA certificate |
 | Errors | none |
 
 ```sh
@@ -256,7 +256,7 @@ Surprise: the serial must already be in the local device list, which the syncer 
 |---|---|
 | Purpose | SCEP certificate authority that issues the device identity certificate. |
 | Caller | the device, following the `com.apple.security.scep` payload of the enrollment profile. Not meant for people. |
-| Implementation | the `micromdm/scep` server mounted at exactly `/scep` |
+| Implementation | the SCEP server library mounted at exactly `/scep` |
 | Operations | `GET /scep?operation=GetCACaps`, `GET /scep?operation=GetCACert`, `GET /scep?operation=PKIOperation&message=<base64>`, `POST /scep?operation=PKIOperation` with the PKCS#7 message as the body |
 | Auth | the CSR must carry a valid challenge password. The challenge is checked and consumed with `FindOneAndDelete` (live, one use). A missing, expired or already used challenge fails the PKIOperation with a SCEP failure response. |
 | Issued certificate | signed by the server CA, validity `Config.SCEPValidityDays` (default 365; `-scep-validity-days`), client-auth usage; renewal within the validity window is not allowed (`WithAllowRenewalDays(0)`) |
@@ -285,7 +285,7 @@ Body limits, status codes and failure encoding come from the SCEP library; fleet
 | 400 | plist did not parse, or the certificate is missing, invalid or does not match the enrollment (the check is deliberately never a 401) |
 | 500 | any other processing error |
 
-Services chained per request: the NanoMDM service, the blueprint observer (inventory and results), an optional outbound webhook (`-webhook-url`, MicroMDM-style; `-relay-webhook` is the separate event relay), and the `certauth` guard. When user authentication is configured (`-ua-realm`), `TokenUpdate` and command results on the user channel are refused if the `AuthToken` check fails.
+Services chained per request: the MDM protocol service, the blueprint observer (inventory and results), an optional outbound webhook (`-webhook-url`, stored and retried; `-relay-webhook` is the separate event relay), and the `certauth` guard. When user authentication is configured (`-ua-realm`), `TokenUpdate` and command results on the user channel are refused if the `AuthToken` check fails.
 
 `GetToken` for service type `com.apple.maid` returns a Managed Apple Account JWT signed with the DEP name's token-exchange key (`-maid-dep` chooses the name; empty uses the only one, and with several names the request fails).
 
@@ -461,7 +461,7 @@ The device-attest-01 flow:
 
 ### DEP management API (`/v1/dep`)
 
-Mounted only when the management API is enabled. Every path is guarded by `adminAuth`. `{name}` is the DEP name: your label for one Apple Business Manager (or School Manager) server token. The name is the entire remaining path; it cannot contain `/`. All handlers except `profiles` and `devices`/`sync` are NanoDEP v0.7.0 handlers (`http/api`, `http/apinext`, `proxy`); their failures are JSON `{"error": "..."}` with status 500 unless noted.
+Mounted only when the management API is enabled. Every path is guarded by `adminAuth`. `{name}` is the DEP name: your label for one Apple Business Manager (or School Manager) server token. The name is the entire remaining path; it cannot contain `/`. All handlers except `profiles` and `devices`/`sync` are the DEP library v0.7.0 handlers (`http/api`, `http/apinext`, `proxy`); their failures are JSON `{"error": "..."}` with status 500 unless noted.
 
 Typical setup order:
 
@@ -641,8 +641,7 @@ curl -u fleetcore:$API_KEY -X POST https://mdm.example.com/v1/dep/proxy/prod/dev
 
 | Item | Detail |
 |---|---|
-| Migration endpoint | `POST /v1/migration` (check-in handler behind `adminAuth`, only with `-migration`) accepts `Authenticate`, `TokenUpdate` and `SetBootstrapToken` from another NanoMDM-family server without a certificate check. Documented in the management reference. |
-| Management API routes outside this file | `/v1/enrollments`, `/v1/queue`, `/v1/commands`, the NanoMDM push and enqueue routes (`httpapi.HandleAPIv1`), `/v1/blueprints`, `/v1/groups`, `/v1/devices`, `/v1/applicability`, `/v1/schemas`, `/v1/os-releases`, `/v1/ddm/`, `/v1/vpp/`; all share the authentication above. |
+| Management API routes outside this file | `/v1/enrollments`, `/v1/queue`, `/v1/commands`, the push, enqueue, push certificate and escrow key unlock routes (`httpapi.HandleAPIv1`), `/v1/enrollment-links`, `/v1/webhook/status`, `/v1/blueprints`, `/v1/groups`, `/v1/devices`, `/v1/applicability`, `/v1/schemas`, `/v1/os-releases`, `/v1/ddm/`, `/v1/vpp/`; all share the authentication above. |
 
 ## Blueprints, groups, devices and Apple definitions
 
@@ -843,6 +842,14 @@ Errors: `404` unknown device.
 
 ```sh
 curl -u fleetcore:$API_KEY "$API/devices/ENROLLMENT_ID"
+```
+
+#### DELETE /v1/devices/{id}
+
+Removes a device and everything kept for it: its enrollments (device and user channels), the command queue and results, certificate associations, the inventory record (which takes it out of every static group and drops its tags), what blueprints applied, declarations with their status, workflow records and vault secrets (the vault's audit trail stays and notes the removal). `204` with no body, also when the device was not there, so it can be repeated. Audited under `X-Actor`.
+
+```sh
+curl -u fleetcore:$API_KEY -X DELETE $HOST/v1/devices/00008103-001234567890001E
 ```
 
 #### PUT /v1/devices/{id}/tags
@@ -1477,7 +1484,7 @@ Fetches the releases feed now. No body. Response `200`: `{"new_releases": <count
 curl -u fleetcore:$API_KEY -X POST "$API/os-releases/refresh"
 ```
 
-## Commands, listings, workflows, apps and NanoMDM's API
+## Commands, listings, workflows, apps, push and the push certificate
 
 All endpoints below are under `/v1` and sit behind the management-API guard (`adminAuth` in `fleetcore/server/server.go`): a client certificate chaining to the admin CA (when `AdminCA` is set) and/or HTTP basic auth with user `fleetcore` and the API key (the user name is not checked, only the password; `-u fleetcore:$API_KEY` is the convention). Both are required when both are configured. Failures are `401` with a plain-text body. An optional `X-Actor` header is appended to the audited identity (`who`) when a certificate or key is in use; every call is logged, and the workflows record `who` in the audit trail. Examples use `$HOST` for the server base URL.
 
@@ -1555,7 +1562,7 @@ Response `200` (also see the status note below):
 |---|---|---|
 | `command_uuid` | string | Use it with `GET /v1/commands/{uuid}` |
 | `request_type` | string | |
-| `result` | object | NanoMDM's `APIResult`, see "NanoMDM API result" below |
+| `result` | object | the API result, see "API result" below |
 
 Status codes:
 
@@ -1644,7 +1651,7 @@ curl -u fleetcore:$API_KEY $HOST/v1/commands/5C0D0F7E-1111-4222-8333-94445555666
 
 ### Listings
 
-Source: `fleetcore/server/listing.go`, `storage/mongodb/query.go`. Available only when the storage is MongoDB. Mounted at `/v1/enrollments`, `/v1/enrollments/` and `/v1/queue`. Only `GET` is routed (other methods are `405` from the Go 1.22 mux).
+Source: `fleetcore/server/listing.go`, `storage/mongodb/query.go`. Available only when the storage is MongoDB. Mounted at `/v1/enrollments`, `/v1/enrollments/`, `/v1/queue` and `/v1/queue/`. Only `GET` is routed (other methods are `405` from the Go 1.22 mux).
 
 Paging for all lists (including `GET /v1/commands`): `limit` defaults to 100 and is clamped to 1000. The response has `next`, an opaque URL-safe base64 keyset cursor; pass it back as `cursor` to continue. `next` is the empty string exactly when there are no more rows (the server reads one row beyond the page to know). Cursors stay valid while data is added and never skip or repeat a row. A malformed cursor gives `400` (`bad cursor`).
 
@@ -1686,6 +1693,14 @@ One enrollment (the object above, unwrapped). `404 {"error":"not found"}` if non
 curl -u fleetcore:$API_KEY $HOST/v1/enrollments/00008103-001234567890001E
 ```
 
+#### `GET /v1/queue/summary`
+
+Counts commands nobody has answered. Query: `id` (one enrollment; default all), `older_than` (a Go duration, default `1h`; `400` when it is not one), `limit` (how many enrollment IDs to list, default 1000, at most 10000). Response `200`: `{"pending": 12, "stale_pending": 3, "stale_ids": ["…"]}`: `pending` is every queue entry with no answer yet (a NotNow answer is not pending), `stale_pending` those queued longer than `older_than` ago, `stale_ids` the enrollments that have one, sorted.
+
+```sh
+curl -u fleetcore:$API_KEY "$HOST/v1/queue/summary?older_than=30m"
+```
+
 #### `GET /v1/enrollments/{id}/queue` and `GET /v1/queue`
 
 The command queue (one entry per command per enrollment) in the order queued. The first is limited to one enrollment; `/v1/queue` spans enrollments and takes the enrollment as `id=`.
@@ -1696,6 +1711,7 @@ The command queue (one entry per command per enrollment) in the order queued. Th
 | `status` | Case-insensitive: `pending` (or `queued`: no answer yet), `acknowledged`, `error` (matches `Error` and `CommandFormatError`), `notnow`. Empty: all. Any other value matches nothing (empty list, not an error) |
 | `type` | `RequestType` filter (resolved by looking up up to 50,000 commands of that type) |
 | `command` | Command UUID filter |
+| `include` | `result` adds `result_plist` to each entry that has been answered |
 | `cursor`, `limit` | Paging |
 
 Response `200`: `{"queue": [...], "next": "..."}`. Row fields:
@@ -1711,6 +1727,7 @@ Response `200`: `{"queue": [...], "next": "..."}`. Row fields:
 | `queued_at` | RFC 3339 | |
 | `result_at` | RFC 3339 | omitted until answered |
 | `not_now_tally` | int | omitted when 0 |
+| `result_plist` | string | the XML plist the device sent as its answer; only with `include=result`, only when answered (it can hold secrets) |
 
 Errors: `400 {"error": ...}`.
 
@@ -2007,35 +2024,30 @@ curl -u fleetcore:$API_KEY -X POST $HOST/v1/vpp/main/assign \
   -H 'Content-Type: application/json' -d '{"adam_ids":["497799835"],"serials":["C02XXXXXXXXX"]}'
 ```
 
-### Migration
+### Enrollment links
 
-Source: `fleetcore/server/server.go`, `http/mdm/mdm.go`, `service/request.go`.
+Source: `fleetcore/enrolllink`. Mount: `/v1/enrollment-links` (management login).
 
-#### `/v1/migration`
+`POST /v1/enrollment-links` mints a code that opens the profile download while enrollment is closed and puts parameters in the profile's check-in URLs.
 
-Mounted only when the server runs with `-migration` (`Migration: true`). It takes check-in messages from enrollments of another NanoMDM-family server (see `cmd/nano2nano`) and creates the enrollments here without a certificate check, so devices keep their enrollment when the MDM address moves. It uses the MDM service from before the certificate-auth wrapper. The method is not checked (use `PUT`). Management-API auth applies.
+| Field | Type | Notes |
+|---|---|---|
+| `user` | string | a label kept with the link |
+| `url_params` | object of strings | added to the query of `ServerURL` (and `CheckInURL`) in the profile; the device sends them on every request and the webhook returns them as `url_params`. Keys at most 64 characters, values at most 512 |
+| `ttl_seconds` | int | 0 means 7 days; at most 7776000 (90 days); otherwise `422` |
+| `single_use` | bool | the code works once |
 
-Request body: one raw check-in plist (Content-Type is not checked; it is the same `application/x-apple-aspen-mdm-checkin` plist body a device sends). Documented message types are `Authenticate`, `TokenUpdate` and `SetBootstrapToken`. The enrollment identity is taken from the request the same way as for the device endpoints (certificate/enrollment ID headers as configured), so supply the enrollment ID the same way nano2nano does.
-
-| Status | When |
-|---|---|
-| `200` | Accepted; the body is empty for these message types |
-| `400` | The plist is not a valid check-in |
-| other | Status carried by the service error, `500` otherwise (plain text) |
-
-Inconsistency: the handler is the generic check-in handler, so it also processes `CheckOut`, `UserAuthenticate`, `GetBootstrapToken`, `DeclarativeManagement` and `GetToken` messages, not only the three documented. Also, on an error the code writes the error status and then still writes the (empty) response bytes.
+`201` with `id`, `code` (shown once; only a hash is stored), `url` (`<base>/enroll?code=<code>`), `user`, `url_params`, `single_use`, `uses`, `created_at`, `created_by`, `expires_at`. `GET /v1/enrollment-links/{id}` returns the record without the code (`uses`, `used_at`); `404` if unknown. `DELETE /v1/enrollment-links/{id}` revokes it (`204`, repeatable). `GET /enroll?code=<code>` returns the profile (a fresh one-use SCEP challenge each time); an unknown, expired, revoked or used single-use code is treated as no code (`403` when enrollment is closed). The code is also read at `/enroll/byod`, where it only adds its parameters.
 
 ```sh
-curl -u fleetcore:$API_KEY -X PUT --data-binary @tokenupdate.plist $HOST/v1/migration
+curl -u fleetcore:$API_KEY -d '{"user":"kim","url_params":{"invite":"q7Xk2c"},"ttl_seconds":86400}' $HOST/v1/enrollment-links
 ```
 
-### NanoMDM's own API
+### Push, raw commands and the push certificate
 
-Source: `http/api/v1.go`, `api.go`, `pushcert.go`, `escrowkeyunlock.go`, `api/`. Registered by `httpapi.HandleAPIv1("/v1", ...)` behind the same management auth. Multiple enrollment IDs are given as a comma-separated list in the URL path. The path is used as is (no URL decoding beyond Go's, no whitespace trimming), so IDs containing commas or slashes cannot be addressed.
+Source: `http/api/v1.go`, `api.go`, `pushcert.go`, `escrowkeyunlock.go`, `api/`. Registered by `httpapi.HandleAPIv1("/v1", ...)` behind the same management auth. Multiple enrollment IDs are given as a comma-separated list in the URL path. The path is used as is, so IDs containing commas or slashes cannot be addressed. `/v1/push/` takes GET, PUT or POST and `/v1/enqueue/` PUT or POST; any other method is `405`.
 
-Neither `/v1/push/` nor `/v1/enqueue/` checks the HTTP method.
-
-#### NanoMDM API result
+#### API result
 
 Returned by push and enqueue (and nested as `result` in `POST /v1/commands`). Responses are pretty-printed with tab indent.
 
@@ -2052,33 +2064,34 @@ Returned by push and enqueue (and nested as `result` in `POST /v1/commands`). Re
 
 HTTP status of push/enqueue: `200` when no errors; `207` when some enrollments failed; `500` when a call-level error occurred or every enrollment failed (also when the path is empty).
 
-#### `GET|PUT /v1/pushcert`
+#### `GET|PUT|DELETE /v1/pushcert`
 
-`GET` returns the stored APNs push certificate's expiry. Query parameter `topic` (required), e.g. `com.apple.mgmt.External.xxxxx`.
+The APNs topic comes from the stored certificate, not from configuration. A certificate stored while the server runs takes effect at once for enrollment profiles and pushes.
 
-Response `200`: `{"topic": "...", "not_after": "RFC 3339"}`.
+`GET` returns the active certificate (the one stored last), or the one named by the optional `topic` query parameter. Response `200`: `{"topic": "...", "not_after": "RFC 3339", "subject": "UID=com.apple.mgmt.External.…,CN=APSP:…"}`; the key is never returned. `404` `{"error": "no push certificate is stored"}` when there is none.
 
-| Status | When |
-|---|---|
-| `400` | `{"error": "missing required query parameter: topic"}` |
-| `500` | Certificate not found or cannot be parsed (`{"error": ...}`) |
-| `405` | Any method other than GET/PUT (plain text) |
-
-`PUT` uploads the push certificate and its unencrypted private key. Body is raw PEM (certificate and key, in either order; blocks mashed together without a newline are tolerated). Content type is not checked. Response `200` with the same `{topic, not_after}` shape; the topic comes from the certificate's UID.
+`PUT` uploads the push certificate and its unencrypted private key. Body is raw PEM (certificate and key, in either order; blocks mashed together without a newline are tolerated). Content type is not checked. Response `200` with the same `{topic, not_after, subject}` shape; the topic comes from the certificate's UID. The same topic replaces the stored certificate; a new topic becomes the active one and the older stays.
 
 | Status | When |
 |---|---|
 | `400` | Unusable PEM: unrecognized PEM type, encrypted key, cert/key pair mismatch, cert unparseable, no topic |
 | `500` | Body read or storage failure |
 
+`DELETE` removes the active certificate and key (or the one `topic` names) and answers `204`, whether or not there was one. Enrollment profile endpoints answer `503` while no certificate is stored.
+
+| Status | When |
+|---|---|
+| `405` | Any other method (`Allow: GET, PUT, DELETE`) |
+
 ```sh
-curl -u fleetcore:$API_KEY "$HOST/v1/pushcert?topic=com.apple.mgmt.External.0000"
+curl -u fleetcore:$API_KEY $HOST/v1/pushcert
 cat push.pem push.key | curl -u fleetcore:$API_KEY -T - $HOST/v1/pushcert
+curl -u fleetcore:$API_KEY -X DELETE $HOST/v1/pushcert
 ```
 
 #### `/v1/push/{id[,id...]}`
 
-Sends an APNs push ("wake up and check in") to one or more enrollments. No body, no query parameters. Response: the NanoMDM API result above (`push_result` per ID).
+Sends an APNs push ("wake up and check in") to one or more enrollments. No body, no query parameters. Response: the API result above (`push_result` per ID).
 
 ```sh
 curl -u fleetcore:$API_KEY $HOST/v1/push/00008103-001234567890001E,00008103-001234567890001F
@@ -2092,7 +2105,7 @@ Enqueues a raw MDM command plist (the body) to one or more enrollments, then pus
 |---|---|
 | `nopush` | Any non-empty value (including `0`) skips the push |
 
-Request body: the full command plist (`CommandUUID` and `Command` with `RequestType`). Response: the NanoMDM API result, with `command_uuid` and `request_type` filled in.
+Request body: the full command plist (`CommandUUID` and `Command` with `RequestType`). Response: the API result, with `command_uuid` and `request_type` filled in.
 
 | Status | When |
 |---|---|
@@ -2256,9 +2269,11 @@ The event log, its types and the subscription API are in [Events and subscriptio
 
 **Guarantees.** At least once, in the order of the database's change stream, per tenant. The resume position is saved after each change, so a restart repeats at most the last one. One process per tenant relays at a time (a lease in the database); another takes over when the holder stops.
 
-### MicroMDM-compatible webhook (embedding only)
+### Webhook events (`-webhook-url`)
 
-When it is turned on, `-webhook-url` (`server.Config.WebhookURL`, with `-webhook-hmac-key`) makes the MDM service post every check-in and command report as the MicroMDM-style envelope `EventJson` (`service/webhook`): `topic` (`mdm.Authenticate`, `mdm.TokenUpdate`, `mdm.CheckOut`, `mdm.UserAuthenticate`, `mdm.SetBootstrapToken`, `mdm.GetBootstrapToken`, `mdm.GetToken`, `mdm.DeclarativeManagement`, `mdm.Connect`), `event_id`, `created_at`, and `checkin_event` or `acknowledge_event` (`udid`, `enrollment_id`, `ids`, `raw_payload` base64 of the device's plist, `url_params`, `token_update_tally` on TokenUpdate). Any status other than 200 is an error. With a key, the body is signed in `X-Hmac-Signature` (base64 HMAC-SHA256). The event relay and subscriptions are the richer way to follow what happens.
+`-webhook-url` (`server.Config.WebhookURL`, with `-webhook-hmac-key`) makes the MDM service post every check-in and command report as a JSON envelope (`service/webhook`): `topic` (`mdm.Authenticate`, `mdm.TokenUpdate`, `mdm.CheckOut`, `mdm.UserAuthenticate`, `mdm.SetBootstrapToken`, `mdm.GetBootstrapToken`, `mdm.GetToken`, `mdm.DeclarativeManagement`, `mdm.Connect`), `event_id`, `created_at`, and `checkin_event` or `acknowledge_event` with `udid`, `enrollment_id`, `ids` (`id`, `parent_id`, `type`: the normalized enrollment ID, `UDID:GUID` for a user channel), `raw_payload` (base64 of the device's plist), `url_params` (the request URL's query, such as an invite token), `token_update_tally` on TokenUpdate, and `status` and `command_uuid` on command reports (`status` is `Idle` for a device with nothing to report). With a key, the body is signed in `X-Hmac-Signature` (base64 of HMAC-SHA256 of the body). Exact shapes: [fleet-integration.md](fleet-integration.md#webhook-events).
+
+Delivery is durable. Each event is written to a MongoDB outbox (collection `webhook_outbox`, sealed with the tenant's key, kept seven days) as soon as the request is handled, and one dispatcher per tenant (a lease in the database) posts them oldest first, one at a time. A `200` answer deletes the event; any other status or a failure to connect or answer within 15 seconds keeps it and tries again after 1 second, doubling to 2 minutes, and later events wait so order is kept. Delivery is at least once. `GET /v1/webhook/status` (management login) answers `{"url", "pending", "oldest_at", "head_attempts", "last_delivered_at", "last_error", "last_error_at"}`.
 
 ### UserAuthenticate bridge (`-ua-verify-url`)
 
@@ -2286,11 +2301,11 @@ The bridge computes the HTTP digest (RFC 2617: `MD5(MD5(user:realm:password):non
 
 How the code works today; none of these is a recommendation.
 
-- **Enrollment is closed unless you open it.** `/enroll` needs `-enroll-secret`, `-enroll-auth-url` or `-enroll-open`. With `-enroll-open` anyone who can reach the server gets a profile and a one-use SCEP challenge.
+- **Enrollment is closed unless you open it.** `/enroll` needs an enrollment link, `-enroll-secret`, `-enroll-auth-url` or `-enroll-open`. With `-enroll-open` anyone who can reach the server gets a profile and a one-use SCEP challenge.
 - **The API key's user name is ignored,** only the password is checked; named keys (`-api-keys`) give per-caller audit. Use `-admin-ca` for certificate-based callers; both can be required together.
 - **Defaults.** `-cert-source` and `server.Config` both default to `tls`.
 - **Command status.** `POST /v1/commands` answers `207` when some devices were not queued or not pushed; `result.status.*` says which.
-- **Methods.** `/v1/migration` takes PUT or POST; `/v1/enqueue/` PUT or POST; `/v1/push/` GET, PUT or POST. Anything else is `405`.
+- **Methods.** `/v1/enqueue/` PUT or POST; `/v1/push/` GET, PUT or POST. Anything else is `405`.
 - **ACME.** `hardware-identifier` orders are refused unless `-acme-allow-unassigned` is set, because only serial numbers are looked up against what Apple assigned.
 - **Events need a replica set and change stream access.** A MongoDB login restricted per database must be allowed to open a change stream on its database.
 - **Metrics refresh.** The database gauges are at most 15 seconds old; scrape no more often than that for no benefit.

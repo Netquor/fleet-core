@@ -9,9 +9,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/micromdm/nanomdm/docstore"
-	"github.com/micromdm/nanomdm/docstore/postgres"
-	"github.com/micromdm/nanomdm/fleetcore/vault/docstorage"
+	"github.com/netquor/fleetcore/docstore"
+	"github.com/netquor/fleetcore/docstore/postgres"
+	"github.com/netquor/fleetcore/fleetcore/vault/docstorage"
 )
 
 // openDocs makes the document backend for the chosen store. For mongo it returns nil: the server then builds the MongoDB backend itself on the database it already has, and brings earlier data along.

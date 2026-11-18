@@ -1,6 +1,6 @@
 # fleetcore
 
-fleetcore is an Apple MDM in one binary, built on NanoMDM and MongoDB: the MDM protocol, a SCEP certificate authority, enrollment profiles, TLS, Automated Device Enrollment, a JSON command API, blueprints (desired state with groups and staged rollouts), declarative device management, software update enforcement, and platform-aware profiles. It follows Apple's published definitions as they change. It stands alone: it needs a MongoDB replica set, an Apple push certificate and a public HTTPS name, and nothing else. Any product can manage it through its HTTP API.
+fleetcore is an Apple MDM in one binary, on MongoDB: the MDM protocol, a SCEP certificate authority, enrollment profiles, TLS, Automated Device Enrollment, a JSON command API, blueprints (desired state with groups and staged rollouts), declarative device management, software update enforcement, and platform-aware profiles. It follows Apple's published definitions as they change. It stands alone: it needs a MongoDB replica set, an Apple push certificate and a public HTTPS name, and nothing else. Any product can manage it through its HTTP API.
 
 Every endpoint is in [api-reference.md](api-reference.md). What is in the roadmap and what is not yet built is in [fleetcore-roadmap.md](fleetcore-roadmap.md).
 
@@ -13,14 +13,17 @@ You need:
 - A public HTTPS name devices can reach, for example `https://mdm.example.com`.
 
 ```sh
-docker run --rm fleetcore keygen            # a master key; keep it somewhere safe
+make image                                  # builds bin/fleetcore-linux with the host Go toolchain, then the image from it
+docker run --rm fleetcore:dev keygen        # a master key; keep it somewhere safe
 FLEETCORE_URL=https://mdm.example.com \
 FLEETCORE_API_KEY=$(openssl rand -hex 32) \
 FLEETCORE_MASTER_KEY=<the key> \
-docker compose -f deploy/fleetcore/compose.yaml up --build
+FLEETCORE_ENROLL_SECRET=<a code> \
+FLEETCORE_IMAGE=fleetcore:dev \
+docker compose -f deploy/fleetcore/compose.yaml up
 ```
 
-Then upload the push certificate and key (`PUT /v1/pushcert`), and send a device to `https://mdm.example.com/enroll?code=<FLEETCORE_ENROLL_SECRET>`. **Enrollment is closed unless you open it:** set `FLEETCORE_ENROLL_SECRET` (a code people need), `FLEETCORE_ENROLL_AUTH_URL` (a forward-auth gate that decides), or `FLEETCORE_ENROLL_OPEN=1` (anyone who can reach the server gets a profile). ADE and account-driven enrollment authenticate the device or person themselves. Without Docker: `make fleetcore` builds the binary.
+Then upload the push certificate and key (`PUT /v1/pushcert`: see [Push certificate](#push-certificate); there is nothing to configure or restart), and send a device to `https://mdm.example.com/enroll?code=<FLEETCORE_ENROLL_SECRET>` or to an [enrollment link](#enrollment-links). **Enrollment is closed unless you open it:** mint an [enrollment link](#enrollment-links), or set `FLEETCORE_ENROLL_SECRET` (a code people need), `FLEETCORE_ENROLL_AUTH_URL` (a forward-auth gate that decides), or `FLEETCORE_ENROLL_OPEN=1` (anyone who can reach the server gets a profile). ADE and account-driven enrollment authenticate the device or person themselves. Without Docker: `make fleetcore` builds `bin/fleetcore`. A whole tenant stack (MongoDB, fleetcore, and the Fleet half) is described in [tenant-stack.md](tenant-stack.md).
 
 TLS can end at fleetcore (`-tls-cert`/`-tls-key`, or `-autocert host` for Let's Encrypt; devices then authenticate with the certificate they got from SCEP) or at a proxy in front (`-cert-source signature`: devices sign their requests, so the proxy needs nothing special).
 
@@ -35,16 +38,17 @@ Every option is a flag or an environment variable.
 | `FLEETCORE_DB` | `-db` | database name (default `fleetcore`) |
 | `FLEETCORE_STORE` | `-store` | database for the features stored through the document port: `mongo` (default) or `postgres`. Today that is the vault; everything else stays on MongoDB. See [storage-backends](storage-backends.md) |
 | `FLEETCORE_PG_URL` | `-pg-url` | PostgreSQL connection URL, required with `-store=postgres` (for example `postgres://user:pass@host:5432/fleetcore`) |
+
+**What is behind a storage port today.** The vault (`fleetcore/vault`, over `docstore`) and the listing API (`fleetcore/listing`: enrollments, the command queue and history, with `storage/mongodb` as its adapter) depend on ports, so the HTTP handlers know no database. Everything else is MongoDB-only by decision, not by accident: the MDM core (`storage/mongodb`) and the feature packages that open collections themselves (`blueprints`, `ddm`, `workflows`, `outbox`, `enrolllink`, `applicability`, `osreleases`, `acme`, `provision`, `schemas`). A PostgreSQL fleetcore means moving those packages onto `docstore` one at a time, the way the vault was moved; the port and its conformance suite exist, the packages have not been moved.
 | `FLEETCORE_TENANT` | `-tenant` | tenant id, when tenants share a database; empty when the database belongs to one tenant |
-| `FLEETCORE_TOPIC` | `-topic` | the push certificate's topic |
 | `FLEETCORE_ORG` | `-org` | organization name on the CA and the profile |
 | `FLEETCORE_CERT_SOURCE` | `-cert-source` | `tls`, `signature` or `header` |
 | `FLEETCORE_TLS_CERT`, `FLEETCORE_TLS_KEY`, `FLEETCORE_AUTOCERT` | | TLS ends here |
 | `FLEETCORE_API_KEY` | `-api-key` | management API key (basic auth; the password is the key, the user name is ignored) |
 | `FLEETCORE_API_KEYS` | `-api-keys` | further keys as `name:key,name:key`; calls are logged and audited under the name |
 | `FLEETCORE_ENROLL_SECRET`, `FLEETCORE_ENROLL_AUTH_URL`, `FLEETCORE_ENROLL_OPEN` | `-enroll-secret`, `-enroll-auth-url`, `-enroll-open` | who may download the enrollment profile; closed if none is set |
-| `FLEETCORE_SEPARATE_CHECKIN`, `FLEETCORE_SCEP_VALIDITY_DAYS`, `FLEETCORE_CHALLENGE_TTL`, `FLEETCORE_ALLOW_RETROACTIVE` | `-separate-checkin`, `-scep-validity-days`, `-challenge-ttl`, `-allow-retroactive` | check-in at `/checkin`; identity certificate lifetime (365); SCEP challenge lifetime (24h); associate older enrollments with a certificate on their next check-in |
-| `FLEETCORE_WEBHOOK_URL`, `FLEETCORE_WEBHOOK_HMAC_KEY` | `-webhook-url`, `-webhook-hmac-key` | MicroMDM-style event for every check-in and command report |
+| `FLEETCORE_SEPARATE_CHECKIN`, `FLEETCORE_SCEP_VALIDITY_DAYS`, `FLEETCORE_CHALLENGE_TTL` | `-separate-checkin`, `-scep-validity-days`, `-challenge-ttl` | check-in at `/checkin`; identity certificate lifetime (365); SCEP challenge lifetime (24h) |
+| `FLEETCORE_WEBHOOK_URL`, `FLEETCORE_WEBHOOK_HMAC_KEY` | `-webhook-url`, `-webhook-hmac-key` | post every check-in and command report as a webhook event, stored first and retried until the receiver answers 200 (see [Webhook events](#webhook-events)) |
 | `FLEETCORE_NO_METRICS`, `FLEETCORE_METRICS_TOKEN` | `-metrics`, `-metrics-token` | `/metrics` (on by default) and the bearer token a scraper uses |
 | `FLEETCORE_RELAY_TYPES`, `FLEETCORE_EVENTS_ALLOW_PRIVATE` | `-relay-types`, `-events-allow-private` | event types the NATS and webhook sinks take; let subscriptions point at private addresses |
 | `FLEETCORE_ADMIN_CA` | `-admin-ca` | management API requires a client certificate from this CA |
@@ -54,7 +58,6 @@ Every option is a flag or an environment variable.
 | `FLEETCORE_NO_FEEDS` | `-no-feeds` | do not contact Apple's schema, release and GDMF feeds |
 | `FLEETCORE_UA_REALM`, `FLEETCORE_UA_USERS`, `FLEETCORE_UA_VERIFY_URL`, `FLEETCORE_UA_VERIFY_SECRET`, `FLEETCORE_UA_REQUIRE_TOKEN` | `-ua-realm`, `-ua-users`, `-ua-verify-url`, `-ua-verify-secret`, `-ua-require-token` | the UserAuthenticate handshake |
 | `FLEETCORE_RELAY_NATS`, `FLEETCORE_RELAY_NATS_PREFIX`, `FLEETCORE_RELAY_JETSTREAM`, `FLEETCORE_RELAY_WEBHOOK`, `FLEETCORE_RELAY_WEBHOOK_SECRET` | `-relay-nats`, `-relay-nats-prefix`, `-relay-jetstream`, `-relay-webhook`, `-relay-webhook-secret` | the event relay |
-| `FLEETCORE_MIGRATION`, `FLEETCORE_MIGRATE_CA` | `-migration`, `-migrate-ca` | accept enrollments from another NanoMDM-family server |
 
 Subcommands for operators: `fleetcore keygen`, `fleetcore tenant-key`, `fleetcore mongo-user`, `fleetcore ua-hash`. `fleetcore -rekey` seals everything stored with the current key and exits.
 
@@ -75,9 +78,31 @@ The enrollment type is recorded and blueprints can scope on it (a rule on `enrol
 
 Define the DEP profile with a typed API (`POST /v1/dep/profiles/{name}`: URL, skipped panes, await-configuration, supervision, org details) rather than by hand through the proxy; it is checked and uploaded, and assigned. "Device assigned" events from DEP feed blueprints (a new serial is placed in its groups before it first checks in) and pre-license apps by serial.
 
+### Push certificate
+
+The APNs topic is not configuration: it is in the push certificate, and the certificate is in the database. `PUT /v1/pushcert` takes the certificate and its unencrypted key (PEM, concatenated, as the body); the topic is read from the certificate and is in effect at once. Enrollment profile endpoints (`/enroll`, `/enroll/ade`, `/enroll/byod`) answer **503** until there is a certificate, and carry its topic from the next request after the upload; nothing is restarted, and a server that starts again finds the topic in storage.
+
+- `GET /v1/pushcert` returns `topic`, `not_after` and `subject` of the active certificate (404 when there is none); `?topic=` names another. The key is never returned.
+- `PUT` of a certificate for a topic already stored replaces it (the push service reloads it); one for a new topic becomes the active one and the older stays, so devices enrolled under it can still be pushed to.
+- `DELETE /v1/pushcert` removes the active certificate and key (`?topic=` names one) and answers 204 whether or not there was one.
+
+### Enrollment links
+
+`POST /v1/enrollment-links` mints a code for one person or invitation: `{"user": "kim@example.com", "url_params": {"invite": "…"}, "ttl_seconds": 86400, "single_use": false}`. The answer has the `url` to send (`https://mdm.example.com/enroll?code=…`). A code opens the profile download even though enrollment is closed, and each `url_params` entry is added to the query of the check-in and command URLs in the profile (`/mdm?invite=…`), so every request of the enrolled device carries it and the webhook event returns it as `url_params`. Only a hash of the code is stored. A link lives 7 days by default (90 at most), can be single-use, and `DELETE /v1/enrollment-links/{id}` revokes it. Each profile download gets its own one-use SCEP challenge. The same code works at `/enroll/byod`, where it only adds its parameters (the person still signs in).
+
+### Webhook events
+
+`-webhook-url` posts one JSON event for every check-in and command report, signed with `X-Hmac-Signature` (base64 of HMAC-SHA256 of the body with `-webhook-hmac-key`). The shapes are in [fleet-integration.md](fleet-integration.md#webhook-events): `mdm.Authenticate`, `mdm.TokenUpdate` (with `token_update_tally`), `mdm.CheckOut`, `mdm.UserAuthenticate`, `mdm.SetBootstrapToken`, `mdm.GetBootstrapToken`, `mdm.GetToken`, `mdm.DeclarativeManagement`, and `mdm.Connect` for command results and `Idle`; each carries the enrollment `ids` (a user channel is `UDID:GUID` with its parent), `url_params`, and the device's own plist, base64, as `raw_payload`.
+
+Events are not posted from the device's request. Each is stored in an outbox (MongoDB, sealed with the tenant key) and one dispatcher per tenant posts them oldest first, one at a time, so the receiver sees them in the order the devices sent them. A receiver that is down or answers anything but 200 is retried after 1 second, 2, 4 and so on up to 2 minutes, and later events wait behind it; nothing is dropped for seven days. Delivery is at least once: skip an `event_id` you have handled. `GET /v1/webhook/status` shows what is waiting, how long, and the last error.
+
+### Removing a device
+
+`DELETE /v1/devices/{id}` removes a device and what is kept for it: its enrollments (the device and user channels), the command queue and results, certificate associations, the inventory record with its group memberships and tags, what blueprints applied, declarations and their status, workflow records and vault secrets (the vault's audit trail stays and notes the removal). It answers 204 for a device that was never there too, so it can be repeated. A device that is still enrolled and checks in again appears again as a new device.
+
 ### Listing devices, enrollments and the queue
 
-`GET /v1/devices`, `/v1/enrollments`, `/v1/enrollments/{id}`, `/v1/enrollments/{id}/queue`, `/v1/queue`: filters by platform, enrollment type, group, state, serial; opaque keyset cursors (`limit`, `cursor`, `next`), so a page never skips or repeats rows while the fleet changes. Results never include sealed data.
+`GET /v1/devices`, `/v1/enrollments`, `/v1/enrollments/{id}`, `/v1/enrollments/{id}/queue`, `/v1/queue`: filters by platform, enrollment type, group, state, serial; opaque keyset cursors (`limit`, `cursor`, `next`), so a page never skips or repeats rows while the fleet changes. Results never include sealed data. `include=result` on a queue listing adds each answer as the plist the device sent, and `GET /v1/queue/summary` counts the commands nobody has answered (`pending`, `stale_pending` older than `older_than`, and the enrollments those belong to).
 
 ### Device workflows
 
@@ -113,8 +138,7 @@ At least once, in order, per tenant; `id` is stable for repeats. One process per
 
 ### Moving from another MDM
 
-- **From a NanoMDM-family server** (NanoMDM on file, MySQL, PostgreSQL or a key-value store): enrollments move without the devices doing anything. Start fleetcore with `-migration` (and `-migrate-ca old-scep-ca.pem` so the identity certificates the old server issued are accepted while the fleet moves), run `nano2nano -storage … -storage-dsn … -url https://fleetcore/v1/migration -key KEY` against the old storage, and move the DNS name or the old server's MDM address. The enrollments arrive as the check-ins the old server stored, with their push tokens and topic, so the same push certificate must be uploaded. Remove `-migration` and `-migrate-ca` when done.
-- **From anything else** a device cannot be moved in place (its enrollment belongs to the old server's push certificate and identity), so it enrolls again; what can move is what you know about it. `POST /v1/devices/import` takes a CSV from the old product (`Content-Type: text/csv`; the serial number, name, user, groups and tags columns are recognized by common names, or named with `columns=serial:Serial Number,name:Computer Name`) or JSON `{"devices":[{"serial","name","groups","tags"}]}`, and records for each serial number what to do when it enrolls here (name, static groups, tags), and does it at once for any device that already has. Unknown groups are an error for their row, or are created with `create_groups=true`. `GET /v1/devices/expected` lists the records.
+- **From any other MDM** a device cannot be moved in place (its enrollment belongs to the old server's push certificate and identity), so it enrolls again; what can move is what you know about it. `POST /v1/devices/import` takes a CSV from the old product (`Content-Type: text/csv`; the serial number, name, user, groups and tags columns are recognized by common names, or named with `columns=serial:Serial Number,name:Computer Name`) or JSON `{"devices":[{"serial","name","groups","tags"}]}`, and records for each serial number what to do when it enrolls here (name, static groups, tags), and does it at once for any device that already has. Unknown groups are an error for their row, or are created with `create_groups=true`. `GET /v1/devices/expected` lists the records.
 
 ### Hardware-bound identity (ACME) and Platform SSO
 
@@ -145,7 +169,7 @@ A proxy that rewrites every query to add the tenant would give the shared layout
 - A rewriting proxy has to understand every command that can touch data: `find`, `aggregate` with `$lookup`, `$unionWith`, `$graphLookup`, `$out` and `$merge`, update pipelines, `findAndModify`, bulk writes, transactions, change streams, cursors. Anything it misses is a cross-tenant read, and it has to keep up with every MongoDB release. That is a security product to maintain, and it would hold every tenant's data behind one component.
 - The alternative that is a real boundary, a gateway that offers typed operations instead of queries and takes the tenant from the caller's certificate, means turning the whole storage layer into an RPC service. It is the right move if tenants ever need to be dense *and* cluster-enforced; it is not needed while a dedicated database per tenant is available for those who need enforcement.
 
-What is done instead, in three independent layers: the cluster enforces the boundary where it can (a database and a certificate user per tenant); cryptography enforces it where it cannot (secrets sealed under a key only the tenant's server holds); and the software's own scoping is checked two ways, so it does not depend on every future change remembering it: a source check (`tenantlint`) that fails if a query on a shared collection is not scoped or a write not stamped, and a runtime check that watches every command sent to MongoDB while the tests run (the whole server, the NanoMDM storage suite and the blueprint suite run as one tenant of a shared database) and fails on any command that would read or write across tenants, including filters built at run time. For field-level protection beyond that, MongoDB's client-side field encryption can sit on top of the sealing described below.
+What is done instead, in three independent layers: the cluster enforces the boundary where it can (a database and a certificate user per tenant); cryptography enforces it where it cannot (secrets sealed under a key only the tenant's server holds); and the software's own scoping is checked two ways, so it does not depend on every future change remembering it: a source check (`tenantlint`) that fails if a query on a shared collection is not scoped or a write not stamped, and a runtime check that watches every command sent to MongoDB while the tests run (the whole server, the MDM storage suite and the blueprint suite run as one tenant of a shared database) and fails on any command that would read or write across tenants, including filters built at run time. For field-level protection beyond that, MongoDB's client-side field encryption can sit on top of the sealing described below.
 
 ## How a tenant's server proves itself to the cluster
 
@@ -194,7 +218,9 @@ Everything under `/v1` is the management API. For an operator or a control plane
 | `/v1/ddm` | declarative management: support matrix, coverage, per-device state, profile translator |
 | `/v1/applicability` | which payloads apply to which platforms |
 | `/v1/schemas`, `/v1/os-releases` | Apple's definitions and releases in use |
-| `/v1/push`, `/v1/enqueue`, `/v1/pushcert` | NanoMDM's own API |
+| `/v1/push`, `/v1/enqueue`, `/v1/pushcert`, `/v1/escrowkeyunlock` | wake devices, queue a raw command plist, the push certificate, Activation Lock bypass with Apple |
+| `/v1/enrollment-links` | mint, read and revoke enrollment links |
+| `/v1/webhook/status` | whether webhook events are reaching their receiver |
 
 ## A secure cluster, from nothing
 

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/micromdm/nanomdm/mdm"
+	"github.com/netquor/fleetcore/mdm"
 
 	"github.com/micromdm/plist"
 )

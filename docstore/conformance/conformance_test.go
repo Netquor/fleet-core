@@ -18,11 +18,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/micromdm/nanomdm/docstore"
-	"github.com/micromdm/nanomdm/docstore/memstore"
-	dmongo "github.com/micromdm/nanomdm/docstore/mongo"
-	dpg "github.com/micromdm/nanomdm/docstore/postgres"
-	"github.com/micromdm/nanomdm/docstore/storetest"
+	"github.com/netquor/fleetcore/docstore"
+	"github.com/netquor/fleetcore/docstore/memstore"
+	dmongo "github.com/netquor/fleetcore/docstore/mongo"
+	dpg "github.com/netquor/fleetcore/docstore/postgres"
+	"github.com/netquor/fleetcore/docstore/storetest"
 )
 
 type adapter struct {

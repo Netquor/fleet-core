@@ -6,7 +6,7 @@ import (
 	"math/rand/v2"
 	"strings"
 
-	"github.com/micromdm/nanomdm/docstore"
+	"github.com/netquor/fleetcore/docstore"
 )
 
 // Rows added after the adversarial review; each pins a case on which the

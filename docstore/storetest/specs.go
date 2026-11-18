@@ -1,6 +1,6 @@
 package storetest
 
-import "github.com/micromdm/nanomdm/docstore"
+import "github.com/netquor/fleetcore/docstore"
 
 // SchemaDoc is the JSON Schema of the "schemaed" collection. It is one file's
 // worth of schema: the same bytes serve every adapter.

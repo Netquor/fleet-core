@@ -6,8 +6,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/storage"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/storage"
 )
 
 type enqueuer interface {

@@ -3,9 +3,12 @@
 package enroll
 
 import (
+	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/micromdm/plist"
@@ -22,8 +25,12 @@ type Options struct {
 	CheckInURL string
 	// SCEPURL is where the device asks for its identity (https://host/scep).
 	SCEPURL string
-	// Topic is the APNs topic of the push certificate (com.apple.mgmt.External.<uuid>).
+	// Topic is the APNs topic of the push certificate (com.apple.mgmt.External.<uuid>). Leave it empty and set TopicFrom to read it when a profile is made.
 	Topic string
+	// TopicFrom reads the topic when a profile is made, so a push certificate uploaded while the server runs takes effect at once. It returns "" when there is no push certificate yet.
+	TopicFrom func(ctx context.Context) (string, error)
+	// URLParams are added to the query of the check-in and command URLs in the profile, so every request of the enrolled device carries them back (an invite token, for example).
+	URLParams map[string]string
 	// SignMessage makes the device sign every request (Mdm-Signature header); use it when TLS is terminated in front of the server and the client certificate does not reach it.
 	SignMessage bool
 	// ACMEDirectoryURL, if set, makes the device get its identity by ACME with hardware attestation (a key that never leaves the device, proven by a certificate chain from Apple)
@@ -38,8 +45,62 @@ type Options struct {
 	SubjectCN      string
 }
 
+// ErrNoTopic is returned when there is no push certificate yet, so no APNs topic to put in a profile.
+var ErrNoTopic = errors.New("there is no push certificate yet: upload one with PUT /v1/pushcert")
+
+// Resolve fills in the topic from TopicFrom when Topic is empty.
+func (o Options) Resolve(ctx context.Context) (Options, error) {
+	if o.Topic == "" && o.TopicFrom != nil {
+		t, err := o.TopicFrom(ctx)
+		if err != nil {
+			return o, err
+		}
+		if t == "" {
+			return o, ErrNoTopic
+		}
+		o.Topic = t
+	}
+	return o, nil
+}
+
+type paramsKey struct{}
+
+// WithURLParams returns a context whose enrollment profiles carry the parameters (see Options.URLParams); the profile handler reads them from the request's context.
+func WithURLParams(ctx context.Context, p map[string]string) context.Context {
+	return context.WithValue(ctx, paramsKey{}, p)
+}
+
+// URLParamsFrom returns the parameters WithURLParams put in the context.
+func URLParamsFrom(ctx context.Context) map[string]string {
+	p, _ := ctx.Value(paramsKey{}).(map[string]string)
+	return p
+}
+
+func addParams(raw string, p map[string]string) (string, error) {
+	if len(p) == 0 || raw == "" {
+		return raw, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	for k, v := range p {
+		q.Set(k, v)
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
 // Build returns the profile as an XML property list, with the SCEP challenge in it.
 func Build(o Options, challenge string) ([]byte, error) {
+	var err error
+	if o.ServerURL, err = addParams(o.ServerURL, o.URLParams); err != nil {
+		return nil, err
+	}
+	if o.CheckInURL, err = addParams(o.CheckInURL, o.URLParams); err != nil {
+		return nil, err
+	}
 	if o.Identifier == "" || o.ServerURL == "" || o.SCEPURL == "" || o.Topic == "" {
 		return nil, fmt.Errorf("an enrollment profile needs an identifier, a server URL, a SCEP URL and a push topic")
 	}
@@ -154,7 +215,14 @@ func Handler(o Options, challenges ChallengeSource, authorize func(*http.Request
 			http.Error(w, "could not make a challenge", http.StatusInternalServerError)
 			return
 		}
-		body, err := Build(o, pw)
+		po, err := o.Resolve(r.Context())
+		if err == nil {
+			po.URLParams = URLParamsFrom(r.Context())
+		}
+		var body []byte
+		if err == nil {
+			body, err = Build(po, pw)
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return

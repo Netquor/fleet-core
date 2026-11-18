@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/micromdm/nanomdm/fleetcore/commands"
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
+	"github.com/netquor/fleetcore/fleetcore/commands"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
 )
 
 func TestSSOPayloadLayers(t *testing.T) {

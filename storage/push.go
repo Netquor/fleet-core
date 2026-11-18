@@ -3,7 +3,7 @@ package storage
 import (
 	"context"
 
-	"github.com/micromdm/nanomdm/mdm"
+	"github.com/netquor/fleetcore/mdm"
 )
 
 // PushStore retrieves APNs push-related data.

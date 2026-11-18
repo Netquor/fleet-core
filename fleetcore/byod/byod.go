@@ -24,7 +24,7 @@ import (
 	"crypto/rand"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/micromdm/nanomdm/fleetcore/enroll"
+	"github.com/netquor/fleetcore/fleetcore/enroll"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -232,6 +232,11 @@ func Handler(c Config) http.Handler {
 			http.Error(w, "sign in required", http.StatusUnauthorized)
 			return
 		}
+		o, err := c.Profile.Resolve(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		pw, err := c.Challenges.SCEPChallenge()
 		if err != nil {
 			http.Error(w, "could not make a challenge", http.StatusInternalServerError)
@@ -240,7 +245,7 @@ func Handler(c Config) http.Handler {
 		b := make([]byte, 12)
 		_, _ = rand.Read(b)
 		cn := "ue-" + base64.RawURLEncoding.EncodeToString(b)
-		o := c.Profile
+		o.URLParams = enroll.URLParamsFrom(r.Context())
 		o.BYOD, o.ManagedAppleID, o.SubjectCN = true, id.ManagedAppleID, cn
 		body, err := enroll.Build(o, pw)
 		if err != nil {

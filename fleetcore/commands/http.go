@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/micromdm/nanolib/log"
-	nanoapi "github.com/micromdm/nanomdm/api"
-	"github.com/micromdm/nanomdm/push"
-	"github.com/micromdm/nanomdm/storage"
+	nanoapi "github.com/netquor/fleetcore/api"
+	"github.com/netquor/fleetcore/push"
+	"github.com/netquor/fleetcore/storage"
 )
 
 // ResultReader reads what devices answered. The MongoDB storage implements it.

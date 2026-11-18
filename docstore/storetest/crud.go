@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/micromdm/nanomdm/docstore"
+	"github.com/netquor/fleetcore/docstore"
 )
 
 func testRoundtripUnicode(e *env) {

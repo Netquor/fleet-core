@@ -12,10 +12,10 @@ import (
 	mgo "go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
-	"github.com/micromdm/nanomdm/docstore"
-	"github.com/micromdm/nanomdm/docstore/memstore"
-	dmongo "github.com/micromdm/nanomdm/docstore/mongo"
-	"github.com/micromdm/nanomdm/docstore/storetest"
+	"github.com/netquor/fleetcore/docstore"
+	"github.com/netquor/fleetcore/docstore/memstore"
+	dmongo "github.com/netquor/fleetcore/docstore/mongo"
+	"github.com/netquor/fleetcore/docstore/storetest"
 )
 
 func requireMongo(t *testing.T) {

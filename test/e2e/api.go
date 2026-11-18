@@ -8,9 +8,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/test"
-	"github.com/micromdm/nanomdm/test/enrollment"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/test"
+	"github.com/netquor/fleetcore/test/enrollment"
 )
 
 // Doer executes an HTTP request.

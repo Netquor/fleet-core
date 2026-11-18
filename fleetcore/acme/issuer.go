@@ -9,7 +9,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/micromdm/nanomdm/fleetcore/pki"
+	"github.com/netquor/fleetcore/fleetcore/pki"
 )
 
 // Issuer makes the certificate for a verified request.

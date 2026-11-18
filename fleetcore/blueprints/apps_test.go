@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/micromdm/nanomdm/fleetcore/ddm"
+	"github.com/netquor/fleetcore/fleetcore/ddm"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 

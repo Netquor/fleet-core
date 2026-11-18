@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/micromdm/nanomdm/mdm"
+	"github.com/netquor/fleetcore/mdm"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"

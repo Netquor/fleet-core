@@ -8,8 +8,8 @@ import (
 
 	"github.com/micromdm/nanolib/log"
 	"github.com/micromdm/nanolib/log/ctxlog"
-	"github.com/micromdm/nanomdm/http/escrowkeyunlock"
-	"github.com/micromdm/nanomdm/storage"
+	"github.com/netquor/fleetcore/http/escrowkeyunlock"
+	"github.com/netquor/fleetcore/storage"
 )
 
 func fillUnlockParams(v url.Values) *escrowkeyunlock.EscrowKeyUnlockParams {

@@ -16,12 +16,12 @@ import (
 	"time"
 
 	"github.com/micromdm/nanolib/log"
-	"github.com/micromdm/nanomdm/fleetcore/blueprints"
-	"github.com/micromdm/nanomdm/fleetcore/commands"
-	"github.com/micromdm/nanomdm/fleetcore/seal"
-	"github.com/micromdm/nanomdm/fleetcore/vault"
-	"github.com/micromdm/nanomdm/mdm"
 	"github.com/micromdm/plist"
+	"github.com/netquor/fleetcore/fleetcore/blueprints"
+	"github.com/netquor/fleetcore/fleetcore/commands"
+	"github.com/netquor/fleetcore/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/vault"
+	"github.com/netquor/fleetcore/mdm"
 	"github.com/smallstep/pkcs7"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -442,3 +442,9 @@ func (s *Service) unpack(stored string) ([]byte, error) {
 type ErrInvalid string
 
 func (e ErrInvalid) Error() string { return string(e) }
+
+// DeleteDevice forgets the workflow commands that were sent to a device. Running it again is harmless.
+func (s *Service) DeleteDevice(ctx context.Context, device string) error {
+	_, err := s.db.Collection("wf_commands").DeleteMany(ctx, s.scope(bson.D{{Key: "device", Value: device}}))
+	return err
+}

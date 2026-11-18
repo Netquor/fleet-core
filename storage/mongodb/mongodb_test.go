@@ -4,15 +4,16 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/netquor/fleetcore/fleetcore/listing"
 	"os"
 	"strings"
 	"testing"
 
-	"github.com/micromdm/nanomdm/fleetcore/seal"
-	"github.com/micromdm/nanomdm/fleetcore/tenantlint"
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/storage"
-	"github.com/micromdm/nanomdm/test/e2e"
+	"github.com/netquor/fleetcore/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/tenantlint"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/storage"
+	"github.com/netquor/fleetcore/test/e2e"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -22,13 +23,13 @@ var _ storage.AllStorage = (*MongoDBStorage)(nil)
 
 // The shared end-to-end suite against a real MongoDB replica set:
 //
-//	NANOMDM_MONGODB_STORAGE_TEST_URI='mongodb://127.0.0.1:27117/nanomdm_test?replicaSet=rs0' go test ./storage/mongodb
+//	MONGO_TEST_URI='mongodb://127.0.0.1:27117/fleetcore_test?replicaSet=rs0' go test ./storage/mongodb
 //
 // Each run uses a fresh database (the one in the URI, dropped first), so point it at a scratch one.
 func TestMongoDB(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 
@@ -53,9 +54,9 @@ func TestMongoDB(t *testing.T) {
 
 // A plist is kept as native BSON beside its raw XML, so the contents can be queried in the database.
 func TestMongoDBNativeDocuments(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	s, err := New(ctx, WithURI(uri), WithoutIndexes())
@@ -87,9 +88,9 @@ func TestMongoDBNativeDocuments(t *testing.T) {
 // Tenants that share collections: the shared end-to-end suite passes for each tenant on its own (with the same device ids in both: nothing may collide or leak),
 // and a store bound to one tenant cannot see or change another's data through any method.
 func TestMongoDBSharedTenants(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	monitors := map[string]*tenantlint.Monitor{}
@@ -227,9 +228,9 @@ func TestMongoDBSharedTenants(t *testing.T) {
 
 // Sealed mode: the whole conformance suite passes with the secrets encrypted, and nothing that holds a secret is readable in the database.
 func TestMongoDBSealed(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	ring, err := seal.NewKeyring(bytes.Repeat([]byte{7}, 32))
@@ -290,9 +291,9 @@ func assertSealed(t *testing.T, ctx context.Context, s *MongoDBStorage) {
 
 // Data written before sealing was on is still read, and the rekey pass seals it (and a rotated key takes over).
 func TestMongoDBRewrap(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	plain, err := New(ctx, WithURI(uri), WithoutIndexes())
@@ -347,9 +348,9 @@ func TestMongoDBRewrap(t *testing.T) {
 
 // Paging through the queue, enrollments and history shows every row once, in order, even when rows are added between pages.
 func TestMongoDBPaging(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	s, err := New(ctx, WithURI(uri), WithTenant("acme"), WithoutIndexes())
@@ -386,7 +387,7 @@ func TestMongoDBPaging(t *testing.T) {
 	var seen []string
 	after := ""
 	for page := 0; page < 20; page++ {
-		rows, next, err := s.ListQueue(ctx, QueueFilter{ID: "dev"}, Page{After: after, Limit: 7})
+		rows, next, err := s.ListQueue(ctx, listing.QueueFilter{ID: "dev"}, listing.Page{After: after, Limit: 7})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -416,21 +417,21 @@ func TestMongoDBPaging(t *testing.T) {
 		}
 		dup[u] = true
 	}
-	if rows, _, _ := s.ListQueue(ctx, QueueFilter{ID: "dev", RequestType: "ProfileList"}, Page{}); len(rows) != 5 {
+	if rows, _, _ := s.ListQueue(ctx, listing.QueueFilter{ID: "dev", RequestType: "ProfileList"}, listing.Page{}); len(rows) != 5 {
 		t.Errorf("by request type: %d", len(rows))
 	}
-	hist, next, err := s.ListCommands(ctx, "", false, Page{Limit: 10})
+	hist, next, err := s.ListCommands(ctx, "", false, listing.Page{Limit: 10})
 	if err != nil || len(hist) != 10 || next == "" || hist[0].CommandUUID != "LATE" {
 		t.Errorf("history: %v %v %v", len(hist), next, err)
 	}
-	hist2, _, _ := s.ListCommands(ctx, "", true, Page{After: next, Limit: 10})
+	hist2, _, _ := s.ListCommands(ctx, "", true, listing.Page{After: next, Limit: 10})
 	if len(hist2) != 10 || hist2[0].CommandUUID == hist[9].CommandUUID || hist2[0].Command["Command"] == nil {
 		t.Errorf("second history page: %+v", hist2)
 	}
-	if _, _, err := s.ListQueue(ctx, QueueFilter{}, Page{After: "!!"}); err == nil {
+	if _, _, err := s.ListQueue(ctx, listing.QueueFilter{}, listing.Page{After: "!!"}); err == nil {
 		t.Error("a bad cursor was accepted")
 	}
-	if rows, _, _ := s.ListQueue(ctx, QueueFilter{Status: "acknowledged"}, Page{}); len(rows) != 0 {
+	if rows, _, _ := s.ListQueue(ctx, listing.QueueFilter{Status: "acknowledged"}, listing.Page{}); len(rows) != 0 {
 		t.Errorf("nothing is acknowledged yet: %d", len(rows))
 	}
 }

@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/micromdm/nanomdm/push"
-	"github.com/micromdm/nanomdm/storage"
+	"github.com/netquor/fleetcore/push"
+	"github.com/netquor/fleetcore/storage"
 
 	"github.com/micromdm/nanolib/log"
 )
@@ -29,6 +29,7 @@ type Mux interface {
 type APIStorage interface {
 	storage.PushCertStore
 	storage.PushCertStorer
+	storage.PushCertManager
 	storage.CommandEnqueuer
 }
 
@@ -44,10 +45,11 @@ func handlerName(endpoint string) string {
 // handlers should have that sub-path stripped from the request.
 // The logger is adorned with a "handler" key of the endpoint name.
 func HandleAPIv1(prefix string, mux Mux, logger log.Logger, store APIStorage, pusher push.Pusher) {
-	// register API handlers for push cert retrieval (GET) and upload (PUT)
+	// register API handlers for push cert retrieval (GET), upload (PUT) and removal (DELETE)
 	pushCertLogger := logger.With("handler", handlerName(APIEndpointPushCert))
 	pushCertPUT := NewStorePushCertHandler(store, pushCertLogger)
 	pushCertGET := NewRetrievePushCertHandler(store, pushCertLogger)
+	pushCertDELETE := NewDeletePushCertHandler(store, pushCertLogger)
 	mux.Handle(
 		prefix+APIEndpointPushCert,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +58,10 @@ func HandleAPIv1(prefix string, mux Mux, logger log.Logger, store APIStorage, pu
 				pushCertPUT.ServeHTTP(w, r)
 			case http.MethodGet:
 				pushCertGET.ServeHTTP(w, r)
+			case http.MethodDelete:
+				pushCertDELETE.ServeHTTP(w, r)
 			default:
+				w.Header().Set("Allow", "GET, PUT, DELETE")
 				http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 			}
 		}),

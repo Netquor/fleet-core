@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/micromdm/nanomdm/docstore"
+	"github.com/netquor/fleetcore/docstore"
 )
 
 func (e *env) page(c docstore.Collection, q docstore.Query) docstore.Page {

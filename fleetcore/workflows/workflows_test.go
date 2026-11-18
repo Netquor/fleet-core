@@ -13,14 +13,14 @@ import (
 	"testing"
 	"time"
 
-	docmongo "github.com/micromdm/nanomdm/docstore/mongo"
-	"github.com/micromdm/nanomdm/fleetcore/admin"
-	"github.com/micromdm/nanomdm/fleetcore/blueprints"
-	"github.com/micromdm/nanomdm/fleetcore/seal"
-	"github.com/micromdm/nanomdm/fleetcore/vault"
-	"github.com/micromdm/nanomdm/fleetcore/vault/docstorage"
-	"github.com/micromdm/nanomdm/mdm"
 	"github.com/micromdm/plist"
+	docmongo "github.com/netquor/fleetcore/docstore/mongo"
+	"github.com/netquor/fleetcore/fleetcore/admin"
+	"github.com/netquor/fleetcore/fleetcore/blueprints"
+	"github.com/netquor/fleetcore/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/vault"
+	"github.com/netquor/fleetcore/fleetcore/vault/docstorage"
+	"github.com/netquor/fleetcore/mdm"
 	"github.com/smallstep/pkcs7"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -65,9 +65,9 @@ type env struct {
 }
 
 func setup(t *testing.T) *env {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	mc, err := mongo.Connect(options.Client().ApplyURI(uri))

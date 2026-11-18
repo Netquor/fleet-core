@@ -3,7 +3,7 @@ package ddm
 import (
 	"sort"
 
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
 )
 
 // PlatformSupport says, for one platform, from which OS version each part of declarative management is available and to which enrollments. It is read from Apple's schemas in use,

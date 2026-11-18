@@ -1,7 +1,7 @@
 # fleetcore with a single-node MongoDB replica set, for trying it out. Not for production: no TLS or authentication to MongoDB (see compose.secure.yaml), and TLS for devices is
 # expected from a proxy in front (the server then reads the device's signed requests: FLEETCORE_CERT_SOURCE=signature).
 #
-#   FLEETCORE_URL=https://mdm.example.com docker compose -f deploy/fleetcore/compose.yaml up --build
+#   make image && FLEETCORE_URL=https://mdm.example.com docker compose -f deploy/fleetcore/compose.yaml up
 services:
   mongo:
     image: mongo:7
@@ -24,7 +24,6 @@ services:
       FLEETCORE_MONGO_URI: mongodb://mongo:27017/?replicaSet=rs0
       FLEETCORE_DB: fleetcore
       FLEETCORE_ORG: ${FLEETCORE_ORG:-My Organization}
-      FLEETCORE_TOPIC: ${FLEETCORE_TOPIC:-}            # com.apple.mgmt.External.<uuid>, from your push certificate
       FLEETCORE_CERT_SOURCE: signature                 # TLS ends at your proxy
       FLEETCORE_API_KEY: ${FLEETCORE_API_KEY:?set a long random API key}
       FLEETCORE_ENROLL_SECRET: ${FLEETCORE_ENROLL_SECRET:?set a code people need to download the enrollment profile (or use FLEETCORE_ENROLL_OPEN=1 instead)}

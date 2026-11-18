@@ -17,15 +17,15 @@ import (
 	"time"
 
 	"github.com/micromdm/nanolib/log/stdlogfmt"
-	"github.com/micromdm/nanomdm/fleetcore/byod"
-	"github.com/micromdm/nanomdm/fleetcore/metrics"
-	"github.com/micromdm/nanomdm/fleetcore/provision"
-	"github.com/micromdm/nanomdm/fleetcore/relay"
-	"github.com/micromdm/nanomdm/fleetcore/seal"
-	"github.com/micromdm/nanomdm/fleetcore/server"
-	"github.com/micromdm/nanomdm/fleetcore/userauth"
-	"github.com/micromdm/nanomdm/storage/mongodb"
 	"github.com/nats-io/nats.go"
+	"github.com/netquor/fleetcore/fleetcore/byod"
+	"github.com/netquor/fleetcore/fleetcore/metrics"
+	"github.com/netquor/fleetcore/fleetcore/provision"
+	"github.com/netquor/fleetcore/fleetcore/relay"
+	"github.com/netquor/fleetcore/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/server"
+	"github.com/netquor/fleetcore/fleetcore/userauth"
+	"github.com/netquor/fleetcore/storage/mongodb"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"golang.org/x/crypto/acme/autocert"
@@ -48,7 +48,6 @@ func main() {
 		listen         = flag.String("listen", env("FLEETCORE_LISTEN", ":9000"), "address to listen on")
 		base           = flag.String("url", env("FLEETCORE_URL", ""), "public base URL devices use, for example https://mdm.example.com")
 		org            = flag.String("org", env("FLEETCORE_ORG", "MDM"), "organization name for the CA and the profile")
-		topic          = flag.String("topic", env("FLEETCORE_TOPIC", ""), "APNs topic of the push certificate (com.apple.mgmt.External.<uuid>)")
 		uri            = flag.String("mongo", env("FLEETCORE_MONGO_URI", "mongodb://127.0.0.1:27017/?replicaSet=rs0"), "MongoDB URI")
 		mongoCert      = flag.String("mongo-cert", env("FLEETCORE_MONGO_CERT", ""), "client certificate and key (PEM) this server authenticates to MongoDB with (MONGODB-X509, no password)")
 		adminCA        = flag.String("admin-ca", env("FLEETCORE_ADMIN_CA", ""), "CA certificate (PEM) whose client certificates may use the management API (mutual TLS); needs TLS terminated by this server")
@@ -72,8 +71,6 @@ func main() {
 		relayTypesFlag = flag.String("relay-types", env("FLEETCORE_RELAY_TYPES", ""), "event types (comma separated, e.g. command.*,device.*) the NATS and webhook sinks take; empty is all")
 		eventsPrivate  = flag.Bool("events-allow-private", os.Getenv("FLEETCORE_EVENTS_ALLOW_PRIVATE") != "", "let event subscriptions point at private and loopback addresses")
 		relaySec       = flag.String("relay-webhook-secret", env("FLEETCORE_RELAY_WEBHOOK_SECRET", ""), "HMAC secret that signs the webhook body")
-		migration      = flag.Bool("migration", os.Getenv("FLEETCORE_MIGRATION") != "", "accept enrollments from another NanoMDM-family server at /v1/migration (see nano2nano)")
-		migrateCA      = flag.String("migrate-ca", env("FLEETCORE_MIGRATE_CA", ""), "PEM file with the old server's device-identity CA(s); certificates they issued are accepted while devices move")
 		enrollSec      = flag.String("enroll-secret", env("FLEETCORE_ENROLL_SECRET", ""), "code required to download the enrollment profile (?code=, bearer token or basic-auth password)")
 		enrollURL      = flag.String("enroll-auth-url", env("FLEETCORE_ENROLL_AUTH_URL", ""), "forward-auth URL: a 2xx answer to the profile request's headers lets it through")
 		enrollOpen     = flag.Bool("enroll-open", os.Getenv("FLEETCORE_ENROLL_OPEN") != "", "let anyone who can reach the server download the enrollment profile")
@@ -81,8 +78,7 @@ func main() {
 		sepCheckin     = flag.Bool("separate-checkin", os.Getenv("FLEETCORE_SEPARATE_CHECKIN") != "", "serve check-ins at /checkin and commands at /mdm")
 		scepDays       = flag.Int("scep-validity-days", func() int { n, _ := strconv.Atoi(env("FLEETCORE_SCEP_VALIDITY_DAYS", "0")); return n }(), "days a device identity certificate lives (default 365)")
 		challengeT     = flag.Duration("challenge-ttl", func() time.Duration { d, _ := time.ParseDuration(env("FLEETCORE_CHALLENGE_TTL", "0")); return d }(), "how long a one-use SCEP challenge works (default 24h)")
-		retroactiv     = flag.Bool("allow-retroactive", os.Getenv("FLEETCORE_ALLOW_RETROACTIVE") != "", "let a device that enrolled before certificates were checked be associated with one on its next check-in")
-		webhookURL     = flag.String("webhook-url", env("FLEETCORE_WEBHOOK_URL", ""), "post every check-in and command report as a MicroMDM-style event")
+		webhookURL     = flag.String("webhook-url", env("FLEETCORE_WEBHOOK_URL", ""), "post every check-in and command report as a webhook event (stored and retried until this URL answers 200)")
 		webhookKey     = flag.String("webhook-hmac-key", env("FLEETCORE_WEBHOOK_HMAC_KEY", ""), "HMAC key that signs those events (X-Hmac-Signature)")
 		acmeOn         = flag.Bool("acme", os.Getenv("FLEETCORE_ACME") != "", "serve ACME with Apple device attestation at /acme (hardware-bound device identities)")
 		acmeEnroll     = flag.Bool("acme-for-enrollment", os.Getenv("FLEETCORE_ACME_FOR_ENROLLMENT") != "", "enrollment profiles ask for the identity by ACME instead of SCEP (iOS 16, macOS 13.1 or later)")
@@ -203,13 +199,6 @@ func main() {
 	if *storeKind == "postgres" && (len(relaySinks) > 0 || *metricsOn) {
 		logger.Info("msg", "-store=postgres: the event relay's vault.access events and the vault gauges in /metrics read MongoDB and stay empty for vault data stored in Postgres")
 	}
-	var migrateCAs []byte
-	if *migrateCA != "" {
-		var err error
-		if migrateCAs, err = os.ReadFile(*migrateCA); err != nil {
-			fatal(logger, err)
-		}
-	}
 	namedKeys := map[string]string{}
 	for _, pair := range strings.Split(*apiKeys, ",") {
 		if pair = strings.TrimSpace(pair); pair == "" {
@@ -222,7 +211,7 @@ func main() {
 		namedKeys[name] = key
 	}
 	if *enrollSec == "" && *enrollURL == "" && !*enrollOpen {
-		logger.Info("msg", "enrollment is closed: set -enroll-secret or -enroll-auth-url, or -enroll-open to let anyone download the profile (ADE and account-driven enrollment are unaffected)")
+		logger.Info("msg", "enrollment is closed: only an enrollment link (POST /v1/enrollment-links) opens it. Set -enroll-secret or -enroll-auth-url, or -enroll-open to let anyone download the profile (ADE and account-driven enrollment are unaffected)")
 	}
 	var metricSet *metrics.Metrics
 	if *metricsOn {
@@ -253,9 +242,9 @@ func main() {
 		byodCfg = &server.BYODConfig{Auth: &byod.OIDC{Issuer: *byodIssuer, JWKSURL: *byodJWKS, Audience: *byodAud, Claim: *byodClaim}, LoginURL: *byodLogin}
 	}
 	srv, err := server.New(ctx, server.Config{
-		BaseURL: *base, Organization: *org, Topic: *topic, Storage: store, PKIDB: mc.Database(*dbName), PKITenant: *tenant, Docs: docs,
-		CAPass: *caPass, CertSource: server.CertSource(*source), CertHeader: *header, APIKey: *apiKey, Logger: logger, Debug: *debug, Version: version, NoFeeds: *noFeeds, Sealer: sealer, AdminCA: adminPool, BYOD: byodCfg, MAIDDEPName: *maidDEP, ACME: acmeCfg, UserAuth: uaCfg, Migration: *migration, MigrateCAs: migrateCAs,
-		APIKeys: namedKeys, Metrics: metricSet, MetricsToken: *metricsToken, RelaySinks: relaySinks, EventsAllowPrivate: *eventsPrivate, EnrollAuthorize: enrollAuthorizer(*enrollSec, *enrollURL, *enrollOpen), SeparateCheckin: *sepCheckin, SCEPValidityDays: *scepDays, ChallengeTTL: *challengeT, AllowRetroactive: *retroactiv, WebhookURL: *webhookURL, WebhookHMACKey: *webhookKey,
+		BaseURL: *base, Organization: *org, Storage: store, PKIDB: mc.Database(*dbName), PKITenant: *tenant, Docs: docs,
+		CAPass: *caPass, CertSource: server.CertSource(*source), CertHeader: *header, APIKey: *apiKey, Logger: logger, Debug: *debug, Version: version, NoFeeds: *noFeeds, Sealer: sealer, AdminCA: adminPool, BYOD: byodCfg, MAIDDEPName: *maidDEP, ACME: acmeCfg, UserAuth: uaCfg,
+		APIKeys: namedKeys, Metrics: metricSet, MetricsToken: *metricsToken, RelaySinks: relaySinks, EventsAllowPrivate: *eventsPrivate, EnrollAuthorize: enrollAuthorizer(*enrollSec, *enrollURL, *enrollOpen), SeparateCheckin: *sepCheckin, SCEPValidityDays: *scepDays, ChallengeTTL: *challengeT, WebhookURL: *webhookURL, WebhookHMACKey: *webhookKey,
 	})
 	if err != nil {
 		fatal(logger, err)

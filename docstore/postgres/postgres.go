@@ -55,7 +55,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/micromdm/nanomdm/docstore"
+	"github.com/netquor/fleetcore/docstore"
 )
 
 func invalid(format string, args ...any) error {

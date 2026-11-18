@@ -10,7 +10,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/micromdm/nanodep/client"
 	nanolog "github.com/micromdm/nanolib/log"
-	"github.com/micromdm/nanomdm/mdm"
+	"github.com/netquor/fleetcore/mdm"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -26,9 +26,9 @@ import (
 
 // A stand-in for Apple's DEP service: tokens are stored through the API, the syncer fetches the devices, a later sync removes one, and the API lists what is left.
 func TestSyncAgainstFakeDEP(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -126,9 +126,9 @@ func toJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 
 // A device signing in with a Managed Apple Account asks the MDM server for a token: a JWT signed with the DEP name's key, naming the server as Apple Business Manager knows it.
 func TestManagedAppleAccountToken(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	mc, err := mongo.Connect(options.Client().ApplyURI(uri))

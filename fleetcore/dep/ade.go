@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/micromdm/nanomdm/fleetcore/enroll"
 	"github.com/micromdm/plist"
+	"github.com/netquor/fleetcore/fleetcore/enroll"
 	"github.com/smallstep/pkcs7"
 )
 
@@ -108,12 +108,17 @@ func (a *ADE) Handler() http.Handler {
 			http.Error(w, "this device is not assigned to this server", http.StatusForbidden)
 			return
 		}
+		po, err := a.Profile.Resolve(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		pw, err := a.Challenges.SCEPChallenge()
 		if err != nil {
 			http.Error(w, "could not make a challenge", http.StatusInternalServerError)
 			return
 		}
-		prof, err := enroll.Build(a.Profile, pw)
+		prof, err := enroll.Build(po, pw)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
 	"github.com/micromdm/plist"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
 )
 
 // Problem is one thing wrong with a request, at a path into its params ("Queries[1]", "ReturnToService.Enabled").

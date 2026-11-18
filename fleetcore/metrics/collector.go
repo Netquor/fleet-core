@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/micromdm/nanomdm/fleetcore/osreleases"
-	"github.com/micromdm/nanomdm/fleetcore/relay"
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
+	"github.com/netquor/fleetcore/fleetcore/osreleases"
+	"github.com/netquor/fleetcore/fleetcore/relay"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"

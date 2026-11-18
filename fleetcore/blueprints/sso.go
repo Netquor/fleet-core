@@ -8,9 +8,9 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/micromdm/nanomdm/fleetcore/commands"
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
 	"github.com/micromdm/plist"
+	"github.com/netquor/fleetcore/fleetcore/commands"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
 )
 
 const typeExtensibleSSO = "com.apple.configuration.extensible-sso"

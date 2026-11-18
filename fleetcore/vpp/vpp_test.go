@@ -92,9 +92,9 @@ func (f *fakeApple) handler(t *testing.T) http.Handler {
 }
 
 func TestLicensing(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	mc, err := mongo.Connect(options.Client().ApplyURI(uri))

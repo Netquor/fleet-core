@@ -1,19 +1,19 @@
 openapi: 3.0.0
 info:
   version: 0.1.0
-  title: NanoMDM API
+  title: fleetcore management API (push, raw commands, push certificate, queue, enrollment, Fleet integration)
 servers:
   - url: http://[::1]:9000/
 paths:
   /v1/pushcert:
     get:
-      description: Retrieve the topic and expiry of the stored APNs push certificate.
+      description: Retrieve the topic, expiry and subject of the active APNs push certificate (the one stored last), or of the one named by topic. The key is never returned.
       security:
         - basicAuth: []
       parameters:
         - in: query
           name: topic
-          required: true
+          required: false
           schema:
             type: string
             example: 'com.apple.mgmt.External.e3b8ceac-1f18-2c8e-8a63-dd17d99435d9'
@@ -25,8 +25,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PushCertResponse'
-        '400':
-          description: Missing or invalid topic query parameter.
+        '404':
+          description: No push certificate is stored.
           content:
             application/json:
               schema:
@@ -40,7 +40,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
     put:
-      description: Upload APNs certificate and private key.
+      description: Upload APNs certificate and private key. The topic is read from the certificate and takes effect at once for enrollment profiles and pushes, with no restart. The same topic replaces the stored certificate; a new topic becomes the active one.
       security:
         - basicAuth: []
       requestBody:
@@ -82,6 +82,21 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      description: Remove the active push certificate and its key (or the one named by topic). 204 whether or not there was one.
+      security:
+        - basicAuth: []
+      parameters:
+        - in: query
+          name: topic
+          required: false
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Removed (or nothing was stored).
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
   /v1/push/{id*}:
     get:
       description: Send APNs push notifications to MDM enrollments
@@ -212,9 +227,150 @@ paths:
           description: "Unexpected server error; try again later."
         '401':
           $ref: '#/components/responses/UnauthorizedError'
+  /v1/enrollments/{id}/queue:
+    get:
+      description: The command queue of one enrollment, oldest first, in pages. /v1/queue is the same across enrollments (query id, command).
+      security:
+        - basicAuth: []
+      parameters:
+        - {in: path, name: id, required: true, schema: {type: string}}
+        - {in: query, name: status, schema: {type: string, enum: [pending, acknowledged, error, notnow]}}
+        - {in: query, name: type, schema: {type: string}, description: RequestType}
+        - {in: query, name: include, schema: {type: string, enum: [result]}, description: Adds result_plist to answered entries.}
+        - {in: query, name: limit, schema: {type: integer}}
+        - {in: query, name: cursor, schema: {type: string}}
+      responses:
+        '200':
+          description: A page of queue entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  queue:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: {type: string}
+                        command_uuid: {type: string}
+                        request_type: {type: string}
+                        status: {type: string, description: "Queued, Acknowledged, Error, CommandFormatError or NotNow"}
+                        active: {type: boolean}
+                        priority: {type: integer}
+                        queued_at: {type: string, format: date-time}
+                        result_at: {type: string, format: date-time}
+                        not_now_tally: {type: integer}
+                        result_plist: {type: string, description: The XML plist the device sent.}
+                  next: {type: string}
+  /v1/queue/summary:
+    get:
+      description: Counts of commands with no answer yet, and of those older than a cutoff.
+      security:
+        - basicAuth: []
+      parameters:
+        - {in: query, name: id, schema: {type: string}, description: One enrollment; default all.}
+        - {in: query, name: older_than, schema: {type: string, example: "30m"}, description: A Go duration; default 1h.}
+        - {in: query, name: limit, schema: {type: integer}, description: How many enrollment IDs to list; default 1000.}
+      responses:
+        '200':
+          description: The counts.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  pending: {type: integer}
+                  stale_pending: {type: integer}
+                  stale_ids: {type: array, items: {type: string}}
+        '400':
+          description: older_than is not a duration.
+  /v1/devices/{id}:
+    delete:
+      description: Remove a device and its enrollments, queue, results, group memberships, declarations, workflow records and secrets. 204 also when the device is unknown.
+      security:
+        - basicAuth: []
+      parameters:
+        - {in: path, name: id, required: true, schema: {type: string}}
+      responses:
+        '204':
+          description: Removed (or nothing was there).
+  /v1/enrollment-links:
+    post:
+      description: Mint an enrollment link. url_params go into the check-in URLs of the profile and come back on every request of the device.
+      security:
+        - basicAuth: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                user: {type: string}
+                url_params: {type: object, additionalProperties: {type: string}}
+                ttl_seconds: {type: integer, description: "0 is 7 days; at most 7776000"}
+                single_use: {type: boolean}
+      responses:
+        '201':
+          description: The link; code and url are shown once.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: {type: string}
+                  code: {type: string}
+                  url: {type: string}
+                  user: {type: string}
+                  url_params: {type: object, additionalProperties: {type: string}}
+                  single_use: {type: boolean}
+                  uses: {type: integer}
+                  created_at: {type: string, format: date-time}
+                  created_by: {type: string}
+                  expires_at: {type: string, format: date-time}
+        '422':
+          description: A ttl or url_params that is not allowed.
+  /v1/enrollment-links/{id}:
+    get:
+      description: A link without its code.
+      security:
+        - basicAuth: []
+      parameters:
+        - {in: path, name: id, required: true, schema: {type: string}}
+      responses:
+        '200': {description: The link.}
+        '404': {description: Unknown.}
+    delete:
+      description: Revoke a link. 204 always.
+      security:
+        - basicAuth: []
+      parameters:
+        - {in: path, name: id, required: true, schema: {type: string}}
+      responses:
+        '204': {description: Revoked.}
+  /v1/webhook/status:
+    get:
+      description: The webhook outbox, how many events wait, how long, and the last delivery error.
+      security:
+        - basicAuth: []
+      responses:
+        '200':
+          description: The status.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  url: {type: string}
+                  pending: {type: integer}
+                  oldest_at: {type: string, format: date-time}
+                  head_attempts: {type: integer}
+                  last_delivered_at: {type: string, format: date-time}
+                  last_error: {type: string}
+                  last_error_at: {type: string, format: date-time}
   /version:
     get:
-      description: Returns the running NanoMDM version
+      description: Returns the running fleetcore version
       responses:
         '200':
           description: Successful response
@@ -305,10 +461,11 @@ components:
                   type: string
     PushCertResponse:
       type: object
-      description: APNs push certificate and key upload response.
+      description: A stored APNs push certificate (never the key).
       required:
         - topic
         - not_after
+        - subject
       properties:
         topic:
           type: string
@@ -319,6 +476,10 @@ components:
           format: date-time
           description: Expiration date of the uploaded APNs certificate.
           example: '2026-01-07T04:04:46Z'
+        subject:
+          type: string
+          description: The certificate subject.
+          example: 'UID=com.apple.mgmt.External.e3b8ceac,CN=APSP:e3b8ceac'
     ErrorResponse:
       type: object
       description: Error response.

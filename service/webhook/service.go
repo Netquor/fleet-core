@@ -1,4 +1,4 @@
-// Package webhook is a NanoMDM service for sending HTTP webhook events.
+// Package webhook is an MDM service for sending HTTP webhook events.
 package webhook
 
 import (
@@ -13,9 +13,9 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/micromdm/nanomdm/http/hashbody"
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/storage"
+	"github.com/netquor/fleetcore/http/hashbody"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/storage"
 )
 
 type Doer interface {
@@ -57,9 +57,15 @@ func ids(eid *mdm.EnrollID) *IDs {
 	}
 }
 
-// Webhook is a NanoMDM service for sending HTTP webhook events.
+// Spool takes an encoded event to deliver later, with retries, so that an endpoint that is down loses nothing. Enqueue must not return before the event is stored.
+type Spool interface {
+	Enqueue(ctx context.Context, body []byte) error
+}
+
+// Webhook is an MDM service for sending HTTP webhook events.
 type Webhook struct {
 	url       string
+	spool     Spool
 	doer      Doer
 	store     storage.TokenUpdateTallyStore
 	nowFn     func() time.Time
@@ -74,6 +80,13 @@ type Option func(*Webhook)
 func WithTokenUpdateTalley(store storage.TokenUpdateTallyStore) Option {
 	return func(w *Webhook) {
 		w.store = store
+	}
+}
+
+// WithSpool stores each event in spool instead of posting it from the request that caused it. The spool's dispatcher posts it with [Post].
+func WithSpool(spool Spool) Option {
+	return func(w *Webhook) {
+		w.spool = spool
 	}
 }
 
@@ -96,15 +109,38 @@ func WithEventID(fn func(context.Context) string) Option {
 // The HMAC is provided in the [HMACHeader] header and is Base-64 encoded.
 func WithHMACSecret(key []byte) Option {
 	return func(w *Webhook) {
-		w.doer = hashbody.NewSetBodyHashClient(
-			w.doer,
-			HMACHeader,
-			func() hash.Hash {
-				return hmac.New(sha256.New, key)
-			},
-			base64.StdEncoding.EncodeToString,
-		)
+		w.doer = NewHMACDoer(w.doer, key)
 	}
+}
+
+// NewHMACDoer signs the body of every request doer sends with a SHA-256 HMAC of key, Base-64 encoded, in the [HMACHeader] header.
+func NewHMACDoer(doer Doer, key []byte) Doer {
+	return hashbody.NewSetBodyHashClient(
+		doer,
+		HMACHeader,
+		func() hash.Hash {
+			return hmac.New(sha256.New, key)
+		},
+		base64.StdEncoding.EncodeToString,
+	)
+}
+
+// Post sends an encoded event to url with doer. Any 2xx answer means the receiver took the event (200 for the MicroMDM-compatible receivers, 204 for one that has nothing to say); anything else is an error.
+func Post(ctx context.Context, doer Doer, url string, body []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", ContentType)
+	resp, err := doer.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("unexpected HTTP status: %s", resp.Status)
+	}
+	return nil
 }
 
 // New initializes a new [Webhook] sending events to url.
@@ -120,34 +156,19 @@ func New(url string, opts ...Option) *Webhook {
 	return w
 }
 
-// send the HTTP request to the webhook URL.
+// send stores the event in the spool, or posts it when there is none.
 func (w *Webhook) send(ctx context.Context, event *EventJson) error {
 	jsonBytes, err := json.Marshal(event)
 	if err != nil {
 		return err
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.url, bytes.NewBuffer(jsonBytes))
-	if err != nil {
-		return err
+	if w.spool != nil {
+		return w.spool.Enqueue(ctx, jsonBytes)
 	}
-
-	req.Header.Set("Content-Type", ContentType)
-
-	resp, err := w.doer.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("unexpected HTTP status: %s", resp.Status)
-	}
-
-	return nil
+	return Post(ctx, w.doer, w.url, jsonBytes)
 }
 
-// Authenticate sends a webhook event of the NanoMDM Authenticate check-in message.
+// Authenticate sends a webhook event of the fleetcore Authenticate check-in message.
 func (w *Webhook) Authenticate(r *mdm.Request, m *mdm.Authenticate) error {
 	ev := &EventJson{
 		Topic:     EventJsonTopicMdmAuthenticate,
@@ -166,7 +187,7 @@ func (w *Webhook) Authenticate(r *mdm.Request, m *mdm.Authenticate) error {
 	return w.send(r.Context(), ev)
 }
 
-// TokenUpdate sends a webhook event of the NanoMDM TokenUpdate check-in message.
+// TokenUpdate sends a webhook event of the fleetcore TokenUpdate check-in message.
 func (w *Webhook) TokenUpdate(r *mdm.Request, m *mdm.TokenUpdate) error {
 	ev := &EventJson{
 		Topic:     EventJsonTopicMdmTokenUpdate,
@@ -192,7 +213,7 @@ func (w *Webhook) TokenUpdate(r *mdm.Request, m *mdm.TokenUpdate) error {
 	return w.send(r.Context(), ev)
 }
 
-// CheckOut sends a webhook event of the NanoMDM CheckOut check-in message.
+// CheckOut sends a webhook event of the fleetcore CheckOut check-in message.
 func (w *Webhook) CheckOut(r *mdm.Request, m *mdm.CheckOut) error {
 	ev := &EventJson{
 		Topic:     EventJsonTopicMdmCheckOut,
@@ -211,7 +232,7 @@ func (w *Webhook) CheckOut(r *mdm.Request, m *mdm.CheckOut) error {
 	return w.send(r.Context(), ev)
 }
 
-// UserAuthenticate sends a webhook event of the NanoMDM UserAuthenticate check-in message.
+// UserAuthenticate sends a webhook event of the fleetcore UserAuthenticate check-in message.
 func (w *Webhook) UserAuthenticate(r *mdm.Request, m *mdm.UserAuthenticate) ([]byte, error) {
 	ev := &EventJson{
 		Topic:     EventJsonTopicMdmUserAuthenticate,
@@ -230,7 +251,7 @@ func (w *Webhook) UserAuthenticate(r *mdm.Request, m *mdm.UserAuthenticate) ([]b
 	return nil, w.send(r.Context(), ev)
 }
 
-// SetBootstrapToken sends a webhook event of the NanoMDM SetBootstrapToken check-in message.
+// SetBootstrapToken sends a webhook event of the fleetcore SetBootstrapToken check-in message.
 func (w *Webhook) SetBootstrapToken(r *mdm.Request, m *mdm.SetBootstrapToken) error {
 	ev := &EventJson{
 		Topic:     EventJsonTopicMdmSetBootstrapToken,
@@ -249,7 +270,7 @@ func (w *Webhook) SetBootstrapToken(r *mdm.Request, m *mdm.SetBootstrapToken) er
 	return w.send(r.Context(), ev)
 }
 
-// GetBootstrapToken sends a webhook event of the NanoMDM GetBootstrapToken check-in message.
+// GetBootstrapToken sends a webhook event of the fleetcore GetBootstrapToken check-in message.
 func (w *Webhook) GetBootstrapToken(r *mdm.Request, m *mdm.GetBootstrapToken) (*mdm.BootstrapToken, error) {
 	ev := &EventJson{
 		Topic:     EventJsonTopicMdmGetBootstrapToken,
@@ -268,7 +289,7 @@ func (w *Webhook) GetBootstrapToken(r *mdm.Request, m *mdm.GetBootstrapToken) (*
 	return nil, w.send(r.Context(), ev)
 }
 
-// CommandAndReportResults sends a webhook event of the NanoMDM command results.
+// CommandAndReportResults sends a webhook event of the fleetcore command results.
 func (w *Webhook) CommandAndReportResults(r *mdm.Request, results *mdm.CommandResults) (*mdm.Command, error) {
 	ev := &EventJson{
 		Topic:     EventJsonTopicMdmConnect,
@@ -289,7 +310,7 @@ func (w *Webhook) CommandAndReportResults(r *mdm.Request, results *mdm.CommandRe
 	return nil, w.send(r.Context(), ev)
 }
 
-// DeclarativeManagement sends a webhook event of the NanoMDM DeclarativeManagement check-in message.
+// DeclarativeManagement sends a webhook event of the fleetcore DeclarativeManagement check-in message.
 func (w *Webhook) DeclarativeManagement(r *mdm.Request, m *mdm.DeclarativeManagement) ([]byte, error) {
 	ev := &EventJson{
 		Topic:     EventJsonTopicMdmDeclarativeManagement,
@@ -308,7 +329,7 @@ func (w *Webhook) DeclarativeManagement(r *mdm.Request, m *mdm.DeclarativeManage
 	return nil, w.send(r.Context(), ev)
 }
 
-// GetToken sends a webhook event of the NanoMDM GetToken check-in message.
+// GetToken sends a webhook event of the fleetcore GetToken check-in message.
 func (w *Webhook) GetToken(r *mdm.Request, m *mdm.GetToken) (*mdm.GetTokenResponse, error) {
 	ev := &EventJson{
 		Topic:     EventJsonTopicMdmGetToken,

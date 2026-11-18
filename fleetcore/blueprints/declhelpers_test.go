@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/micromdm/nanomdm/fleetcore/ddm"
+	"github.com/netquor/fleetcore/fleetcore/ddm"
 )
 
 type rawJSON = json.RawMessage

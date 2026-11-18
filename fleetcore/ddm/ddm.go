@@ -16,7 +16,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/micromdm/nanomdm/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/seal"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -297,4 +297,19 @@ func (s *Store) BySource(ctx context.Context, device string) (map[string]string,
 		m[d.Identifier] = d.Source
 	}
 	return m, nil
+}
+
+// DeleteDevice removes everything declarative management holds for an enrollment: its declarations, sync state, downloads and status reports. Running it again is harmless.
+func (s *Store) DeleteDevice(ctx context.Context, device string) error {
+	for _, c := range []string{cDeclarations, cProfiles} {
+		if _, err := s.db.Collection(c).DeleteMany(ctx, s.scope(bson.D{{Key: "device", Value: device}})); err != nil {
+			return err
+		}
+	}
+	for _, c := range []string{cDevices, cStatus} {
+		if _, err := s.db.Collection(c).DeleteOne(ctx, bson.D{{Key: "_id", Value: s.key(device)}}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

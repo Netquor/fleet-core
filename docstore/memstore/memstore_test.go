@@ -3,8 +3,8 @@ package memstore_test
 import (
 	"testing"
 
-	"github.com/micromdm/nanomdm/docstore/memstore"
-	"github.com/micromdm/nanomdm/docstore/storetest"
+	"github.com/netquor/fleetcore/docstore/memstore"
+	"github.com/netquor/fleetcore/docstore/storetest"
 )
 
 // The conformance suite against the reference adapter proves the suite

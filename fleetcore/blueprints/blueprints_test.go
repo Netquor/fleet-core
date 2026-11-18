@@ -2,6 +2,7 @@ package blueprints
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -11,12 +12,12 @@ import (
 
 	"github.com/micromdm/nanolib/log"
 	"github.com/micromdm/nanolib/log/stdlogfmt"
-	"github.com/micromdm/nanomdm/fleetcore/applicability"
-	"github.com/micromdm/nanomdm/fleetcore/ddm"
-	"github.com/micromdm/nanomdm/fleetcore/osreleases"
-	"github.com/micromdm/nanomdm/fleetcore/tenantlint"
-	"github.com/micromdm/nanomdm/mdm"
 	"github.com/micromdm/plist"
+	"github.com/netquor/fleetcore/fleetcore/applicability"
+	"github.com/netquor/fleetcore/fleetcore/ddm"
+	"github.com/netquor/fleetcore/fleetcore/osreleases"
+	"github.com/netquor/fleetcore/fleetcore/tenantlint"
+	"github.com/netquor/fleetcore/mdm"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
@@ -106,9 +107,9 @@ type fixture struct {
 }
 
 func newFixture(t *testing.T) *fixture {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	// The tests run as one tenant of a shared database, with the tenant check watching every command that reaches MongoDB.
@@ -446,5 +447,47 @@ func TestClaimIsExclusive(t *testing.T) {
 	}
 	if d3, _ := f.store.Claim(f.ctx, f.now.Add(2*time.Minute), time.Minute); d3 == nil {
 		t.Error("an expired lease was not reclaimed")
+	}
+}
+
+// A blueprint made again under the id of a deleted one is saved, and its revisions carry on from the old history instead of colliding with it (it used to answer 500 and leave
+// the blueprint half written).
+func TestRecreateDeletedBlueprint(t *testing.T) {
+	f := newFixture(t)
+	bp := func(ssid string) Blueprint {
+		return Blueprint{ID: "again", Enabled: true, Items: []Item{{Kind: "profile", Payload: profile("com.example.wifi", payload("com.apple.wifi.managed", `<key>SSID_STR</key><string>`+ssid+`</string>`))}}}
+	}
+	first, err := f.store.SaveBlueprint(f.ctx, bp("one"), "test", Env{})
+	if err != nil || first.Revision != 1 {
+		t.Fatalf("first save: %+v %v", first, err)
+	}
+	if second, err := f.store.SaveBlueprint(f.ctx, bp("two"), "test", Env{}); err != nil || second.Revision != 2 {
+		t.Fatalf("second save: %+v %v", second, err)
+	}
+	if err := f.store.DeleteBlueprint(f.ctx, "again", Env{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.GetBlueprint(f.ctx, "again"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("still there after the delete: %v", err)
+	}
+	third, err := f.store.SaveBlueprint(f.ctx, bp("three"), "test", Env{})
+	if err != nil {
+		t.Fatalf("saving the id again: %v", err)
+	}
+	if third.Revision != 3 {
+		t.Errorf("revision %d, want 3: numbering must continue from the deleted blueprint's history", third.Revision)
+	}
+	got, err := f.store.GetBlueprint(f.ctx, "again")
+	if err != nil || got.Revision != 3 {
+		t.Fatalf("the saved blueprint: %+v %v", got, err)
+	}
+	revs, err := f.store.Revisions(f.ctx, "again", 10)
+	if err != nil || len(revs) != 3 || revs[0].Revision != 3 || revs[2].Revision != 1 {
+		t.Errorf("history: %d revisions %v", len(revs), err)
+	}
+	// and again after a second delete
+	_ = f.store.DeleteBlueprint(f.ctx, "again", Env{})
+	if fourth, err := f.store.SaveBlueprint(f.ctx, bp("four"), "test", Env{}); err != nil || fourth.Revision != 4 {
+		t.Errorf("after a second delete: %+v %v", fourth, err)
 	}
 }

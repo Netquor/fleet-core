@@ -1,4 +1,4 @@
-// Package server puts a whole MDM server in one process: the NanoMDM protocol service, a SCEP certificate authority, enrollment profiles, TLS, and the management API, all on one
+// Package server puts a whole MDM server in one process: the fleetcore protocol service, a SCEP certificate authority, enrollment profiles, TLS, and the management API, all on one
 // HTTP handler and one storage. It is what cmd/fleetcore runs; tests run it in-process.
 package server
 
@@ -19,44 +19,47 @@ import (
 	nlhttp "github.com/micromdm/nanolib/http"
 	"github.com/micromdm/nanolib/http/trace"
 	"github.com/micromdm/nanolib/log"
-	nanoapi "github.com/micromdm/nanomdm/api"
-	"github.com/micromdm/nanomdm/certverify"
-	"github.com/micromdm/nanomdm/cryptoutil"
-	"github.com/micromdm/nanomdm/docstore"
-	docmongo "github.com/micromdm/nanomdm/docstore/mongo"
-	"github.com/micromdm/nanomdm/fleetcore/acme"
-	"github.com/micromdm/nanomdm/fleetcore/admin"
-	"github.com/micromdm/nanomdm/fleetcore/applicability"
-	"github.com/micromdm/nanomdm/fleetcore/blueprints"
-	"github.com/micromdm/nanomdm/fleetcore/byod"
-	"github.com/micromdm/nanomdm/fleetcore/commands"
-	"github.com/micromdm/nanomdm/fleetcore/ddm"
-	"github.com/micromdm/nanomdm/fleetcore/dep"
-	"github.com/micromdm/nanomdm/fleetcore/enroll"
-	"github.com/micromdm/nanomdm/fleetcore/metrics"
-	"github.com/micromdm/nanomdm/fleetcore/osreleases"
-	"github.com/micromdm/nanomdm/fleetcore/pki"
-	"github.com/micromdm/nanomdm/fleetcore/relay"
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
-	"github.com/micromdm/nanomdm/fleetcore/seal"
-	"github.com/micromdm/nanomdm/fleetcore/userauth"
-	"github.com/micromdm/nanomdm/fleetcore/vault"
-	"github.com/micromdm/nanomdm/fleetcore/vault/docstorage"
-	"github.com/micromdm/nanomdm/fleetcore/vpp"
-	"github.com/micromdm/nanomdm/fleetcore/workflows"
-	httpapi "github.com/micromdm/nanomdm/http/api"
-	httpmdm "github.com/micromdm/nanomdm/http/mdm"
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/push"
-	"github.com/micromdm/nanomdm/push/nanopush"
-	pushsvc "github.com/micromdm/nanomdm/push/service"
-	"github.com/micromdm/nanomdm/service"
-	"github.com/micromdm/nanomdm/service/certauth"
-	"github.com/micromdm/nanomdm/service/multi"
-	"github.com/micromdm/nanomdm/service/nanomdm"
-	"github.com/micromdm/nanomdm/service/webhook"
-	"github.com/micromdm/nanomdm/storage"
-	"github.com/micromdm/nanomdm/storage/mongodb"
+	nanoapi "github.com/netquor/fleetcore/api"
+	"github.com/netquor/fleetcore/certverify"
+	"github.com/netquor/fleetcore/cryptoutil"
+	"github.com/netquor/fleetcore/docstore"
+	docmongo "github.com/netquor/fleetcore/docstore/mongo"
+	"github.com/netquor/fleetcore/fleetcore/acme"
+	"github.com/netquor/fleetcore/fleetcore/admin"
+	"github.com/netquor/fleetcore/fleetcore/applicability"
+	"github.com/netquor/fleetcore/fleetcore/blueprints"
+	"github.com/netquor/fleetcore/fleetcore/byod"
+	"github.com/netquor/fleetcore/fleetcore/commands"
+	"github.com/netquor/fleetcore/fleetcore/ddm"
+	"github.com/netquor/fleetcore/fleetcore/dep"
+	"github.com/netquor/fleetcore/fleetcore/enroll"
+	"github.com/netquor/fleetcore/fleetcore/enrolllink"
+	"github.com/netquor/fleetcore/fleetcore/listing"
+	"github.com/netquor/fleetcore/fleetcore/metrics"
+	"github.com/netquor/fleetcore/fleetcore/osreleases"
+	"github.com/netquor/fleetcore/fleetcore/outbox"
+	"github.com/netquor/fleetcore/fleetcore/pki"
+	"github.com/netquor/fleetcore/fleetcore/relay"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
+	"github.com/netquor/fleetcore/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/userauth"
+	"github.com/netquor/fleetcore/fleetcore/vault"
+	"github.com/netquor/fleetcore/fleetcore/vault/docstorage"
+	"github.com/netquor/fleetcore/fleetcore/vpp"
+	"github.com/netquor/fleetcore/fleetcore/workflows"
+	httpapi "github.com/netquor/fleetcore/http/api"
+	httpmdm "github.com/netquor/fleetcore/http/mdm"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/push"
+	"github.com/netquor/fleetcore/push/apns"
+	pushsvc "github.com/netquor/fleetcore/push/service"
+	"github.com/netquor/fleetcore/service"
+	"github.com/netquor/fleetcore/service/certauth"
+	"github.com/netquor/fleetcore/service/mdmservice"
+	"github.com/netquor/fleetcore/service/multi"
+	"github.com/netquor/fleetcore/service/webhook"
+	"github.com/netquor/fleetcore/storage"
+	"github.com/netquor/fleetcore/storage/mongodb"
 
 	scepchallenge "github.com/micromdm/scep/v2/challenge"
 	scepdepot "github.com/micromdm/scep/v2/depot"
@@ -84,8 +87,6 @@ type Config struct {
 	Organization string
 	// ProfileIdentifier is the enrollment profile's identifier, for example com.example.mdm.enroll.
 	ProfileIdentifier string
-	// Topic is the APNs topic of the push certificate (com.apple.mgmt.External.<uuid>); the enrollment profile carries it.
-	Topic string
 
 	Storage storage.AllStorage
 	// PKIDB and PKITenant: where the CA lives (MongoDB). Tenant empty: the database is one tenant's.
@@ -104,14 +105,6 @@ type Config struct {
 
 	CertSource CertSource
 	CertHeader string
-	// Migration mounts /v1/migration (management API): it takes the Authenticate, TokenUpdate and SetBootstrapToken check-ins of enrollments from another NanoMDM-family server (see
-	// cmd/nano2nano) and creates the enrollments here without a certificate check, so devices keep their enrollment when their MDM address moves.
-	Migration bool
-	// MigrateCAs (PEM) are the old server's device-identity CAs. While migrating, identity certificates they issued are accepted as well as this server's own; the devices get this
-	// server's certificate when they re-enroll their identity. Remove it once the fleet has moved.
-	MigrateCAs []byte
-	// AllowRetroactive lets a device that enrolled before certificates were checked be associated with one on its next check-in.
-	AllowRetroactive bool
 
 	// APIKey enables the management API under /v1 (HTTP basic auth: the password is the key; the user name is ignored); empty disables it unless AdminCA is set.
 	APIKey string
@@ -126,6 +119,8 @@ type Config struct {
 	// WebhookURL receives every MDM event; WebhookHMACKey signs them.
 	WebhookURL     string
 	WebhookHMACKey string
+	// WebhookMaxBackoff is the longest wait between attempts to deliver an event the receiver did not take (default 2 minutes; the wait starts at one second and doubles).
+	WebhookMaxBackoff time.Duration
 	// SeparateCheckin serves check-ins at /checkin and commands at /mdm.
 	SeparateCheckin bool
 	// EnrollAuthorize, if set, decides who may download an enrollment profile (a code, an invite, a session).
@@ -225,6 +220,8 @@ type Server struct {
 	// Relay turns database changes into events (the log, the sinks, the subscriptions); Dispatcher delivers the log to subscriptions. Both are nil without the management API; run both.
 	Relay      *relay.Relay
 	Dispatcher *relay.Dispatcher
+	// Webhook posts the events stored in the outbox to the webhook URL (nil without one); Run starts it.
+	Webhook    *outbox.Dispatcher
 	sealer     seal.Interface
 	bpStore    *blueprints.Store
 	ddmStore   *ddm.Store
@@ -290,12 +287,6 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	pool := x509.NewCertPool()
 	pool.AddCert(caCert)
 	caPEM := cryptoutil.PEMCertificate(caCert.Raw)
-	if len(cfg.MigrateCAs) > 0 {
-		if !pool.AppendCertsFromPEM(cfg.MigrateCAs) {
-			return nil, errors.New("no certificate in the migration CA file")
-		}
-		caPEM = append(caPEM, cfg.MigrateCAs...)
-	}
 	verifier, err := certverify.NewPoolVerifier(caPEM, nil, x509.ExtKeyUsageClientAuth)
 	if err != nil {
 		return nil, err
@@ -313,11 +304,13 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		ddmStore.Sealer = sealer
 	}
 	ddmSvc := &ddm.Service{Store: ddmStore}
-	tokenMux := nanomdm.NewTokenMux()
-	var uaService service.UserAuthenticate = nanomdm.NewUAService(cfg.Storage, false)
+	tokenMux := mdmservice.NewTokenMux()
+	var uaService service.UserAuthenticate = mdmservice.NewUAService(cfg.Storage, false)
 	var uaEnforcer *userauth.Enforcer
+	var uaStore *userauth.Store
 	if ua := cfg.UserAuth; ua != nil {
-		uaStore, err := userauth.NewStore(ctx, cfg.PKIDB, cfg.PKITenant)
+		var err error
+		uaStore, err = userauth.NewStore(ctx, cfg.PKIDB, cfg.PKITenant)
 		if err != nil {
 			return nil, err
 		}
@@ -328,16 +321,16 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		uaService = uas
 		uaEnforcer = &userauth.Enforcer{Store: uaStore, Require: ua.RequireToken}
 	}
-	nano := nanomdm.New(cfg.Storage,
-		nanomdm.WithDeclarativeManagement(ddmSvc),
-		nanomdm.WithUserAuthenticate(uaService),
-		nanomdm.WithGetToken(tokenMux),
-		nanomdm.WithLogger(logger.With("service", "nanomdm")))
-	var popts []nanopush.Option
+	nano := mdmservice.New(cfg.Storage,
+		mdmservice.WithDeclarativeManagement(ddmSvc),
+		mdmservice.WithUserAuthenticate(uaService),
+		mdmservice.WithGetToken(tokenMux),
+		mdmservice.WithLogger(logger.With("service", "fleetcore")))
+	var popts []apns.Option
 	if cfg.PushURL != "" {
-		popts = append(popts, nanopush.WithPushServerURL(cfg.PushURL))
+		popts = append(popts, apns.WithPushServerURL(cfg.PushURL))
 	}
-	ps := pushsvc.New(cfg.Storage, cfg.Storage, nanopush.NewFactory(popts...), logger.With("service", "push"))
+	ps := pushsvc.New(cfg.Storage, cfg.Storage, apns.NewFactory(popts...), logger.With("service", "push"))
 	var pusher push.Pusher = ps
 	if cfg.Metrics != nil {
 		pusher = cfg.Metrics.WrapPusher(ps)
@@ -421,19 +414,24 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		primary = enforced{nano, uaEnforcer}
 	}
 	svcs := []service.CheckinAndCommandService{primary, observer}
+	var webhookOutbox *outbox.Store
+	var webhookDispatcher *outbox.Dispatcher
 	if cfg.WebhookURL != "" {
-		whOpts := []webhook.Option{webhook.WithTokenUpdateTalley(cfg.Storage), webhook.WithEventID(trace.GetTraceID)}
-		if cfg.WebhookHMACKey != "" {
-			whOpts = append(whOpts, webhook.WithHMACSecret([]byte(cfg.WebhookHMACKey)))
+		// Each event is stored as soon as the device's request has been handled and posted from the outbox, in order and with retries, so a receiver that is down loses none.
+		webhookOutbox, err = outbox.New(ctx, cfg.PKIDB, cfg.PKITenant, sealer)
+		if err != nil {
+			return nil, fmt.Errorf("webhook outbox: %w", err)
 		}
+		whOpts := []webhook.Option{webhook.WithTokenUpdateTalley(cfg.Storage), webhook.WithEventID(trace.GetTraceID), webhook.WithSpool(webhookOutbox)}
 		svcs = append(svcs, webhook.New(cfg.WebhookURL, whOpts...))
+		var doer webhook.Doer = &http.Client{Timeout: 15 * time.Second}
+		if cfg.WebhookHMACKey != "" {
+			doer = webhook.NewHMACDoer(doer, []byte(cfg.WebhookHMACKey))
+		}
+		webhookDispatcher = &outbox.Dispatcher{Store: webhookOutbox, URL: cfg.WebhookURL, Doer: doer, MaxBackoff: cfg.WebhookMaxBackoff, Logf: func(f string, a ...any) { logger.Info("msg", fmt.Sprintf(f, a...)) }}
 	}
 	var mdmService service.CheckinAndCommandService = multi.New(logger.With("service", "multi"), svcs...)
 	certOpts := []certauth.Option{certauth.WithLogger(logger.With("service", "certauth"))}
-	if cfg.AllowRetroactive {
-		certOpts = append(certOpts, certauth.WithAllowRetroactive())
-	}
-	migrationService := mdmService
 	mdmService = certauth.New(mdmService, cfg.Storage, certOpts...)
 	if cfg.Metrics != nil {
 		mdmService = cfg.Metrics.WrapService(mdmService)
@@ -491,7 +489,15 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	mux.Handle(endpointSCEP, scepHandler)
 	prof := enroll.Options{
 		Organization: cfg.Organization, Identifier: cfg.ProfileIdentifier, ServerURL: cfg.BaseURL + endpointMDM, SCEPURL: cfg.BaseURL + endpointSCEP,
-		Topic: cfg.Topic, SignMessage: cfg.CertSource == CertFromSignature,
+		TopicFrom: func(ctx context.Context) (string, error) {
+			// read at each request: a push certificate uploaded while the server runs takes effect at once
+			info, err := cfg.Storage.ActivePushCert(ctx)
+			if err != nil || info == nil {
+				return "", err
+			}
+			return info.Topic, nil
+		},
+		SignMessage: cfg.CertSource == CertFromSignature,
 	}
 	if cfg.SeparateCheckin {
 		prof.CheckInURL = cfg.BaseURL + endpointCheckin
@@ -520,10 +526,40 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 			prof.ACMEDirectoryURL = cfg.BaseURL + "/acme/directory"
 		}
 	}
-	mux.Handle(endpointEnroll, enroll.Handler(prof, challenges, cfg.EnrollAuthorize))
+	// An enrollment link (minted with POST /v1/enrollment-links) is a code that lets its holder download the profile, and the parameters it carries go into the profile's URLs, so the
+	// device's check-ins bring them back. A code that is no link falls through to the configured way of authorizing a download.
+	links, err := enrolllink.NewStore(ctx, cfg.PKIDB, cfg.PKITenant)
+	if err != nil {
+		return nil, fmt.Errorf("enrollment links: %w", err)
+	}
+	type redeemedKey struct{}
+	withLink := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if code := r.URL.Query().Get("code"); code != "" {
+				l, err := links.Redeem(r.Context(), code)
+				if err != nil {
+					http.Error(w, "could not check the enrollment link", http.StatusInternalServerError)
+					return
+				}
+				if l != nil {
+					ctx := context.WithValue(r.Context(), redeemedKey{}, true)
+					next.ServeHTTP(w, r.WithContext(enroll.WithURLParams(ctx, l.URLParams)))
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	authorize := func(r *http.Request) error {
+		if r.Context().Value(redeemedKey{}) != nil || cfg.EnrollAuthorize == nil {
+			return nil
+		}
+		return cfg.EnrollAuthorize(r)
+	}
+	mux.Handle(endpointEnroll, withLink(enroll.Handler(prof, challenges, authorize)))
 	if cfg.BYOD != nil {
 		// Account-driven User Enrollment: the endpoint wants the person's token from the identity provider; the discovery document points devices at it.
-		mux.Handle("/enroll/byod", byod.Handler(byod.Config{Auth: cfg.BYOD.Auth, LoginURL: cfg.BYOD.LoginURL, Profile: prof, Challenges: challenges, Store: byodStore}))
+		mux.Handle("/enroll/byod", withLink(byod.Handler(byod.Config{Auth: cfg.BYOD.Auth, LoginURL: cfg.BYOD.LoginURL, Profile: prof, Challenges: challenges, Store: byodStore})))
 		mux.Handle("/.well-known/com.apple.remotemanagement", byod.WellKnown(cfg.BaseURL+"/enroll/byod"))
 	}
 	mux.HandleFunc("/ca.pem", func(w http.ResponseWriter, r *http.Request) {
@@ -584,7 +620,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 					who = name
 				}
 			}
-			if actor := r.Header.Get("X-Actor"); actor != "" && who != "" { // a control plane names the person it acts for
+			if actor := cleanActor(r.Header.Get("X-Actor")); actor != "" && who != "" { // a control plane names the person it acts for
 				who += " (" + actor + ")"
 			}
 			if cfg.Metrics != nil {
@@ -664,18 +700,6 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		apiAuth.Use(func(h http.Handler) http.Handler { return adminAuth(h) })
 		httpapi.HandleAPIv1("/v1", apiAuth, logger, cfg.Storage, pusher)
 
-		if cfg.Migration {
-			migrate := httpmdm.CheckinHandler(migrationService, logger.With("handler", "migration"))
-			mux.Handle("/v1/migration", adminAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodPut && r.Method != http.MethodPost {
-					w.Header().Set("Allow", "PUT, POST")
-					http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
-					return
-				}
-				migrate.ServeHTTP(w, r)
-			})))
-		}
-
 		// ---- JSON command API ----
 		var results commands.ResultReader
 		if rr, ok := cfg.Storage.(interface {
@@ -684,10 +708,10 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 			results = resultAdapter{rr}
 		}
 		var cl commands.Lister
-		if l, ok := cfg.Storage.(lister); ok {
+		if l, ok := cfg.Storage.(listing.Lister); ok {
 			cl = commandLister{l}
 			lh := adminAuth(http.StripPrefix("/v1", listingHandler(l)))
-			for _, p := range []string{"/v1/enrollments", "/v1/enrollments/", "/v1/queue"} {
+			for _, p := range []string{"/v1/enrollments", "/v1/enrollments/", "/v1/queue", "/v1/queue/"} {
 				mux.Handle(p, lh)
 			}
 		}
@@ -714,7 +738,30 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		vppHandler := adminAuth(http.StripPrefix("/v1", licensing.Handler()))
 		mux.Handle("/v1/vpp/", vppHandler)
 		wfAPI := &workflows.API{S: wf, Bootstrap: bootstrap}
-		bpHandler := adminAuth(http.StripPrefix("/v1", wfAPI.Handler(bpAPI.Handler())))
+		eraser := deviceEraser{
+			mdm: cfg.Storage.DeleteDevice,
+			perEnrollment: []func(context.Context, string) error{ddmStore.DeleteDevice, func(ctx context.Context, id string) error {
+				if uaStore == nil {
+					return nil
+				}
+				return uaStore.Forget(ctx, id)
+			}},
+			perDevice: []func(context.Context, string) error{
+				func(ctx context.Context, id string) error { _, err := bpStore.DeleteDevice(ctx, id); return err },
+				wf.DeleteDevice,
+				func(ctx context.Context, id string) error {
+					_, err := vaultStore.DeleteDevice(ctx, id, whoIs(ctx))
+					return err
+				},
+			},
+		}
+		bpHandler := adminAuth(deleteDevices(eraser, http.StripPrefix("/v1", wfAPI.Handler(bpAPI.Handler()))))
+		linksHandler := adminAuth(http.StripPrefix("/v1", (&enrolllink.API{Store: links, EnrollURL: cfg.BaseURL + endpointEnroll, Actor: whoIs}).Handler()))
+		mux.Handle("/v1/enrollment-links", linksHandler)
+		mux.Handle("/v1/enrollment-links/", linksHandler)
+		if webhookOutbox != nil {
+			mux.Handle("/v1/webhook/status", adminAuth(webhookStatus(webhookOutbox, cfg.WebhookURL)))
+		}
 		// ---- events: the log, the sinks, subscriptions ----
 		evStore, err = relay.NewStore(ctx, cfg.PKIDB, cfg.PKITenant, sealer)
 		if err != nil {
@@ -740,7 +787,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		cfg.Metrics.Registry.MustRegister(&metrics.DB{Database: cfg.PKIDB, Tenant: cfg.PKITenant, Releases: catalog, Relay: evStore})
 		handler = cfg.Metrics.Middleware(handler)
 	}
-	return &Server{Relay: eventRelay, Dispatcher: eventDispatcher, Handler: handler, CAPool: pool, Depot: depot, DEP: depSvc, Blueprints: engine, sealer: sealer, bpStore: bpStore, ddmStore: ddmStore, releases: relFeed, schemaFeed: schemaFeed, cfg: cfg}, nil
+	return &Server{Webhook: webhookDispatcher, Relay: eventRelay, Dispatcher: eventDispatcher, Handler: handler, CAPool: pool, Depot: depot, DEP: depSvc, Blueprints: engine, sealer: sealer, bpStore: bpStore, ddmStore: ddmStore, releases: relFeed, schemaFeed: schemaFeed, cfg: cfg}, nil
 }
 
 // TLSConfig for a listener that terminates TLS here: the given certificate (a public one devices trust), and a request for a client certificate, which is checked by the MDM handlers
@@ -766,6 +813,9 @@ func newTraceID(_ *http.Request) string {
 // Run starts the background work (the blueprint reconciler, the DEP syncers, the feeds from Apple) and returns when ctx ends.
 func (s *Server) Run(ctx context.Context) error {
 	go s.Blueprints.Run(ctx)
+	if s.Webhook != nil {
+		go s.Webhook.Run(ctx)
+	}
 	if !s.cfg.NoFeeds {
 		go s.releases.Run(ctx, time.Hour)
 		go s.schemaFeed.Run(ctx, 24*time.Hour)
@@ -874,4 +924,18 @@ func openVaultRepo(ctx context.Context, cfg Config, logger log.Logger) (*docstor
 		}
 	}
 	return repo, nil
+}
+
+// cleanActor makes the name a caller gives in X-Actor safe for the audit log: printable ASCII only, trimmed, at most 128 characters.
+func cleanActor(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 0x20 && r < 0x7f {
+			b.WriteRune(r)
+			if b.Len() >= 128 {
+				break
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
 }

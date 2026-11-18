@@ -10,8 +10,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
-	"github.com/micromdm/nanomdm/docstore"
-	"github.com/micromdm/nanomdm/fleetcore/vault"
+	"github.com/netquor/fleetcore/docstore"
+	"github.com/netquor/fleetcore/fleetcore/vault"
 )
 
 // legacyMarker is the id of the state document that says the import ran.

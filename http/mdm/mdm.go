@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"strings"
 
-	mdmhttp "github.com/micromdm/nanomdm/http"
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/service"
+	mdmhttp "github.com/netquor/fleetcore/http"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/service"
 
 	"github.com/micromdm/nanolib/log"
 	"github.com/micromdm/nanolib/log/ctxlog"

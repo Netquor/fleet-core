@@ -13,7 +13,7 @@ type AcknowledgeEvent struct {
 	// The `EnrollmentID` of the MDM enrollment.
 	EnrollmentId *EnrollmentID `json:"enrollment_id,omitempty"`
 
-	// NanoMDM enrollment IDs.
+	// enrollment IDs.
 	Ids *IDs `json:"ids,omitempty"`
 
 	// The raw HTTP body of the MDM command report.
@@ -35,7 +35,7 @@ type CheckinEvent struct {
 	// The `EnrollmentID` of the MDM enrollment.
 	EnrollmentId *EnrollmentID `json:"enrollment_id,omitempty"`
 
-	// NanoMDM enrollment IDs.
+	// enrollment IDs.
 	Ids *IDs `json:"ids,omitempty"`
 
 	// The raw HTTP body of the MDM command report.
@@ -56,7 +56,7 @@ type CheckinEvent struct {
 // An `EnrollmentID` of the MDM enrollment.
 type EnrollmentID string
 
-// MicroMDM webhook event
+// Webhook event
 type EventJson struct {
 	// If present, the MDM "command and report results" (a.k.a. "Acknowledge" or
 	// "Connect") event. The topic name will be `mdm.Connect`.
@@ -87,10 +87,10 @@ const EventJsonTopicMdmSetBootstrapToken EventJsonTopic = "mdm.SetBootstrapToken
 const EventJsonTopicMdmTokenUpdate EventJsonTopic = "mdm.TokenUpdate"
 const EventJsonTopicMdmUserAuthenticate EventJsonTopic = "mdm.UserAuthenticate"
 
-// NanoMDM enrollment IDs.
+// enrollment IDs.
 type IDs struct {
-	// NanoMDM enrollment ID. See
-	// https://github.com/micromdm/nanomdm/blob/main/docs/operations-guide.md#enrollment-ids
+	// enrollment ID. See
+	// https://github.com/netquor/fleetcore/blob/main/docs/operations-guide.md#enrollment-ids
 	// for details.
 	Id string `json:"id"`
 

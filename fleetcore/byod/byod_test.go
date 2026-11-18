@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/micromdm/nanomdm/fleetcore/enroll"
 	"github.com/micromdm/plist"
+	"github.com/netquor/fleetcore/fleetcore/enroll"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
@@ -153,9 +153,9 @@ func TestWellKnown(t *testing.T) {
 }
 
 func TestStoreRemembersThePerson(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	mc, err := mongo.Connect(options.Client().ApplyURI(uri))

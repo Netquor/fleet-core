@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/micromdm/nanomdm/docstore"
+	"github.com/netquor/fleetcore/docstore"
 )
 
 // builder turns portable filters into parameterized SQL for one collection.

@@ -1,5 +1,5 @@
 // Package pki is the certificate authority of a fleetcore server: the SCEP depot (the CA, the certificates it has issued, their serial numbers) and the challenge passwords, kept in MongoDB
-// so the server needs no files and no separate SCEP service. It plugs into github.com/micromdm/scep/v2.
+// so the server needs no files and no separate SCEP service. It implements the SCEP library's depot interface.
 package pki
 
 import (

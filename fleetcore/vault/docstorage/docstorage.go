@@ -13,8 +13,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/micromdm/nanomdm/docstore"
-	"github.com/micromdm/nanomdm/fleetcore/vault"
+	"github.com/netquor/fleetcore/docstore"
+	"github.com/netquor/fleetcore/fleetcore/vault"
 )
 
 // Collection names. Backends hold them under their own naming (a prefix on MongoDB, a table name on Postgres).
@@ -215,6 +215,25 @@ func (r *Repo) ListSecrets(ctx context.Context, device string) ([]vault.SecretRe
 		out[i].Current = out[i].Version == latest[out[i].Kind]
 	}
 	return out, nil
+}
+
+func (r *Repo) DeleteSecrets(ctx context.Context, device string) (int, error) {
+	n := 0
+	for {
+		page, err := r.secrets.Find(ctx, docstore.Query{Filter: docstore.Eq("device", device), Limit: docstore.MaxLimit})
+		if err != nil {
+			return n, err
+		}
+		if len(page.Docs) == 0 {
+			return n, nil
+		}
+		for _, d := range page.Docs {
+			if err := r.secrets.Delete(ctx, d.ID, nil); err != nil && !errors.Is(err, docstore.ErrNotFound) {
+				return n, err
+			}
+			n++
+		}
+	}
 }
 
 func (r *Repo) AppendAccess(ctx context.Context, a vault.Access) error {

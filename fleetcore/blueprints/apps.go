@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/micromdm/nanomdm/fleetcore/commands"
-	"github.com/micromdm/nanomdm/fleetcore/ddm"
 	"github.com/micromdm/plist"
+	"github.com/netquor/fleetcore/fleetcore/commands"
+	"github.com/netquor/fleetcore/fleetcore/ddm"
 )
 
 const typeAppManaged = "com.apple.configuration.app.managed"

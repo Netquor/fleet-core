@@ -13,7 +13,7 @@ import (
 	"net/http"
 	"os"
 
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
 )
 
 func main() {

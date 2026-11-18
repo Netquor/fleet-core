@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/test"
-	"github.com/micromdm/nanomdm/test/enrollment"
 	"github.com/micromdm/plist"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/test"
+	"github.com/netquor/fleetcore/test/enrollment"
 )
 
 // device is a wrapper around our enrollment for ease of use.

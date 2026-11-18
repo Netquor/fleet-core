@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/micromdm/nanomdm/fleetcore/ddm"
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
+	"github.com/netquor/fleetcore/fleetcore/ddm"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
 )
 
 // TranslationItems turns what the profile translator produced into blueprint items: one asset item per asset (certificates, identities, credentials, which the

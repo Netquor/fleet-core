@@ -3,7 +3,7 @@ package storage
 import (
 	"context"
 
-	"github.com/micromdm/nanomdm/mdm"
+	"github.com/netquor/fleetcore/mdm"
 )
 
 // CertAuthStore stores and retrieves cert-to-enrollment associations.

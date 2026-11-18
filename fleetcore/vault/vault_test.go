@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/micromdm/nanomdm/docstore"
-	docmongo "github.com/micromdm/nanomdm/docstore/mongo"
-	docpg "github.com/micromdm/nanomdm/docstore/postgres"
-	"github.com/micromdm/nanomdm/fleetcore/seal"
-	"github.com/micromdm/nanomdm/fleetcore/vault"
-	"github.com/micromdm/nanomdm/fleetcore/vault/docstorage"
+	"github.com/netquor/fleetcore/docstore"
+	docmongo "github.com/netquor/fleetcore/docstore/mongo"
+	docpg "github.com/netquor/fleetcore/docstore/postgres"
+	"github.com/netquor/fleetcore/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/vault"
+	"github.com/netquor/fleetcore/fleetcore/vault/docstorage"
 )
 
 // backends is the table every vault test runs over: the same tests, the same port, each database.
@@ -244,4 +244,40 @@ func TestPassword(t *testing.T) {
 	if len(a) != 16 || a == b || strings.ContainsAny(a, "0O1lI") {
 		t.Errorf("%q %q", a, b)
 	}
+}
+
+// Removing a device removes its secrets (every version, every kind) on each backend, leaves other devices and tenants alone, keeps the audit trail and notes the removal in it.
+func TestDeleteDevice(t *testing.T) {
+	eachBackend(t, func(t *testing.T, be docstore.Backend) {
+		ctx := context.Background()
+		ring, _ := seal.NewKeyring(bytes.Repeat([]byte{4}, 32))
+		a := newStore(t, be, "acme", ring)
+		b := newStore(t, be, "globex", ring)
+		for _, dev := range []string{"mac1", "mac2"} {
+			a.Put(ctx, dev, vault.FileVaultRecoveryKey, "one", "op")
+			a.Put(ctx, dev, vault.FileVaultRecoveryKey, "two", "op")
+			a.Put(ctx, dev, vault.RecoveryLock, "three", "op")
+		}
+		b.Put(ctx, "mac1", vault.FileVaultRecoveryKey, "other tenant", "op")
+		n, err := a.DeleteDevice(ctx, "mac1", "admin")
+		if err != nil || n != 3 {
+			t.Fatalf("deleted %d: %v", n, err)
+		}
+		if l, _ := a.List(ctx, "mac1"); len(l) != 0 {
+			t.Errorf("secrets left: %v", l)
+		}
+		if l, _ := a.List(ctx, "mac2"); len(l) != 3 {
+			t.Errorf("another device lost secrets: %v", l)
+		}
+		if l, _ := b.List(ctx, "mac1"); len(l) != 1 {
+			t.Errorf("another tenant lost secrets: %v", l)
+		}
+		au, _ := a.Audit(ctx, "mac1", 50)
+		if len(au) == 0 || au[0].Action != "delete_device" || au[0].Who != "admin" {
+			t.Errorf("audit trail: %+v", au)
+		}
+		if n, err := a.DeleteDevice(ctx, "mac1", "admin"); err != nil || n != 0 {
+			t.Errorf("again: %d %v", n, err)
+		}
+	})
 }

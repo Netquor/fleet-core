@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/micromdm/nanolib/log"
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/service"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/service"
 )
 
 type ctxTest1 struct{}

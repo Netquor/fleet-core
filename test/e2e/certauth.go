@@ -5,12 +5,12 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/service"
-	"github.com/micromdm/nanomdm/service/certauth"
-	"github.com/micromdm/nanomdm/storage"
-	"github.com/micromdm/nanomdm/test/enrollment"
 	"github.com/micromdm/plist"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/service"
+	"github.com/netquor/fleetcore/service/certauth"
+	"github.com/netquor/fleetcore/storage"
+	"github.com/netquor/fleetcore/test/enrollment"
 )
 
 func certAuth(t *testing.T, ctx context.Context, store storage.CertAuthStore) {
@@ -49,35 +49,6 @@ func certAuth(t *testing.T, ctx context.Context, store storage.CertAuthStore) {
 	expectErr(t, err, certauth.ErrNoCertAssoc)
 }
 
-func certAuthRetro(t *testing.T, ctx context.Context, store storage.CertAuthStore) {
-	d, _, tok, err := setupEnrollment()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// init service with retroactive
-	svc := certauth.New(&service.NopService{}, store, certauth.WithAllowRetroactive())
-
-	// without retroactive a non-Authenticate message would generate an ErrNoCertAssoc.
-	// however with retro on it should allow the association.
-	err = svc.TokenUpdate(d.NewMDMRequest(ctx), tok)
-	expectErr(t, err, nil)
-
-	// send another one to make sure the reto association is still good.
-	err = svc.TokenUpdate(d.NewMDMRequest(ctx), tok)
-	expectErr(t, err, nil)
-
-	// lets swap out the device identity. i.e. attempt to spoof the device with another cert.
-	err = enrollment.ReplaceIdentityRandom(d)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// try the spoofed request post-association
-	err = svc.TokenUpdate(d.NewMDMRequest(ctx), tok)
-	expectErr(t, err, certauth.ErrNoCertReuse)
-}
-
 func expectErr(t *testing.T, have, want error) {
 	if !errors.Is(have, want) {
 		t.Helper()
@@ -92,7 +63,7 @@ func setupEnrollment() (*enrollment.Enrollment, *mdm.Authenticate, *mdm.TokenUpd
 		return d, nil, nil, err
 	}
 
-	// gen the Authenticate msg and turn into NanoMDM msg
+	// gen the Authenticate msg and turn into fleetcore msg
 	r, err := d.GenAuthenticate()
 	if err != nil {
 		return d, nil, nil, err
@@ -103,7 +74,7 @@ func setupEnrollment() (*enrollment.Enrollment, *mdm.Authenticate, *mdm.TokenUpd
 		return d, auth, nil, err
 	}
 
-	// gen the TokenUpdate msg and turn into NanoMDM msg
+	// gen the TokenUpdate msg and turn into fleetcore msg
 	r, err = d.GenTokenUpdate()
 	if err != nil {
 		return d, auth, nil, err

@@ -6,8 +6,8 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/micromdm/nanomdm/docstore"
-	"github.com/micromdm/nanomdm/docstore/memstore"
+	"github.com/netquor/fleetcore/docstore"
+	"github.com/netquor/fleetcore/docstore/memstore"
 )
 
 // testDifferential loads the same random documents into the adapter under

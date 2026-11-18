@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/micromdm/nanomdm/fleetcore/ddm"
-	"github.com/micromdm/nanomdm/fleetcore/osreleases"
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
+	"github.com/netquor/fleetcore/fleetcore/ddm"
+	"github.com/netquor/fleetcore/fleetcore/osreleases"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 

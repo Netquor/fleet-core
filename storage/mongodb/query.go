@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/netquor/fleetcore/fleetcore/listing"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -15,48 +16,26 @@ import (
 // Listing is for management APIs: enrollments, the command queue and command history, in pages. A page ends with a cursor that gives the next page; a cursor is opaque, stays valid while
 // data is added, and never skips or repeats a row. Nothing here returns a command's contents unless asked.
 
-// Page is how much to return and where to continue.
-type Page struct {
-	// After is the cursor of the previous page; empty for the first.
-	After string
-	// Limit is the page size (default 100, at most 1000).
-	Limit int
+// enrollmentDoc is an enrollment as stored.
+type enrollmentDoc struct {
+	ID         string    `bson:"id"`
+	DeviceID   string    `bson:"device_id"`
+	UserID     string    `bson:"user_id"`
+	Type       string    `bson:"type"`
+	Topic      string    `bson:"topic"`
+	Enabled    bool      `bson:"enabled"`
+	LastSeenAt time.Time `bson:"last_seen_at"`
+	CreatedAt  time.Time `bson:"created_at"`
 }
 
-func (p Page) limit() int64 {
-	switch {
-	case p.Limit <= 0:
-		return 100
-	case p.Limit > 1000:
-		return 1000
-	}
-	return int64(p.Limit)
-}
-
-// EnrollmentFilter selects enrollments. Zero values select everything.
-type EnrollmentFilter struct {
-	DeviceID string
-	// Type is the enrollment type: Device, User, User Enrollment (Device), User Enrollment, Shared iPad.
-	Type    string
-	Enabled *bool
-}
-
-// Enrollment is one enrolled channel (a device, a user channel of a device, or a User Enrollment).
-type Enrollment struct {
-	ID         string    `bson:"id" json:"id"`
-	DeviceID   string    `bson:"device_id" json:"device_id"`
-	UserID     string    `bson:"user_id" json:"user_id,omitempty"`
-	Type       string    `bson:"type" json:"type"`
-	Topic      string    `bson:"topic" json:"topic"`
-	Enabled    bool      `bson:"enabled" json:"enabled"`
-	LastSeenAt time.Time `bson:"last_seen_at" json:"last_seen_at"`
-	EnrolledAt time.Time `bson:"created_at" json:"enrolled_at"`
+func (d enrollmentDoc) listing() listing.Enrollment {
+	return listing.Enrollment{ID: d.ID, DeviceID: d.DeviceID, UserID: d.UserID, Type: d.Type, Topic: d.Topic, Enabled: d.Enabled, LastSeenAt: d.LastSeenAt, EnrolledAt: d.CreatedAt}
 }
 
 var enrollmentProjection = bson.D{{Key: "id", Value: 1}, {Key: "device_id", Value: 1}, {Key: "user_id", Value: 1}, {Key: "type", Value: 1}, {Key: "topic", Value: 1}, {Key: "enabled", Value: 1}, {Key: "last_seen_at", Value: 1}, {Key: "created_at", Value: 1}}
 
 // ListEnrollments returns a page of enrollments ordered by ID, and the cursor of the next page (empty at the end).
-func (s *MongoDBStorage) ListEnrollments(ctx context.Context, f EnrollmentFilter, p Page) ([]Enrollment, string, error) {
+func (s *MongoDBStorage) ListEnrollments(ctx context.Context, f listing.EnrollmentFilter, p listing.Page) ([]listing.Enrollment, string, error) {
 	filter := bson.D{}
 	if f.DeviceID != "" {
 		filter = append(filter, bson.E{Key: "device_id", Value: f.DeviceID})
@@ -74,53 +53,38 @@ func (s *MongoDBStorage) ListEnrollments(ctx context.Context, f EnrollmentFilter
 		}
 		filter = append(filter, bson.E{Key: "id", Value: bson.D{{Key: "$gt", Value: after}}})
 	}
-	cur, err := s.db.Collection(cEnrollments).Find(ctx, s.scope(filter), options.Find().SetSort(bson.D{{Key: "id", Value: 1}}).SetLimit(p.limit()+1).SetProjection(enrollmentProjection))
+	cur, err := s.db.Collection(cEnrollments).Find(ctx, s.scope(filter), options.Find().SetSort(bson.D{{Key: "id", Value: 1}}).SetLimit(p.Size()+1).SetProjection(enrollmentProjection))
 	if err != nil {
 		return nil, "", err
 	}
-	var rows []Enrollment
-	if err := cur.All(ctx, &rows); err != nil {
+	var docs []enrollmentDoc
+	if err := cur.All(ctx, &docs); err != nil {
 		return nil, "", err
 	}
 	next := ""
-	if int64(len(rows)) > p.limit() { // one more than a page was read: there is a next page
-		rows = rows[:p.limit()]
-		next = encodeCursor(rows[len(rows)-1].ID)
+	if int64(len(docs)) > p.Size() { // one more than a page was read: there is a next page
+		docs = docs[:p.Size()]
+		next = encodeCursor(docs[len(docs)-1].ID)
+	}
+	rows := make([]listing.Enrollment, len(docs))
+	for i, d := range docs {
+		rows[i] = d.listing()
 	}
 	return rows, next, nil
 }
 
 // GetEnrollment returns one enrollment; nil if there is none.
-func (s *MongoDBStorage) GetEnrollment(ctx context.Context, id string) (*Enrollment, error) {
-	var e Enrollment
-	err := s.db.Collection(cEnrollments).FindOne(ctx, bson.D{{Key: "_id", Value: s.pk(id)}}, options.FindOne().SetProjection(enrollmentProjection)).Decode(&e)
+func (s *MongoDBStorage) GetEnrollment(ctx context.Context, id string) (*listing.Enrollment, error) {
+	var d enrollmentDoc
+	err := s.db.Collection(cEnrollments).FindOne(ctx, bson.D{{Key: "_id", Value: s.pk(id)}}, options.FindOne().SetProjection(enrollmentProjection)).Decode(&d)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return nil, nil
 	}
-	return &e, err
-}
-
-// QueueFilter selects queue entries (a command for an enrollment).
-type QueueFilter struct {
-	// ID is the enrollment; empty for all.
-	ID          string
-	CommandUUID string
-	// Status: pending (no answer yet), acknowledged, error, notnow, or empty for every status.
-	Status      string
-	RequestType string
-}
-
-// QueueEntry is one command queued for one enrollment, with how it went.
-type QueueEntry struct {
-	ID          string     `json:"id"`
-	CommandUUID string     `json:"command_uuid"`
-	RequestType string     `json:"request_type,omitempty"`
-	Status      string     `json:"status"`
-	Active      bool       `json:"active"`
-	Priority    int        `json:"priority"`
-	QueuedAt    time.Time  `json:"queued_at"`
-	ResultAt    *time.Time `json:"result_at,omitempty"`
-	NotNowTally int        `json:"not_now_tally,omitempty"`
+	if err != nil {
+		return nil, err
+	}
+	e := d.listing()
+	return &e, nil
 }
 
 func statusFilter(status string) (any, bool) {
@@ -140,7 +104,7 @@ func statusFilter(status string) (any, bool) {
 }
 
 // ListQueue returns a page of queue entries in the order they were queued, and the next cursor.
-func (s *MongoDBStorage) ListQueue(ctx context.Context, f QueueFilter, p Page) ([]QueueEntry, string, error) {
+func (s *MongoDBStorage) ListQueue(ctx context.Context, f listing.QueueFilter, p listing.Page) ([]listing.QueueEntry, string, error) {
 	filter := bson.D{}
 	if f.ID != "" {
 		filter = append(filter, bson.E{Key: "id", Value: f.ID})
@@ -170,7 +134,7 @@ func (s *MongoDBStorage) ListQueue(ctx context.Context, f QueueFilter, p Page) (
 		}
 		filter = append(filter, bson.E{Key: "_id", Value: bson.D{{Key: "$gt", Value: oid}}})
 	}
-	cur, err := s.db.Collection(cQueue).Find(ctx, s.scope(filter), options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}).SetLimit(p.limit()+1))
+	cur, err := s.db.Collection(cQueue).Find(ctx, s.scope(filter), options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}).SetLimit(p.Size()+1))
 	if err != nil {
 		return nil, "", err
 	}
@@ -184,6 +148,7 @@ func (s *MongoDBStorage) ListQueue(ctx context.Context, f QueueFilter, p Page) (
 		CreatedAt time.Time     `bson:"created_at"`
 		ResultAt  time.Time     `bson:"result_at"`
 		Tally     int           `bson:"not_now_tally"`
+		Result    string        `bson:"result"`
 	}
 	if err := cur.All(ctx, &docs); err != nil {
 		return nil, "", err
@@ -196,19 +161,26 @@ func (s *MongoDBStorage) ListQueue(ctx context.Context, f QueueFilter, p Page) (
 	if err != nil {
 		return nil, "", err
 	}
-	more := int64(len(docs)) > p.limit()
+	more := int64(len(docs)) > p.Size()
 	if more {
-		docs = docs[:p.limit()]
+		docs = docs[:p.Size()]
 	}
-	out := make([]QueueEntry, len(docs))
+	out := make([]listing.QueueEntry, len(docs))
 	for i, d := range docs {
-		e := QueueEntry{ID: d.ID, CommandUUID: d.UUID, RequestType: types[d.UUID], Status: "Queued", Active: d.Active, Priority: d.Priority, QueuedAt: d.CreatedAt, NotNowTally: d.Tally}
+		e := listing.QueueEntry{ID: d.ID, CommandUUID: d.UUID, RequestType: types[d.UUID], Status: "Queued", Active: d.Active, Priority: d.Priority, QueuedAt: d.CreatedAt, NotNowTally: d.Tally}
 		if d.Status != nil {
 			e.Status = *d.Status
 		}
 		if !d.ResultAt.IsZero() {
 			t := d.ResultAt
 			e.ResultAt = &t
+		}
+		if f.IncludeResult && d.Result != "" {
+			raw, err := s.open("mdm.result", d.Result)
+			if err != nil {
+				return nil, "", err
+			}
+			e.ResultPlist = string(raw)
 		}
 		out[i] = e
 	}
@@ -263,17 +235,8 @@ func (s *MongoDBStorage) requestTypes(ctx context.Context, uuids []string) (map[
 	return out, nil
 }
 
-// CommandInfo is a command in the history.
-type CommandInfo struct {
-	CommandUUID string    `json:"command_uuid"`
-	RequestType string    `json:"request_type"`
-	CreatedAt   time.Time `json:"created_at"`
-	// Command is the command as JSON, when asked for.
-	Command map[string]any `json:"command,omitempty"`
-}
-
 // ListCommands returns a page of commands, newest first. With contents the command is included as JSON (opened, if sealed).
-func (s *MongoDBStorage) ListCommands(ctx context.Context, requestType string, contents bool, p Page) ([]CommandInfo, string, error) {
+func (s *MongoDBStorage) ListCommands(ctx context.Context, requestType string, contents bool, p listing.Page) ([]listing.CommandInfo, string, error) {
 	filter := bson.D{}
 	if requestType != "" {
 		filter = append(filter, bson.E{Key: "request_type", Value: requestType})
@@ -300,7 +263,7 @@ func (s *MongoDBStorage) ListCommands(ctx context.Context, requestType string, c
 	if contents {
 		proj = append(proj, bson.E{Key: "command", Value: 1})
 	}
-	cur, err := s.db.Collection(cCommands).Find(ctx, s.scope(filter), options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}, {Key: "_id", Value: -1}}).SetLimit(p.limit()+1).SetProjection(proj))
+	cur, err := s.db.Collection(cCommands).Find(ctx, s.scope(filter), options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}, {Key: "_id", Value: -1}}).SetLimit(p.Size()+1).SetProjection(proj))
 	if err != nil {
 		return nil, "", err
 	}
@@ -314,13 +277,13 @@ func (s *MongoDBStorage) ListCommands(ctx context.Context, requestType string, c
 	if err := cur.All(ctx, &rows); err != nil {
 		return nil, "", err
 	}
-	more := int64(len(rows)) > p.limit()
+	more := int64(len(rows)) > p.Size()
 	if more {
-		rows = rows[:p.limit()]
+		rows = rows[:p.Size()]
 	}
-	out := make([]CommandInfo, len(rows))
+	out := make([]listing.CommandInfo, len(rows))
 	for i, r := range rows {
-		out[i] = CommandInfo{CommandUUID: r.UUID, RequestType: r.Type, CreatedAt: r.Created}
+		out[i] = listing.CommandInfo{CommandUUID: r.UUID, RequestType: r.Type, CreatedAt: r.Created}
 		if contents && r.Command != "" {
 			raw, err := s.open("mdm.command", r.Command)
 			if err != nil {

@@ -6,14 +6,14 @@ import (
 	"time"
 
 	"github.com/micromdm/nanolib/log"
-	"github.com/micromdm/nanomdm/fleetcore/ddm"
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/service"
 	"github.com/micromdm/plist"
+	"github.com/netquor/fleetcore/fleetcore/ddm"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/service"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// Observer is a NanoMDM service that watches check-ins to keep the inventory current and to learn how commands the engine sent turned out. Add it beside the main service with
+// Observer is an MDM service that watches check-ins to keep the inventory current and to learn how commands the engine sent turned out. Add it beside the main service with
 // service/multi: it never answers a device, so it cannot change the protocol.
 type Observer struct {
 	service.NopService

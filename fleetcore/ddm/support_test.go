@@ -3,7 +3,7 @@ package ddm
 import (
 	"testing"
 
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
 )
 
 // Apple's schemas are the authority. These are the minimums they gave when this was written; if Apple's definitions change them, this fails and the documentation needs the new numbers.

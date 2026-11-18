@@ -3,8 +3,10 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -16,17 +18,19 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	kitlog "github.com/go-kit/kit/log"
-	"github.com/micromdm/nanomdm/fleetcore/metrics"
-	"github.com/micromdm/nanomdm/fleetcore/seal"
-	"github.com/micromdm/nanomdm/fleetcore/tenantlint"
-	"github.com/micromdm/nanomdm/storage/mongodb"
 	"github.com/micromdm/plist"
 	scepclient "github.com/micromdm/scep/v2/client"
 	"github.com/micromdm/scep/v2/cryptoutil/x509util"
+	"github.com/netquor/fleetcore/fleetcore/metrics"
+	"github.com/netquor/fleetcore/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/tenantlint"
+	"github.com/netquor/fleetcore/storage/mongodb"
 	"github.com/smallstep/scep"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -36,11 +40,11 @@ import (
 // A device enrolls with nothing but this one process: it downloads the profile, gets its identity certificate from the SCEP service, then checks in over TLS with that certificate,
 // receives a queued command and acknowledges it.
 //
-//	NANOMDM_MONGODB_STORAGE_TEST_URI='mongodb://127.0.0.1:27117/?replicaSet=rs0' go test ./fleetcore/server
+//	MONGO_TEST_URI='mongodb://127.0.0.1:27117/?replicaSet=rs0' go test ./fleetcore/server
 func TestEnrollEndToEnd(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	// The server runs as one tenant of a shared database; the tenant check watches every command it sends. The test's own look into the database uses a client of its own.
@@ -76,9 +80,34 @@ func TestEnrollEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv, err := New(ctx, Config{
-		BaseURL: "https://mdm.test", Organization: "Test Org", ProfileIdentifier: "test.mdm.enroll", Topic: "com.apple.mgmt.External.test",
-		Storage: store, PKIDB: mc.Database("fleetcore_test"), PKITenant: "acme", CAPass: "correct horse", CertSource: CertFromTLS, APIKey: "apikey", Version: "test", NoFeeds: true, Sealer: ring.For("acme"), Migration: true, Metrics: metrics.New("test"), MetricsToken: "scrape-token-1234", APIKeys: map[string]string{"alice": "alice-secret-key-123"},
+	// The webhook receiver is down at first: events wait in the outbox and arrive, in order and signed, once it is back.
+	var hookDown atomic.Bool
+	hookDown.Store(true)
+	var hookMu sync.Mutex
+	var hooked []map[string]any
+	hookBadSig := 0
+	recv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		if hookDown.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		mac := hmac.New(sha256.New, []byte("hmac-key"))
+		mac.Write(b)
+		hookMu.Lock()
+		defer hookMu.Unlock()
+		if r.Header.Get("X-Hmac-Signature") != base64.StdEncoding.EncodeToString(mac.Sum(nil)) {
+			hookBadSig++
+		}
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		hooked = append(hooked, m)
+	}))
+	defer recv.Close()
+
+	srv, err := New(ctx, Config{WebhookURL: recv.URL, WebhookHMACKey: "hmac-key", WebhookMaxBackoff: 200 * time.Millisecond,
+		BaseURL: "https://mdm.test", Organization: "Test Org", ProfileIdentifier: "test.mdm.enroll",
+		PushURL: "https://127.0.0.1:9", Storage: store, PKIDB: mc.Database("fleetcore_test"), PKITenant: "acme", CAPass: "correct horse", CertSource: CertFromTLS, APIKey: "apikey", Version: "test", NoFeeds: true, Sealer: ring.For("acme"), Metrics: metrics.New("test"), MetricsToken: "scrape-token-1234", APIKeys: map[string]string{"alice": "alice-secret-key-123"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -96,6 +125,16 @@ func TestEnrollEndToEnd(t *testing.T) {
 	old := http.DefaultTransport
 	http.DefaultTransport = &http.Transport{TLSClientConfig: insecure}
 	defer func() { http.DefaultTransport = old }()
+
+	// 0. No push certificate yet: there is no topic, so there is no profile; once one is uploaded the profile works with no restart.
+	if r, err := http.Get(ts.URL + "/enroll"); err != nil || r.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("a profile before any push certificate: %v %v", err, r)
+	}
+	up, _ := http.NewRequest("PUT", ts.URL+"/v1/pushcert", bytes.NewReader(newPushCert(t, "com.apple.mgmt.External.test", time.Now().Add(24*time.Hour))))
+	up.SetBasicAuth("fleetcore", "apikey")
+	if r, err := (&http.Client{Transport: &http.Transport{TLSClientConfig: insecure}}).Do(up); err != nil || r.StatusCode != 200 {
+		t.Fatalf("push certificate upload: %v %v", err, r)
+	}
 
 	// 1. The profile.
 	resp, err := http.Get(ts.URL + "/enroll")
@@ -271,6 +310,10 @@ func TestEnrollEndToEnd(t *testing.T) {
 	if code, b := post("/mdm", mdmCT, id, idle, false); code != 200 || bytes.Contains([]byte(b), []byte("CMD-1")) {
 		t.Errorf("the command came again after it was acknowledged: %d %s", code, b)
 	}
+	// a check-in on a URL with parameters (an invite token) brings them back in the event
+	if code, b := post("/mdm?invite=tok123", mdmCT, id, idle, false); code != 200 {
+		t.Errorf("idle with parameters: %d %s", code, b)
+	}
 
 	// 4b. The JSON command API: validated, built into a plist, queued, and the answer read back as JSON.
 	jpost := func(body string) (int, map[string]any) {
@@ -359,6 +402,20 @@ func TestEnrollEndToEnd(t *testing.T) {
 	}
 	if code, _ := api("POST", "/v1/blueprints", string(bpBody)); code != 409 {
 		t.Errorf("creating a blueprint twice got %d, want 409", code)
+	}
+	// a blueprint id can be used again after the blueprint was deleted, and the revisions carry on
+	tmpBody, _ := json.Marshal(map[string]any{"id": "tmp", "name": "Tmp", "enabled": false, "scope": map[string]any{"field": "platform", "op": "eq", "value": "macOS"}, "items": []any{}})
+	for i, want := range []int{201, 204, 201, 204, 201} {
+		method, path, body := "POST", "/v1/blueprints", string(tmpBody)
+		if want == 204 {
+			method, path, body = "DELETE", "/v1/blueprints/tmp", ""
+		}
+		if code, b := api(method, path, body); code != want {
+			t.Fatalf("recreate cycle step %d: %s %s got %d %s", i, method, path, code, b)
+		}
+	}
+	if _, b := api("GET", "/v1/blueprints/tmp", ""); !strings.Contains(b, `"revision":3`) {
+		t.Errorf("the revision did not carry on: %.200s", b)
 	}
 	got := ""
 	for i := 0; i < 100 && got == ""; i++ {
@@ -504,17 +561,6 @@ func TestEnrollEndToEnd(t *testing.T) {
 	if code, b := api("POST", "/v1/blueprints", string(badAsset)); code != 422 || !strings.Contains(b, "credential") {
 		t.Errorf("a bad credential document was accepted: %d %.300s", code, b)
 	}
-	// Enrollments move in from another NanoMDM-family server as check-ins, without a certificate (admin only).
-	authMsg := `<?xml version="1.0"?><plist version="1.0"><dict><key>MessageType</key><string>Authenticate</string><key>UDID</key><string>MIGRATED-1</string><key>Topic</key><string>com.apple.mgmt.External.test</string><key>SerialNumber</key><string>C02MIG</string></dict></plist>`
-	tokMsg := `<?xml version="1.0"?><plist version="1.0"><dict><key>MessageType</key><string>TokenUpdate</string><key>UDID</key><string>MIGRATED-1</string><key>Topic</key><string>com.apple.mgmt.External.test</string><key>PushMagic</key><string>MAGIC</string><key>Token</key><data>AQIDBA==</data></dict></plist>`
-	for _, m := range []string{authMsg, tokMsg} {
-		if code, b := api("PUT", "/v1/migration", m); code != 200 {
-			t.Errorf("migration check-in: %d %.200s", code, b)
-		}
-	}
-	if code, b := api("GET", "/v1/enrollments/MIGRATED-1", ""); code != 200 || !strings.Contains(b, "MIGRATED-1") {
-		t.Errorf("the migrated enrollment is missing: %d %.200s", code, b)
-	}
 	// devices from another MDM's export are recorded for the day they enroll
 	if code, b := api("POST", "/v1/devices/import?source=jamf&create_groups=true", "Serial Number,Computer Name,Site\nC02IMP,imp-1,Chicago\n"); code != 415 && code != 422 && code != 400 {
 		// without a CSV content type the body is read as JSON and refused
@@ -539,11 +585,8 @@ func TestEnrollEndToEnd(t *testing.T) {
 	if code, b := api("GET", "/v1/devices/expected?limit=1", ""); code != 200 || !strings.Contains(b, `"next":""`) {
 		t.Errorf("a full last page still offered a next cursor: %d %.200s", code, b)
 	}
-	if code, _ := api("GET", "/v1/enqueue/MIGRATED-1", ""); code != 405 {
+	if code, _ := api("GET", "/v1/enqueue/"+udid, ""); code != 405 {
 		t.Errorf("enqueue by GET: %d", code)
-	}
-	if code, _ := api("GET", "/v1/migration", ""); code != 405 {
-		t.Errorf("migration by GET: %d", code)
 	}
 	if code, _ := api("GET", "/v1/dep/tokens/nobody", ""); code != 404 {
 		t.Errorf("tokens of an unknown DEP name: %d", code)
@@ -611,6 +654,71 @@ func TestEnrollEndToEnd(t *testing.T) {
 	if code, b := api("GET", "/v1/ddm/support", ""); code != 200 || !strings.Contains(b, "software_update") {
 		t.Errorf("support: %d %.200s", code, b)
 	}
+	// 4g0. The receiver is back: every event arrives once the outbox retries, in the order the device sent them.
+	hookDown.Store(false)
+	waitFor("the webhook events", func() bool {
+		hookMu.Lock()
+		defer hookMu.Unlock()
+		for _, m := range hooked {
+			if a, ok := m["acknowledge_event"].(map[string]any); ok && a["status"] == "Acknowledged" && a["command_uuid"] == "CMD-1" {
+				return true
+			}
+		}
+		return false
+	})
+	waitFor("the webhook outbox to drain", func() bool {
+		code, b := api("GET", "/v1/webhook/status", "")
+		return code == 200 && strings.Contains(b, `"pending":0`) && strings.Contains(b, "last_delivered_at")
+	})
+	hookMu.Lock()
+	if hookBadSig != 0 {
+		t.Errorf("%d events had a wrong X-Hmac-Signature", hookBadSig)
+	}
+	var topics []string
+	seenIDs := map[string]bool{}
+	var tally float64
+	var sawParams, sawIdle, sawRaw bool
+	for _, m := range hooked {
+		if id, _ := m["event_id"].(string); id != "" {
+			if seenIDs[id] {
+				t.Errorf("event %s delivered twice", id)
+			}
+			seenIDs[id] = true
+		}
+		topics = append(topics, m["topic"].(string))
+		if c, ok := m["checkin_event"].(map[string]any); ok {
+			if m["topic"] == "mdm.TokenUpdate" {
+				tally, _ = c["token_update_tally"].(float64)
+			}
+			ids, _ := c["ids"].(map[string]any)
+			if c["udid"] != udid || ids["id"] != udid || ids["type"] != "Device" {
+				t.Errorf("check-in event for the wrong identity: %v", c)
+			}
+		}
+		if a, ok := m["acknowledge_event"].(map[string]any); ok {
+			raw, _ := base64.StdEncoding.DecodeString(a["raw_payload"].(string))
+			if a["status"] == "Idle" {
+				sawIdle = true
+			}
+			if p, _ := a["url_params"].(map[string]any); p["invite"] == "tok123" {
+				sawParams = true
+			}
+			if a["command_uuid"] == "CMD-1" && bytes.Contains(raw, []byte("<string>CMD-1</string>")) {
+				sawRaw = true
+			}
+		}
+	}
+	hookMu.Unlock()
+	if len(topics) < 4 || topics[0] != "mdm.Authenticate" || topics[1] != "mdm.TokenUpdate" {
+		t.Errorf("the events did not arrive in order: %v", topics)
+	}
+	if tally != 1 {
+		t.Errorf("token_update_tally = %v, want 1", tally)
+	}
+	if !sawIdle || !sawParams || !sawRaw {
+		t.Errorf("webhook parity: idle %v, url_params %v, raw payload %v", sawIdle, sawParams, sawRaw)
+	}
+
 	// 4g. Enrollments and the queue, in pages.
 	code, b = api("GET", "/v1/enrollments?limit=1", "")
 	var enr struct {
@@ -644,6 +752,55 @@ func TestEnrollEndToEnd(t *testing.T) {
 	_ = json.Unmarshal([]byte(b), &q2)
 	if len(q2.Queue) == 0 || q2.Queue[0].CommandUUID == q1.Queue[0].CommandUUID || q2.Queue[0].CommandUUID == q1.Queue[1].CommandUUID {
 		t.Errorf("the second page repeats the first: first %v second %s", q1.Queue, b)
+	}
+	// the queue with each command's type, status, times and the device's answer as the plist it sent
+	var ql struct {
+		Queue []struct {
+			CommandUUID string `json:"command_uuid"`
+			RequestType string `json:"request_type"`
+			Status      string
+			QueuedAt    string `json:"queued_at"`
+			ResultAt    string `json:"result_at"`
+			ResultPlist string `json:"result_plist"`
+		}
+	}
+	_, b = api("GET", "/v1/enrollments/"+udid+"/queue?include=result&status=acknowledged", "")
+	_ = json.Unmarshal([]byte(b), &ql)
+	foundAck := false
+	for _, e := range ql.Queue {
+		if e.CommandUUID == "CMD-1" {
+			foundAck = e.RequestType == "DeviceInformation" && e.Status == "Acknowledged" && e.QueuedAt != "" && e.ResultAt != "" && strings.Contains(e.ResultPlist, "<string>CMD-1</string>")
+		}
+	}
+	if !foundAck {
+		t.Errorf("queue with results: %s", b)
+	}
+	if _, b := api("GET", "/v1/enrollments/"+udid+"/queue?status=acknowledged", ""); strings.Contains(b, "result_plist") {
+		t.Errorf("a queue listing carries the answers without being asked: %.200s", b)
+	}
+	// pending counts, and the stale ones, across devices
+	pendingCmd := `<?xml version="1.0"?><plist version="1.0"><dict><key>CommandUUID</key><string>CMD-PENDING</string><key>Command</key><dict><key>RequestType</key><string>ProfileList</string></dict></dict></plist>`
+	if code, b := post("/v1/enqueue/"+udid+"?nopush=1", "application/xml", nil, pendingCmd, true); code != 200 {
+		t.Fatalf("enqueue pending: %d %s", code, b)
+	}
+	var sum struct {
+		Pending      int      `json:"pending"`
+		StalePending int      `json:"stale_pending"`
+		StaleIDs     []string `json:"stale_ids"`
+	}
+	_, b = api("GET", "/v1/queue/summary?older_than=0s", "")
+	_ = json.Unmarshal([]byte(b), &sum)
+	if sum.Pending < 1 || sum.StalePending < 1 || len(sum.StaleIDs) != 1 || sum.StaleIDs[0] != udid {
+		t.Errorf("queue summary: %s", b)
+	}
+	_, b = api("GET", "/v1/queue/summary?older_than=1h&id="+udid, "")
+	sum.StaleIDs = nil
+	_ = json.Unmarshal([]byte(b), &sum)
+	if sum.Pending < 1 || sum.StalePending != 0 || len(sum.StaleIDs) != 0 {
+		t.Errorf("queue summary with a long cutoff: %s", b)
+	}
+	if code, _ := api("GET", "/v1/queue/summary?older_than=nonsense", ""); code != 400 {
+		t.Errorf("a bad cutoff got %d", code)
 	}
 	if code, b := api("GET", "/v1/commands?type=DeviceInformation&limit=5", ""); code != 200 || !strings.Contains(b, `"request_type":"DeviceInformation"`) {
 		t.Errorf("command history: %d %.200s", code, b)
@@ -686,6 +843,35 @@ func TestEnrollEndToEnd(t *testing.T) {
 				}
 			}
 		}
+	}
+
+	// push by enrollment ids is mounted: the APNs server of this test does not answer, so the call reports a push error for the enrollment, but it knows the route and the id
+	if code, b := api("GET", "/v1/push/"+udid, ""); code == 404 || code == 405 || !strings.Contains(b, udid) {
+		t.Errorf("push: %d %.200s", code, b)
+	}
+	// 4h. Removing a device takes everything: enrollments, queue and results, inventory, declarations. It answers 204 every time.
+	if code, _ := api("DELETE", "/v1/devices/"+udid, ""); code != 204 {
+		t.Errorf("delete device: %d", code)
+	}
+	if code, _ := api("DELETE", "/v1/devices/"+udid, ""); code != 204 {
+		t.Errorf("delete device again: %d", code)
+	}
+	if code, _ := api("DELETE", "/v1/devices/never-existed", ""); code != 204 {
+		t.Errorf("delete an unknown device: %d", code)
+	}
+	for _, path := range []string{"/v1/enrollments/" + udid, "/v1/devices/" + udid} {
+		if code, b := api("GET", path, ""); code != 404 {
+			t.Errorf("%s after delete: %d %.100s", path, code, b)
+		}
+	}
+	if _, b := api("GET", "/v1/queue?id="+udid, ""); !strings.Contains(b, `"queue":[]`) && !strings.Contains(b, `"queue":null`) {
+		t.Errorf("the queue survived the delete: %.200s", b)
+	}
+	if _, b := api("GET", "/v1/ddm/devices/"+udid, ""); strings.Contains(b, "fc.pw.passcode") {
+		t.Errorf("declarations survived the delete: %.200s", b)
+	}
+	if _, b := api("GET", "/v1/enrollments", ""); strings.Contains(b, udid) {
+		t.Errorf("the enrollment list still has the device: %.200s", b)
 	}
 
 	// 5. The management API wants its key; the CA certificate is public.

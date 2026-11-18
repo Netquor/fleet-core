@@ -1,0 +1,9 @@
+fleetcore
+
+fleetcore began as a fork of NanoMDM (https://github.com/micromdm/nanomdm), copyright 2021 Jesse Peterson, released under the MIT License, and still contains
+much of its MDM protocol, check-in, command queue and push code. The MIT License text, which requires this copyright notice and permission notice to stay with
+copies and substantial portions of that software, is in the LICENSE file.
+
+The Go module also depends on libraries by the same authors, each under its own license: github.com/micromdm/plist, github.com/micromdm/scep,
+github.com/micromdm/nanodep (the DEP client) and github.com/micromdm/nanolib (logging and HTTP helpers). They are build dependencies named in go.mod, and their
+license texts travel with the module downloads.

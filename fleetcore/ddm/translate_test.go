@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
 )
 
 func TestTranslateNestedAndValues(t *testing.T) {

@@ -29,7 +29,6 @@ services:
       FLEETCORE_MONGO_CA: /certs/ca.pem
       FLEETCORE_DB: fleetcore_acme
       FLEETCORE_ORG: ${FLEETCORE_ORG:-My Organization}
-      FLEETCORE_TOPIC: ${FLEETCORE_TOPIC:-}
       FLEETCORE_CERT_SOURCE: signature
       FLEETCORE_API_KEY: ${FLEETCORE_API_KEY:?set a long random API key}
       FLEETCORE_ENROLL_SECRET: ${FLEETCORE_ENROLL_SECRET:?set a code people need to download the enrollment profile (or use FLEETCORE_ENROLL_OPEN=1 instead)}

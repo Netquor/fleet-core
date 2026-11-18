@@ -12,10 +12,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/micromdm/nanomdm/storage/mongodb"
+	"github.com/netquor/fleetcore/storage/mongodb"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
@@ -51,9 +52,9 @@ func (ca *testCA) client(t *testing.T, cn string) *tls.Certificate {
 
 // The management API of a tenant's server is reached with a client certificate from an admin CA (and the API key too, when one is set): nothing else gets in, and the call is logged.
 func TestAdminAPIMutualTLS(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	mc, err := mongo.Connect(options.Client().ApplyURI(uri))
@@ -119,5 +120,20 @@ func TestAdminAPIMutualTLS(t *testing.T) {
 			t.Errorf("a certificate from the admin CA got %d", code)
 		}
 		ts.Close()
+	}
+}
+
+func TestCleanActorIsPrintableAndShort(t *testing.T) {
+	for in, want := range map[string]string{
+		"alice@example.com":         "alice@example.com",
+		"  padded  ":                "padded",
+		"line\r\nbreak\x00and\ttab": "linebreakandtab",
+		"ünïcode name":              "ncode name",
+		"":                          "",
+		strings.Repeat("a", 300):    strings.Repeat("a", 128),
+	} {
+		if got := cleanActor(in); got != want {
+			t.Errorf("cleanActor(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

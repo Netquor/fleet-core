@@ -1,4 +1,4 @@
-// Package dep is Apple's Automated Device Enrollment (DEP) inside fleetcore: NanoDEP's storage on MongoDB, its API routes, and a manager that runs one syncer and assigner per DEP name.
+// Package dep is Apple's Automated Device Enrollment (DEP) inside fleetcore: the DEP library's storage on MongoDB, its API routes, and a manager that runs one syncer and assigner per DEP name.
 package dep
 
 import (
@@ -15,13 +15,13 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
-	"github.com/micromdm/nanomdm/fleetcore/pki"
-	"github.com/micromdm/nanomdm/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/pki"
+	"github.com/netquor/fleetcore/fleetcore/seal"
 )
 
 const collection = "dep_names"
 
-// Store implements nanodep's storage.AllStorage on MongoDB. One document holds everything about a DEP name: OAuth tokens, config, assigner profile, sync cursor and the token exchange key pairs.
+// Store implements the DEP library's storage.AllStorage on MongoDB. One document holds everything about a DEP name: OAuth tokens, config, assigner profile, sync cursor and the token exchange key pairs.
 // Secrets (OAuth secrets and tokens, private keys) are sealed with the passphrase. With a tenant, tenants share the collection and every document carries it.
 type Store struct {
 	c    *mongo.Collection
@@ -232,7 +232,7 @@ func (s *Store) UpstageTokenPKI(ctx context.Context, name string) error {
 	return s.set(ctx, name, bson.D{{Key: "pki", Value: bson.D{{Key: "cert", Value: d.Staging.Cert}, {Key: "key", Value: d.Staging.Key}}}})
 }
 
-// QueryDEPNames lists the names that have a staged certificate (the same rule as NanoDEP's other backends), sorted, with offset pagination.
+// QueryDEPNames lists the names that have a staged certificate (the same rule as the DEP library's other backends), sorted, with offset pagination.
 func (s *Store) QueryDEPNames(ctx context.Context, req *storage.DEPNamesQueryRequest) (*storage.DEPNamesQueryResult, error) {
 	var offset, limit int
 	if req != nil {

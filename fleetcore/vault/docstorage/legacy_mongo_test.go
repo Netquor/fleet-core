@@ -12,9 +12,9 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
-	docmongo "github.com/micromdm/nanomdm/docstore/mongo"
-	"github.com/micromdm/nanomdm/fleetcore/vault"
-	"github.com/micromdm/nanomdm/fleetcore/vault/docstorage"
+	docmongo "github.com/netquor/fleetcore/docstore/mongo"
+	"github.com/netquor/fleetcore/fleetcore/vault"
+	"github.com/netquor/fleetcore/fleetcore/vault/docstorage"
 )
 
 // The vault of earlier versions (vault_secrets and vault_audit with the tenant in "t") is carried into the document store once.

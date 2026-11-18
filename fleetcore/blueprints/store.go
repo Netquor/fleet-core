@@ -8,7 +8,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/micromdm/nanomdm/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/seal"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -362,14 +362,42 @@ func (s *Store) SaveBlueprint(ctx context.Context, b Blueprint, by string, env E
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
-	b.Revision, b.UpdatedAt, b.UpdatedBy = 1, now, by
+	b.UpdatedAt, b.UpdatedBy = now, by
 	b.RolloutAt = now
 	var oldScope *Rule
 	if old != nil {
-		b.Revision = old.Revision + 1
 		oldScope = &old.Scope
 		if sameItems(old.Items, b.Items) {
 			b.RolloutAt = old.RolloutAt
+		}
+	}
+	// The history outlives the blueprint: a deleted blueprint's revisions stay, and a blueprint made again under the same id carries on from the highest revision there is.
+	// The revision is written first and the blueprint after it, so a failure leaves at most a revision with no blueprint, never a blueprint without its revision.
+	for attempt := 0; ; attempt++ {
+		latest, err := s.latestRevision(ctx, b.ID)
+		if err != nil {
+			return nil, err
+		}
+		if old != nil && old.Revision > latest {
+			latest = old.Revision
+		}
+		b.Revision = latest + 1
+		rev := s.stamp(bson.D{{Key: "blueprint", Value: b.ID}, {Key: "revision", Value: b.Revision}, {Key: "at", Value: now}})
+		if s.Sealer != nil {
+			enc, err := s.sealRevision(b)
+			if err != nil {
+				return nil, err
+			}
+			rev = append(rev, bson.E{Key: "doc_enc", Value: enc})
+		} else {
+			rev = append(rev, bson.E{Key: "doc", Value: s.stampDoc(b)})
+		}
+		_, err = s.db.Collection(cRevisions).InsertOne(ctx, rev)
+		if err == nil {
+			break
+		}
+		if !mongo.IsDuplicateKeyError(err) || attempt >= 5 { // two saves of the same blueprint at once took the same number: look again
+			return nil, err
 		}
 	}
 	doc, err := s.blueprintDoc(b)
@@ -377,19 +405,6 @@ func (s *Store) SaveBlueprint(ctx context.Context, b Blueprint, by string, env E
 		return nil, err
 	}
 	if _, err := s.db.Collection(cBlueprints).ReplaceOne(ctx, bson.D{{Key: "_id", Value: s.key(b.ID)}}, doc, options.Replace().SetUpsert(true)); err != nil {
-		return nil, err
-	}
-	rev := s.stamp(bson.D{{Key: "blueprint", Value: b.ID}, {Key: "revision", Value: b.Revision}, {Key: "at", Value: now}})
-	if s.Sealer != nil {
-		enc, err := s.sealRevision(b)
-		if err != nil {
-			return nil, err
-		}
-		rev = append(rev, bson.E{Key: "doc_enc", Value: enc})
-	} else {
-		rev = append(rev, bson.E{Key: "doc", Value: s.stampDoc(b)})
-	}
-	if _, err := s.db.Collection(cRevisions).InsertOne(ctx, rev); err != nil {
 		return nil, err
 	}
 	rules := []Rule{}
@@ -405,6 +420,18 @@ func (s *Store) SaveBlueprint(ctx context.Context, b Blueprint, by string, env E
 		return nil, err
 	}
 	return &b, nil
+}
+
+// latestRevision is the highest revision recorded for a blueprint id, 0 when there is none (the blueprint may have been deleted: its history is kept).
+func (s *Store) latestRevision(ctx context.Context, id string) (int, error) {
+	var r struct {
+		Revision int `bson:"revision"`
+	}
+	err := s.db.Collection(cRevisions).FindOne(ctx, s.scope(bson.D{{Key: "blueprint", Value: id}}), options.FindOne().SetSort(bson.D{{Key: "revision", Value: -1}}).SetProjection(bson.D{{Key: "revision", Value: 1}})).Decode(&r)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return 0, nil
+	}
+	return r.Revision, err
 }
 
 func sameItems(a, b []Item) bool {
@@ -768,4 +795,17 @@ func (s *Store) ListDEP(ctx context.Context, after string, limit int) ([]DEPDevi
 	}
 	var out []DEPDevice
 	return out, cur.All(ctx, &out)
+}
+
+// DeleteDevice removes a device from the inventory with what was applied to it, which also takes it out of every group it was in. It reports whether the device existed; running it
+// again is harmless.
+func (s *Store) DeleteDevice(ctx context.Context, id string) (bool, error) {
+	if _, err := s.db.Collection(cApplied).DeleteMany(ctx, s.scope(bson.D{{Key: "device", Value: id}})); err != nil {
+		return false, err
+	}
+	res, err := s.db.Collection(cDevices).DeleteOne(ctx, bson.D{{Key: "_id", Value: s.key(id)}})
+	if err != nil {
+		return false, err
+	}
+	return res.DeletedCount > 0, nil
 }

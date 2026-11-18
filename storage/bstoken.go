@@ -1,6 +1,6 @@
 package storage
 
-import "github.com/micromdm/nanomdm/mdm"
+import "github.com/netquor/fleetcore/mdm"
 
 type BootstrapTokenStore interface {
 	StoreBootstrapToken(r *mdm.Request, msg *mdm.SetBootstrapToken) error

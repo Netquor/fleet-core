@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/micromdm/nanomdm/docstore"
-	"github.com/micromdm/nanomdm/docstore/memstore"
-	dpg "github.com/micromdm/nanomdm/docstore/postgres"
-	"github.com/micromdm/nanomdm/docstore/storetest"
+	"github.com/netquor/fleetcore/docstore"
+	"github.com/netquor/fleetcore/docstore/memstore"
+	dpg "github.com/netquor/fleetcore/docstore/postgres"
+	"github.com/netquor/fleetcore/docstore/storetest"
 )
 
 func requirePG(t *testing.T) {

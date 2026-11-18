@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/micromdm/nanomdm/fleetcore/tenantlint"
+	"github.com/netquor/fleetcore/fleetcore/tenantlint"
 )
 
 var opts = tenantlint.Options{

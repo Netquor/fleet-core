@@ -2,7 +2,7 @@
 // command's schema, and a builder that turns the request into the plist a device receives.
 package commands
 
-import "github.com/micromdm/nanomdm/fleetcore/schemas"
+import "github.com/netquor/fleetcore/fleetcore/schemas"
 
 // These are the schema types; they are aliases so a refreshed schema set needs no conversion.
 type (

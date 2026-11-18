@@ -22,10 +22,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/service"
-	"github.com/micromdm/nanomdm/storage"
 	"github.com/micromdm/plist"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/service"
+	"github.com/netquor/fleetcore/storage"
 )
 
 // Digest is what the device sent back, parsed.

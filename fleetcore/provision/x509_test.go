@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/storage/mongodb"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/storage/mongodb"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"

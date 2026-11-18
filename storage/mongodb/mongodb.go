@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/micromdm/nanomdm/cryptoutil"
-	"github.com/micromdm/nanomdm/mdm"
+	"github.com/netquor/fleetcore/cryptoutil"
+	"github.com/netquor/fleetcore/mdm"
 
 	"github.com/micromdm/nanolib/log"
 	"github.com/micromdm/nanolib/log/ctxlog"
@@ -31,7 +31,7 @@ const (
 	cQueue        = "enrollment_queue"
 	cPushCerts    = "push_certs"
 	cCertAuth     = "cert_auth_associations"
-	defaultDBName = "nanomdm"
+	defaultDBName = "fleetcore"
 )
 
 var ErrNoCert = errors.New("no certificate in MDM Request")
@@ -137,7 +137,7 @@ type Option func(*config)
 // WithLogger sets the logger.
 func WithLogger(logger log.Logger) Option { return func(c *config) { c.logger = logger } }
 
-// WithURI sets the MongoDB connection string (mongodb:// or mongodb+srv://). The database defaults to the one in the URI path, else "nanomdm".
+// WithURI sets the MongoDB connection string (mongodb:// or mongodb+srv://). The database defaults to the one in the URI path, else "fleetcore".
 func WithURI(uri string) Option { return func(c *config) { c.uri = uri } }
 
 // WithDatabase names the database, overriding the URI's.

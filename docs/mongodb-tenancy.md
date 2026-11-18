@@ -32,12 +32,12 @@ The mongodb storage backend can hold a tenant in two ways. Both are the same cod
 
 1. **Default: shared collections, one replica set per "cell".** Tenants are assigned to a cell (a replica set); a cell holds as many as its data volume and write rate allow, not as many as its object count allows. Provisioning is a registry row.
 2. **Dedicated tier: a database per tenant** for tenants that need hard isolation (a contract, a regulator), a few hundred per server at most, or a cluster of their own. Same backend, no `WithTenant`.
-3. **Keep PostgreSQL** where write-heavy MDM traffic dominates and the tenant count is modest (schema per tenant gives 13 ms provisioning); it is the stock NanoMDM path.
+3. **PostgreSQL** holds the features stored through the document port (`-store=postgres`, see [storage-backends.md](storage-backends.md)); the MDM core (enrollments, queue, results) stays on MongoDB.
 
 ## Separation and security in shared mode
 
 - The tenant is fixed when the store is made. No method takes a tenant; there is no way to point a store at another's data.
 - Every read and write goes through three helpers: `pk` (an `_id` that carries the tenant), `scope` (the tenant in every filter) and `stamp` (the tenant on every write). Indexes lead with the tenant, so a query without one would not even be fast.
-- Tests (`go test ./storage/mongodb`, `NANOMDM_MONGODB_STORAGE_TEST_URI`): the shared end-to-end suite passes per tenant with the same device ids and command uuids in both (no collision), every method is checked from another tenant (push info, next command, certificate hashes, tally, clear queue, disable, enqueue), deleting one tenant leaves the other whole, and every document has a tenant.
+- Tests (`go test ./storage/mongodb`, `MONGO_TEST_URI`): the shared end-to-end suite passes per tenant with the same device ids and command uuids in both (no collision), every method is checked from another tenant (push info, next command, certificate hashes, tally, clear queue, disable, enqueue), deleting one tenant leaves the other whole, and every document has a tenant.
 - Not done yet, and worth doing before customers share a cell: per-tenant encryption of the secrets (push certificate keys, unlock and bootstrap tokens, identity certificates) under a key per tenant, so a mistake that crosses tenants yields ciphertext; separate database users per cell (never the cluster admin); an audit that the service user has no access beyond its database; and a lint or review rule that no code reaches a collection except through the helpers.
 - Events: one cluster-level change stream (or a few, partitioned by a hash of the tenant) feeding NATS, not a stream per tenant. See the discussion in the Fleet repository's NATS notes.

@@ -9,9 +9,9 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/push"
-	"github.com/micromdm/nanomdm/storage"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/push"
+	"github.com/netquor/fleetcore/storage"
 
 	"github.com/micromdm/nanolib/log"
 	"github.com/micromdm/nanolib/log/ctxlog"

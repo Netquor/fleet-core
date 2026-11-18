@@ -3,7 +3,7 @@ package storage
 import (
 	"context"
 
-	"github.com/micromdm/nanomdm/mdm"
+	"github.com/netquor/fleetcore/mdm"
 )
 
 // CommandAndReportResultsStore stores and retrieves MDM command queue data.

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/micromdm/nanomdm/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/seal"
 )
 
 // Kinds of secret.
@@ -172,4 +172,16 @@ func Password(n int) (string, error) {
 		out[i] = alphabet[j.Int64()]
 	}
 	return string(out), nil
+}
+
+// DeleteDevice removes every secret stored for a device and records in the audit trail that it did (the trail itself stays). It reports how many versions went.
+func (s *Store) DeleteDevice(ctx context.Context, device, who string) (int, error) {
+	n, err := s.repo.DeleteSecrets(ctx, device)
+	if err != nil {
+		return n, err
+	}
+	if n > 0 {
+		err = s.audit(ctx, device, "", "delete_device", who, "device removed")
+	}
+	return n, err
 }

@@ -1,20 +1,20 @@
 # fleetcore: one binary, a whole MDM
 
-`cmd/fleetcore` runs everything NanoMDM leaves out in one process, on one MongoDB. This page says what exists and how each remaining piece will be built.
+`cmd/fleetcore` runs a whole MDM in one process, on one MongoDB. This page says what exists and how each remaining piece will be built.
 
 ## Built (phase 1)
 
-| NanoMDM leaves out | fleetcore |
+| Part of an MDM | fleetcore |
 | --- | --- |
 | SCEP | `fleetcore/pki`: a CA made on first start (key sealed with scrypt + AES-GCM), SCEP at `/scep`, one-use challenges stored in MongoDB |
 | TLS | `-tls-cert/-tls-key`, or `-autocert host` (Let's Encrypt), or TLS ended by a proxy with `-cert-source signature` or `header` |
 | Enrollment (profiles) | `fleetcore/enroll`: `/enroll` returns a profile with the SCEP and MDM payloads and a fresh challenge; `EnrollAuthorize` gates it |
 | Enrollment (device) API | the check-in endpoints plus identity checks (certificate must chain to this CA and match the UDID) |
-| MDM + API | NanoMDM service and `/v1` unchanged, on the MongoDB storage |
+| MDM + API | the MDM protocol service and `/v1`, on the MongoDB storage |
 
 Covered by `fleetcore/server/server_test.go`: profile, SCEP (reused and wrong challenges refused), mTLS check-in, command delivery and acknowledgement, foreign certificates refused.
 
-| ADE (DEP) API access | `fleetcore/dep`: NanoDEP's storage on MongoDB (secrets sealed with the CA passphrase; passes NanoDEP's own storage test suite, also tenant-shared), its API under `/v1/dep`, one syncer and assigner per DEP name started when tokens are stored, devices recorded in `dep_devices` |
+| ADE (DEP) API access | `fleetcore/dep`: the DEP library's storage on MongoDB (secrets sealed with the CA passphrase; passes that library's own storage test suite, also tenant-shared), its API under `/v1/dep`, one syncer and assigner per DEP name started when tokens are stored, devices recorded in `dep_devices` |
 
 ### Using ADE
 
@@ -121,7 +121,7 @@ Smart groups and scoping are unchanged and are the point of putting this in blue
 
 ### Compared with KMFDDM
 
-[KMFDDM](https://github.com/jessepeterson/kmfddm) (Jesse Peterson, an experimental companion to NanoMDM on SQL) is a good model of the protocol: server tokens as content hashes, a declarations token composed per enrollment, automatic notification, a stored status channel. fleetcore does the same, with differences that follow from being one product: declarations are not assigned to devices by hand (the README says you maintain which sets go to which enrollment IDs, and that an assignment lasts until removed); the device set is computed from scope rules, so nothing is left behind when a device leaves a group or checks out, and a change notifies only devices whose set actually changed (KMFDDM says it may over-notify); and declarations are validated against Apple's current schema when saved.
+[KMFDDM](https://github.com/jessepeterson/kmfddm) (Jesse Peterson, an experimental declarative management companion on SQL) is a good model of the protocol: server tokens as content hashes, a declarations token composed per enrollment, automatic notification, a stored status channel. fleetcore does the same, with differences that follow from being one product: declarations are not assigned to devices by hand (the README says you maintain which sets go to which enrollment IDs, and that an assignment lasts until removed); the device set is computed from scope rules, so nothing is left behind when a device leaves a group or checks out, and a change notifies only devices whose set actually changed (KMFDDM says it may over-notify); and declarations are validated against Apple's current schema when saved.
 
 ### What the schemas told us about Apple's direction
 
@@ -131,7 +131,7 @@ In the current schema, the MDM software-update commands (`ScheduleOSUpdate`, `Av
 
 | Area | State |
 | --- | --- |
-| MDM protocol, check-in, push (APNs), command queue | built (NanoMDM) |
+| MDM protocol, check-in, push (APNs), command queue | built |
 | SCEP identity, enrollment profile, TLS | built |
 | ADE (Automated Device Enrollment) | built: tokens, sync, assigner, devices, typed profile definition (skipped panes), signed device request (no challenge for a known device), await configuration, device-assigned events into blueprints |
 | Commands and responses | built: JSON API over all of Apple's commands, validated against the current schema |
@@ -152,7 +152,7 @@ Everything in the earlier plan is built. What is left, honestly:
 
 1. **Real devices**: the protocol, ADE, BYOD, attestation, VPP, Platform SSO, UserAuthenticate and the translator's output are tested against Apple's schemas, documented behavior and fakes (including a synthetic attestation chain). None has run against a real device, Business Manager, an Open Directory or the App Store yet. UserAuthenticate in particular: Apple does not publish the HTTP method and URI of the digest, so the check accepts several.
 2. **Translator**: always-on VPN, TCC privacy (the schemas do not describe the mapping), and the restrictions Apple has not given a declaration yet (the coverage report lists them). Content types and the shared-secret credential form are chosen from Apple's schemas and unverified on a device.
-3. **Migration**: in-place migration works from NanoMDM-family servers. Other MDMs cannot move enrollments (they belong to the old push certificate and identity); their device lists import, but there is no reader for any product's API, only CSV and JSON.
+3. **Migration**: there is no in-place migration. MDMs cannot move enrollments (they belong to the old push certificate and identity); their device lists import, but there is no reader for any product's API, only CSV and JSON.
 4. **Platform SSO presets** for vendors other than Entra, Okta and PingID (Jamf Connect's identifiers were not found in a source to trust).
 5. **Events**: 24 types; add more in `fleetcore/relay/mapping.go` as consumers need them. Subscriptions are webhooks only (NATS and one webhook are static sinks).
 6. **Metrics**: Prometheus text only, no ready-made dashboards (alert rules are in `deploy/fleetcore`).

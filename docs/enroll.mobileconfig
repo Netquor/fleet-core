@@ -19,7 +19,7 @@
 				<string>https://mdm.example.org/scep</string>
 			</dict>
 			<key>PayloadIdentifier</key>
-			<string>com.github.micromdm.scep</string>
+			<string>com.example.fleetcore.scep</string>
 			<key>PayloadType</key>
 			<string>com.apple.security.scep</string>
 			<key>PayloadUUID</key>
@@ -35,7 +35,7 @@
 			<key>IdentityCertificateUUID</key>
 			<string>CB90E976-AD44-4B69-8108-8095E6260978</string>
 			<key>PayloadIdentifier</key>
-			<string>com.github.micromdm.nanomdm.mdm</string>
+			<string>com.example.fleetcore.mdm</string>
 			<key>PayloadType</key>
 			<string>com.apple.mdm</string>
 			<key>PayloadUUID</key>
@@ -59,7 +59,7 @@
 	<key>PayloadDisplayName</key>
 	<string>Enrollment Profile</string>
 	<key>PayloadIdentifier</key>
-	<string>com.github.micromdm.nanomdm</string>
+	<string>com.example.fleetcore</string>
 	<key>PayloadType</key>
 	<string>Configuration</string>
 	<key>PayloadUUID</key>

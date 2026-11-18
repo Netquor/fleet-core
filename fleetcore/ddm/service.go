@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/service"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/service"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -42,6 +42,35 @@ type Report struct {
 	FullReport bool `json:"FullReport"`
 }
 
+// UnmarshalJSON reads a status report the way devices send it. A device nests status items by the parts of their names (`device` > `operating-system` > `version`, `management` >
+// `declarations`); the rest of fleetcore asks for them by their dotted names, so the nesting is flattened to those names. The one item whose value is itself an object,
+// `management.declarations`, is kept whole. A report that already uses dotted names is read as it is.
+func (r *Report) UnmarshalJSON(b []byte) error {
+	type plain Report
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	flat := make(map[string]json.RawMessage, len(p.StatusItems))
+	var walk func(path string, raw json.RawMessage)
+	walk = func(path string, raw json.RawMessage) {
+		var obj map[string]json.RawMessage
+		if path != "management.declarations" && json.Unmarshal(raw, &obj) == nil && obj != nil {
+			for k, v := range obj {
+				walk(path+"."+k, v)
+			}
+			return
+		}
+		flat[path] = raw
+	}
+	for k, v := range p.StatusItems {
+		walk(k, v)
+	}
+	p.StatusItems = flat
+	*r = Report(p)
+	return nil
+}
+
 // Declarations extracts the management.declarations status item.
 func (r Report) Declarations() []DeclarationStatus {
 	raw, ok := r.StatusItems["management.declarations"]
@@ -69,7 +98,7 @@ func (r Report) String(name string) string {
 	return ""
 }
 
-// Service answers the declarative management protocol for the NanoMDM service (service.DeclarativeManagement).
+// Service answers the declarative management protocol for the MDM service (service.DeclarativeManagement).
 type Service struct {
 	Store *Store
 	// OnStatus is called with each status report after it is stored (inventory and blueprint state follow from it).

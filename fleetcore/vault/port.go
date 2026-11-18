@@ -42,6 +42,8 @@ type Repository interface {
 	LatestVersion(ctx context.Context, device, kind string) (int, error)
 	// ListSecrets returns every stored version of every secret of a device, with Current set. The order is not specified.
 	ListSecrets(ctx context.Context, device string) ([]SecretRecord, error)
+	// DeleteSecrets removes every version of every secret of a device and reports how many versions that was. The audit trail stays. Deleting what is not there is not an error.
+	DeleteSecrets(ctx context.Context, device string) (int, error)
 	// AppendAccess adds an entry to the audit trail. Entries are never changed or removed.
 	AppendAccess(ctx context.Context, a Access) error
 	// ListAccess returns the device's audit entries, newest first, at most limit (limit is 1 to 1000).

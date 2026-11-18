@@ -10,7 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/micromdm/nanomdm/fleetcore/applicability"
+	"github.com/netquor/fleetcore/fleetcore/applicability"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"strings"
 	"time"

@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	docmongo "github.com/micromdm/nanomdm/docstore/mongo"
-	"github.com/micromdm/nanomdm/fleetcore/osreleases"
-	"github.com/micromdm/nanomdm/fleetcore/vault"
-	"github.com/micromdm/nanomdm/fleetcore/vault/docstorage"
-	"github.com/micromdm/nanomdm/mdm"
+	docmongo "github.com/netquor/fleetcore/docstore/mongo"
+	"github.com/netquor/fleetcore/fleetcore/osreleases"
+	"github.com/netquor/fleetcore/fleetcore/vault"
+	"github.com/netquor/fleetcore/fleetcore/vault/docstorage"
+	"github.com/netquor/fleetcore/mdm"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -114,9 +114,9 @@ func TestInstruments(t *testing.T) {
 }
 
 func TestDatabaseCollectors(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	mc, err := mongo.Connect(options.Client().ApplyURI(uri))

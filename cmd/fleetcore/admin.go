@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/micromdm/nanomdm/fleetcore/provision"
-	"github.com/micromdm/nanomdm/fleetcore/seal"
-	"github.com/micromdm/nanomdm/fleetcore/userauth"
+	"github.com/netquor/fleetcore/fleetcore/provision"
+	"github.com/netquor/fleetcore/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/userauth"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )

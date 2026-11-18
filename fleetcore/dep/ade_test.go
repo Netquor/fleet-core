@@ -21,7 +21,7 @@ import (
 
 	"github.com/micromdm/nanodep/client"
 	nanolog "github.com/micromdm/nanolib/log"
-	"github.com/micromdm/nanomdm/fleetcore/enroll"
+	"github.com/netquor/fleetcore/fleetcore/enroll"
 	"github.com/smallstep/pkcs7"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -89,9 +89,9 @@ func TestAppleRootsLoad(t *testing.T) {
 
 // A device Apple assigned to this server gets its enrollment profile with nothing but the proof of what it is; any other device gets nothing.
 func TestADEEnrollmentSkipsTheCode(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	mc, err := mongo.Connect(options.Client().ApplyURI(uri))
@@ -164,9 +164,9 @@ func poolOf(c *x509.Certificate) *x509.CertPool {
 
 // Defining a DEP profile from typed fields, with safe defaults, and assigning it.
 func TestDefineProfile(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	mc, err := mongo.Connect(options.Client().ApplyURI(uri))

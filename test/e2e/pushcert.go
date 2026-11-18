@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/micromdm/nanomdm/cryptoutil"
-	"github.com/micromdm/nanomdm/storage"
-	"github.com/micromdm/nanomdm/test"
+	"github.com/netquor/fleetcore/cryptoutil"
+	"github.com/netquor/fleetcore/storage"
+	"github.com/netquor/fleetcore/test"
 )
 
 type pushCertUploader interface {

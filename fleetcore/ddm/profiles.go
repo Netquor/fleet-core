@@ -7,7 +7,7 @@ import (
 	"errors"
 	"sort"
 
-	"github.com/micromdm/nanomdm/fleetcore/seal"
+	"github.com/netquor/fleetcore/fleetcore/seal"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"

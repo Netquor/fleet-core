@@ -1,8 +1,8 @@
 package service
 
-import "github.com/micromdm/nanomdm/mdm"
+import "github.com/netquor/fleetcore/mdm"
 
-// NopService is a NanoMDM service that does nothing and returns no errors.
+// NopService is an MDM service that does nothing and returns no errors.
 type NopService struct{}
 
 // Authenticate does nothing and returns nil.

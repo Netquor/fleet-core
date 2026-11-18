@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/micromdm/nanomdm/fleetcore/tenantlint"
+	"github.com/netquor/fleetcore/fleetcore/tenantlint"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -14,9 +14,9 @@ import (
 
 // The runtime check sees what a source check cannot: it flags a command that would cross tenants and accepts one that cannot.
 func TestMonitorFlagsUnscopedCommands(t *testing.T) {
-	uri := os.Getenv("NANOMDM_MONGODB_STORAGE_TEST_URI")
+	uri := os.Getenv("MONGO_TEST_URI")
 	if uri == "" {
-		t.Skip("NANOMDM_MONGODB_STORAGE_TEST_URI not set")
+		t.Skip("MONGO_TEST_URI not set")
 	}
 	ctx := context.Background()
 	mon := tenantlint.NewMonitor("acme", "global_things")

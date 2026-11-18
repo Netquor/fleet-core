@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/micromdm/nanomdm/docstore"
-	dpg "github.com/micromdm/nanomdm/docstore/postgres"
-	"github.com/micromdm/nanomdm/docstore/storetest"
+	"github.com/netquor/fleetcore/docstore"
+	dpg "github.com/netquor/fleetcore/docstore/postgres"
+	"github.com/netquor/fleetcore/docstore/storetest"
 )
 
 func str(name string) docstore.IndexPath {

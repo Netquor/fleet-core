@@ -2,7 +2,7 @@
 package service
 
 import (
-	"github.com/micromdm/nanomdm/mdm"
+	"github.com/netquor/fleetcore/mdm"
 )
 
 // DeclarativeManagement is the interface for handling the Apple

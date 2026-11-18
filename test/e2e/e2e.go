@@ -6,13 +6,13 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/micromdm/nanomdm/cryptoutil"
-	httpapi "github.com/micromdm/nanomdm/http/api"
-	httpmdm "github.com/micromdm/nanomdm/http/mdm"
-	"github.com/micromdm/nanomdm/service"
-	"github.com/micromdm/nanomdm/service/certauth"
-	"github.com/micromdm/nanomdm/service/nanomdm"
-	"github.com/micromdm/nanomdm/storage"
+	"github.com/netquor/fleetcore/cryptoutil"
+	httpapi "github.com/netquor/fleetcore/http/api"
+	httpmdm "github.com/netquor/fleetcore/http/mdm"
+	"github.com/netquor/fleetcore/service"
+	"github.com/netquor/fleetcore/service/certauth"
+	"github.com/netquor/fleetcore/service/mdmservice"
+	"github.com/netquor/fleetcore/storage"
 
 	nlhttp "github.com/micromdm/nanolib/http"
 	"github.com/micromdm/nanolib/log"
@@ -25,10 +25,10 @@ const (
 	pushCertURl = apiPrefix + "/pushcert"
 )
 
-// setupNanoMDM configures normal-ish NanoMDM HTTP server handlers for testing.
-func setupNanoMDM(serverURL string, logger log.Logger, store storage.AllStorage) (http.Handler, error) {
-	// begin with the primary NanoMDM service
-	var svc service.CheckinAndCommandService = nanomdm.New(store, nanomdm.WithLogger(logger))
+// setupServer configures normal-ish fleetcore HTTP server handlers for testing.
+func setupServer(serverURL string, logger log.Logger, store storage.AllStorage) (http.Handler, error) {
+	// begin with the primary MDM service
+	var svc service.CheckinAndCommandService = mdmservice.New(store, mdmservice.WithLogger(logger))
 
 	// chain the certificate auth middleware
 	svc = certauth.New(svc, store, certauth.WithLogger(logger))
@@ -62,7 +62,7 @@ type IDer interface {
 func TestE2E(t *testing.T, ctx context.Context, store storage.AllStorage) {
 	var logger log.Logger = log.NopLogger // stdlogfmt.New(stdlogfmt.WithDebugFlag(true))
 
-	mux, err := setupNanoMDM(serverURL, logger, store)
+	mux, err := setupServer(serverURL, logger, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,6 @@ func TestE2E(t *testing.T, ctx context.Context, store storage.AllStorage) {
 	}
 
 	t.Run("certauth", func(t *testing.T) { certAuth(t, ctx, store) })
-	t.Run("certauth-retro", func(t *testing.T) { certAuthRetro(t, ctx, store) })
 
 	// regression test for retrieving push info of missing devices.
 	t.Run("invalid-pushinfo", func(t *testing.T) {
@@ -125,5 +124,4 @@ func TestE2E(t *testing.T, ctx context.Context, store storage.AllStorage) {
 
 	t.Run("queue", func(t *testing.T) { queue(t, ctx, d, &api{doer: c, urlEnqueue: enqueueURL}, store) })
 
-	t.Run("migrate", func(t *testing.T) { migrate(t, ctx, store, d) })
 }

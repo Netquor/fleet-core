@@ -1,2 +1,4 @@
-/nanomdm-*
-/nano2nano-*
+/bin/
+/fleetcore-*
+/autocert-cache/
+/deploy/fleetcore/tenant.env

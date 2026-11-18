@@ -12,7 +12,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
 )
 
 //go:embed translate_aliases.json

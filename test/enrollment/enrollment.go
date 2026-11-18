@@ -13,9 +13,9 @@ import (
 	"os"
 	"sync"
 
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/test"
-	"github.com/micromdm/nanomdm/test/protocol"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/test"
+	"github.com/netquor/fleetcore/test/protocol"
 
 	"github.com/micromdm/plist"
 )
@@ -255,7 +255,7 @@ func (e *Enrollment) GetEnrollment() *mdm.Enrollment {
 	return &e.enrollment
 }
 
-// ID returns the NanoMDM "normalized" enrollment ID.
+// ID returns the fleetcore "normalized" enrollment ID.
 func (e *Enrollment) ID() string {
 	// we know we're only dealing with device IDs at this point.
 	// make that assumption of the UDID for the normalized ID.
@@ -267,7 +267,7 @@ func (e *Enrollment) SerialNumber() string {
 	return e.serialNumber
 }
 
-// EnrollID returns the NanoMDM enroll ID.
+// EnrollID returns the enroll ID.
 func (e *Enrollment) EnrollID() *mdm.EnrollID {
 	return &e.enrollID
 }

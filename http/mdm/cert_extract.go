@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"net/url"
 
-	"github.com/micromdm/nanomdm/cryptoutil"
+	"github.com/netquor/fleetcore/cryptoutil"
 )
 
 // ExtractRFC9440 attempts to parse a certificate out of an RFC 9440-style header value.

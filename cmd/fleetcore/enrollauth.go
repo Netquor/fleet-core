@@ -51,7 +51,7 @@ func enrollAuthorizer(secret, forwardURL string, open bool) func(*http.Request) 
 			}
 		}
 		if secret == "" && forwardURL == "" {
-			return errors.New("enrollment is closed: start the server with -enroll-secret, -enroll-auth-url or -enroll-open")
+			return errors.New("enrollment is closed: use an enrollment link, or start the server with -enroll-secret, -enroll-auth-url or -enroll-open")
 		}
 		return errors.New("an enrollment code is required")
 	}

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Event",
-  "description": "MicroMDM webhook event",
+  "description": "Webhook event",
   "type": "object",
   "required": [ "topic", "created_at" ],
   "properties": {
@@ -53,7 +53,7 @@
           "$ref": "#/$defs/EnrollmentID"
         },
         "ids": {
-          "description": "NanoMDM enrollment IDs.",
+          "description": "enrollment IDs.",
           "$ref": "#/$defs/IDs"
         },
         "raw_payload": {
@@ -85,7 +85,7 @@
           "$ref": "#/$defs/EnrollmentID"
         },
         "ids": {
-          "description": "NanoMDM enrollment IDs.",
+          "description": "enrollment IDs.",
           "$ref": "#/$defs/IDs"
         },
         "raw_payload": {
@@ -111,12 +111,12 @@
       "type": "string"
     },
     "IDs": {
-      "description": "NanoMDM enrollment IDs.",
+      "description": "enrollment IDs.",
       "type": "object",
       "required": [ "id", "type" ],
       "properties": {
         "id": {
-          "description": "NanoMDM enrollment ID. See https://github.com/micromdm/nanomdm/blob/main/docs/operations-guide.md#enrollment-ids for details.",
+          "description": "enrollment ID. See docs/operations-guide.md#enrollment-ids for details.",
           "type": "string"
         },
         "type": {

@@ -7,9 +7,9 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/micromdm/nanomdm/fleetcore/admin"
-	"github.com/micromdm/nanomdm/fleetcore/blueprints"
-	"github.com/micromdm/nanomdm/fleetcore/vault"
+	"github.com/netquor/fleetcore/fleetcore/admin"
+	"github.com/netquor/fleetcore/fleetcore/blueprints"
+	"github.com/netquor/fleetcore/fleetcore/vault"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 

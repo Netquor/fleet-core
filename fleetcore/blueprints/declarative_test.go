@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/micromdm/nanomdm/fleetcore/ddm"
-	"github.com/micromdm/nanomdm/fleetcore/osreleases"
-	"github.com/micromdm/nanomdm/fleetcore/schemas"
-	"github.com/micromdm/nanomdm/mdm"
+	"github.com/netquor/fleetcore/fleetcore/ddm"
+	"github.com/netquor/fleetcore/fleetcore/osreleases"
+	"github.com/netquor/fleetcore/fleetcore/schemas"
+	"github.com/netquor/fleetcore/mdm"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 

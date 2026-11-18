@@ -8,8 +8,8 @@ import (
 	"net/url"
 	"strings"
 
-	nanohttp "github.com/micromdm/nanomdm/http"
-	"github.com/micromdm/nanomdm/storage"
+	nanohttp "github.com/netquor/fleetcore/http"
+	"github.com/netquor/fleetcore/storage"
 )
 
 const EscrowKeyUnlockURL = "https://deviceservices-external.apple.com/deviceservicesworkers/escrowKeyUnlock"

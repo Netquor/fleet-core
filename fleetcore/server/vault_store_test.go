@@ -11,10 +11,10 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
-	docmongo "github.com/micromdm/nanomdm/docstore/mongo"
-	docpg "github.com/micromdm/nanomdm/docstore/postgres"
-	"github.com/micromdm/nanomdm/fleetcore/vault"
-	"github.com/micromdm/nanomdm/fleetcore/vault/docstorage"
+	docmongo "github.com/netquor/fleetcore/docstore/mongo"
+	docpg "github.com/netquor/fleetcore/docstore/postgres"
+	"github.com/netquor/fleetcore/fleetcore/vault"
+	"github.com/netquor/fleetcore/fleetcore/vault/docstorage"
 )
 
 // The server takes the vault's backend from its configuration: the one it is given (Postgres), or MongoDB in PKIDB when none is, where it also brings the earlier vault along.

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/micromdm/nanomdm/mdm"
+	"github.com/netquor/fleetcore/mdm"
 )
 
 type bstokenDevice interface {

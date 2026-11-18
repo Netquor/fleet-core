@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/micromdm/nanomdm/storage"
+	"github.com/netquor/fleetcore/storage"
 )
 
 type tokenTallyDevice interface {

@@ -8,9 +8,9 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/service"
-	"github.com/micromdm/nanomdm/storage"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/service"
+	"github.com/netquor/fleetcore/storage"
 
 	"github.com/micromdm/nanolib/log"
 	"github.com/micromdm/nanolib/log/ctxlog"
@@ -48,14 +48,6 @@ type CertAuth struct {
 	// should be a uniquely issued certificate.
 	allowDup bool
 
-	// allowRetroactive allows cert-hash associations to happen in
-	// requests other than the Authenticate Check-in message. If this is
-	// true then you can effectively add cert-hash associations to
-	// existing enrollments and not just new enrollments. However,
-	// if the enrollment has an existing association we explicitly
-	// disallow re-association.
-	allowRetroactive bool
-
 	// warnOnly won't return an error when we find a cert auth problem
 	// and we won't save associations for existing enrollments.
 	// This can be used to troubleshoot or remediate enrollments that
@@ -74,16 +66,6 @@ func WithLogger(logger log.Logger) Option {
 	}
 }
 
-// WithAllowRetroactive allows cert-auth associations to happen even when
-// devices aren't enrolling if they don't already have an association.
-// Ostensibly this allows "migrated" enrollments to "fix" their own cert-auth
-// associations.
-func WithAllowRetroactive() Option {
-	return func(certAuth *CertAuth) {
-		certAuth.allowRetroactive = true
-	}
-}
-
 // New creates a new certificate authorization middleware service. It
 // will forward requests to next or return errors for failing authentication.
 func New(next service.CheckinAndCommandService, storage storage.CertAuthStore, opts ...Option) *CertAuth {
@@ -95,9 +77,6 @@ func New(next service.CheckinAndCommandService, storage storage.CertAuthStore, o
 	}
 	for _, opt := range opts {
 		opt(certAuth)
-	}
-	if certAuth.allowRetroactive {
-		certAuth.logger.Info("msg", "allowing retroactive associations")
 	}
 	return certAuth
 }
@@ -169,64 +148,16 @@ func (s *CertAuth) validateAssociateExistingEnrollment(r *mdm.Request) error {
 	} else if isAssoc {
 		return nil
 	}
-	if !s.allowRetroactive {
-		logger.Info(
-			"msg", "no cert association",
-			"enrollment", "existing",
-			"id", r.ID,
-			"hash", hash,
-		)
-		if !s.warnOnly {
-			return ErrNoCertAssoc
-		}
-	}
-	// even if allowRetroactive is true we don't want to allow arbitrary
-	// existing enrollments to use a different association. you must
-	// MDM re-Authenticate first. so we check that this enrollment
-	// has no association yet.
-	if hasHash, err := s.storage.EnrollmentHasCertHash(r, hash); err != nil {
-		return err
-	} else if hasHash {
-		logger.Info(
-			"msg", "enrollment cannot have associated cert hash",
-			"enrollment", "existing",
-			"id", r.ID,
-		)
-		if !s.warnOnly {
-			return ErrNoCertReuse
-		}
-	}
-	// even if allowDup were true we don't want to allow arbitrary
-	// existing enrollments to use another association. you must
-	// MDM re-Authenticate first. so we check that this cert hasn't
-	// been seen before to prevent any possible exfiltrated cert
-	// connections.
-	if hasHash, err := s.storage.HasCertHash(r, hash); err != nil {
-		return err
-	} else if hasHash {
-		logger.Info(
-			"msg", "cert hash exists",
-			"enrollment", "existing",
-			"id", r.ID,
-			"hash", hash,
-		)
-		if !s.warnOnly {
-			return ErrNoCertReuse
-		}
-	}
-	if s.warnOnly {
-		return nil
-	}
-	if err := s.storage.AssociateCertHash(r, hash); err != nil {
-		return err
-	}
 	logger.Info(
-		"msg", "cert associated",
+		"msg", "no cert association",
 		"enrollment", "existing",
 		"id", r.ID,
 		"hash", hash,
 	)
-	return nil
+	if s.warnOnly {
+		return nil
+	}
+	return ErrNoCertAssoc
 }
 
 func (s *CertAuth) associateForNewEnrollment(r *mdm.Request, e *mdm.Enrollment) error {

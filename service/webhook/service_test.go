@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/micromdm/nanomdm/mdm"
+	"github.com/netquor/fleetcore/mdm"
 )
 
 type mockDoer struct {
@@ -189,5 +189,65 @@ func TestWebhook(t *testing.T) {
 
 		// uncomment for inspection of JSON (i.e. to debug tests)
 		// os.WriteFile("testdata/output.DeviceInformation.1.json", reqBody, 0644)
+	}
+}
+
+type memSpool struct{ bodies [][]byte }
+
+func (m *memSpool) Enqueue(_ context.Context, b []byte) error {
+	m.bodies = append(m.bodies, b)
+	return nil
+}
+
+// A command report from a user channel names the channel (UDID:GUID), its parent device and its type, carries the device's own plist, and goes to the spool, not to the network.
+func TestUserChannelEventGoesToSpool(t *testing.T) {
+	sp := &memSpool{}
+	w := New("http://unused.invalid", WithSpool(sp), WithEventID(func(context.Context) string { return "ev-1" }))
+	w.nowFn = func() time.Time { return time.Time{} }
+	raw := []byte(`<?xml version="1.0"?><plist version="1.0"><dict><key>CommandUUID</key><string>CMD-U</string><key>Status</key><string>Acknowledged</string><key>UDID</key><string>DEV</string><key>EnrollmentID</key><string>ENR-9</string></dict></plist>`)
+	cr, err := mdm.DecodeCommandResults(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := mdm.NewRequestWithContext(context.Background(), nil)
+	r.EnrollID = &mdm.EnrollID{ID: "DEV:GUID-1", ParentID: "DEV", Type: mdm.User}
+	r.Params = map[string]string{"invite": "tok"}
+	if _, err := w.CommandAndReportResults(r, cr); err != nil {
+		t.Fatal(err)
+	}
+	if len(sp.bodies) != 1 {
+		t.Fatalf("%d events spooled", len(sp.bodies))
+	}
+	var ev EventJson
+	if err := json.Unmarshal(sp.bodies[0], &ev); err != nil {
+		t.Fatal(err)
+	}
+	a := ev.AcknowledgeEvent
+	if ev.Topic != EventJsonTopicMdmConnect || a == nil || a.Ids.Id != "DEV:GUID-1" || *a.Ids.ParentId != "DEV" || a.Ids.Type != IDsTypeUser || *a.Udid != "DEV" || *a.EnrollmentId != "ENR-9" ||
+		*a.CommandUuid != "CMD-U" || a.Status != "Acknowledged" || a.UrlParams["invite"] != "tok" || *ev.EventId != "ev-1" {
+		t.Errorf("event: %s", sp.bodies[0])
+	}
+	if got, _ := base64.StdEncoding.DecodeString(string(a.RawPayload)); !bytes.Equal(got, raw) {
+		t.Error("the raw payload is not the device's plist")
+	}
+}
+
+type statusDoer int
+
+func (s statusDoer) Do(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: int(s), Status: http.StatusText(int(s)), Body: io.NopCloser(bytes.NewReader(nil))}, nil
+}
+
+// A receiver that answers 204 (no content) has taken the event: Fleet's webhook does, and the outbox must not resend and stall behind it.
+func TestPostAcceptsAny2xx(t *testing.T) {
+	for _, code := range []int{200, 201, 202, 204} {
+		if err := Post(context.Background(), statusDoer(code), "http://x", []byte("{}")); err != nil {
+			t.Errorf("%d is a success: %v", code, err)
+		}
+	}
+	for _, code := range []int{199, 301, 400, 401, 500, 503} {
+		if err := Post(context.Background(), statusDoer(code), "http://x", []byte("{}")); err == nil {
+			t.Errorf("%d is a failure", code)
+		}
 	}
 }

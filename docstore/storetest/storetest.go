@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/micromdm/nanomdm/docstore"
+	"github.com/netquor/fleetcore/docstore"
 )
 
 type harness struct {

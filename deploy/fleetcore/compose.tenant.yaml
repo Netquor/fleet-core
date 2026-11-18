@@ -1,0 +1,40 @@
+# The MDM half of one tenant's stack: its own MongoDB and its own fleetcore (the CA, SCEP at /scep and the enrollment endpoints are inside fleetcore: there is no separate SCEP container).
+# The Fleet half (Postgres and the Fleet API) is the tenant's other two containers; docs/tenant-stack.md shows the whole stack and how they are wired.
+#
+#   make image                                   # builds bin/fleetcore-linux on the host and the image from it
+#   cp deploy/fleetcore/tenant.env.example deploy/fleetcore/tenant.env   # fill it in
+#   make tenant-up TENANT=acme                   # one compose project per tenant: fleetcore-acme
+#
+# TLS for devices ends at a proxy in front (FLEETCORE_CERT_SOURCE=signature), so devices sign their requests. The push certificate is not configured here: upload it with
+# PUT /v1/pushcert; the APNs topic comes from it and takes effect at once.
+name: fleetcore-${TENANT:-dev}
+services:
+  mongo:
+    image: mongo:7
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'try { rs.status().ok } catch (e) { rs.initiate({_id:\"rs0\",members:[{_id:0,host:\"mongo:27017\"}]}).ok }'"]
+      interval: 5s
+      retries: 20
+    volumes: ["mongo-data:/data/db"]
+
+  fleetcore:
+    image: ${FLEETCORE_IMAGE:-fleetcore:dev}
+    depends_on:
+      mongo: { condition: service_healthy }
+    ports: ["${FLEETCORE_PORT:-9000}:9000"]
+    environment:
+      FLEETCORE_URL: ${FLEETCORE_URL:?set the public https name devices will use}
+      FLEETCORE_MONGO_URI: mongodb://mongo:27017/?replicaSet=rs0
+      FLEETCORE_DB: fleetcore
+      FLEETCORE_ORG: ${FLEETCORE_ORG:-My Organization}
+      FLEETCORE_CERT_SOURCE: signature
+      FLEETCORE_API_KEY: ${FLEETCORE_API_KEY:?set a long random API key (Fleet's FLEETCORE_API_KEY)}
+      FLEETCORE_WEBHOOK_URL: ${FLEETCORE_WEBHOOK_URL:?Fleet's /webhook address, as the fleetcore container reaches it}
+      FLEETCORE_WEBHOOK_HMAC_KEY: ${FLEETCORE_WEBHOOK_HMAC_KEY:?the secret Fleet checks X-Hmac-Signature with}
+      FLEETCORE_MASTER_KEY: ${FLEETCORE_MASTER_KEY:?run: bin/fleetcore keygen}
+      FLEETCORE_LISTEN: ":9000"
+    restart: unless-stopped
+
+volumes:
+  mongo-data:

@@ -8,8 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"github.com/micromdm/nanodep/cryptoutil"
-	"github.com/micromdm/nanomdm/mdm"
-	"github.com/micromdm/nanomdm/service"
+	"github.com/netquor/fleetcore/mdm"
+	"github.com/netquor/fleetcore/service"
 	"net/http"
 	"strings"
 	"sync"
@@ -156,7 +156,7 @@ func (s *Service) Handler(prefix string) http.Handler {
 	return mux
 }
 
-// unlessMissing answers 404 when the stored thing is not there; NanoDEP's own handlers answer 500 for that.
+// unlessMissing answers 404 when the stored thing is not there; the DEP library's own handlers answer 500 for that.
 func (s *Service) unlessMissing(probe func(ctx context.Context, name string) error, h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := probe(r.Context(), r.URL.Path); errors.Is(err, depstorage.ErrNotFound) {

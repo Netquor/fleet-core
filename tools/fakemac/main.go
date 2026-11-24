@@ -3,9 +3,15 @@
 // It exists so a whole stack (fleetcore, the Fleet API, the gateway) can be proven without hardware. Nothing here is Apple's: pushes never arrive, so the
 // device polls on its own.
 //
-//	fakemac -base http://127.0.0.1:9000 [-asis] -code CODE | -profile URL [-udid U] [-serial S] [-user]
+//	fakemac -base http://127.0.0.1:9000 [-asis] -code CODE | -profile URL [-udid U] [-serial S] [-user] [-expect-expiry-within 48h]
 //
-// Standard input is the control: "poll" polls once and prints how many commands it answered, "checkout" sends CheckOut and stops polling, "idle" polls once, "quit" exits. Everything it does is printed as one line.
+// Standard input is the control: "poll" polls once and prints how many commands it answered, "checkout" sends CheckOut and stops polling, "idle" polls once, "quit" exits.
+// "identity" prints the identity certificate in use, and "renew" does what a Mac does when it is sent a fresh enrollment profile: it downloads the profile again, gets a new identity
+// from SCEP and enrolls with it (Authenticate, TokenUpdate). Everything it does is printed as one line.
+//
+// The server decides how long an identity certificate lives (FLEETCORE_SCEP_VALIDITY_DAYS), so a Mac with a near-expiry certificate is made by running the server with a short lifetime
+// (1 day); -expect-expiry-within makes fakemac stop with an error unless the certificate it was given expires that soon, so a test fails rather than passes by accident.
+// What a real Mac does with a re-sent profile is not tested here: only the server's side of it.
 package main
 
 import (
@@ -47,6 +53,7 @@ func main() {
 	serial := flag.String("serial", "", "serial number (random when empty)")
 	user := flag.Bool("user", false, "also enroll a user channel")
 	supervised := flag.Bool("supervised", false, "report IsSupervised=true, and act as a declarative management client: on each poll compare the server's declaration token, fetch what changed and send a status report")
+	expectWithin := flag.Duration("expect-expiry-within", 0, "stop with an error unless the identity certificate expires within this long (0: no check); each certificate is checked, a renewed one too")
 	nopoll := flag.Bool("nopoll", false, "do not poll on a timer: only when a \"poll\" line arrives on standard input")
 	flag.Parse()
 	if *base == "" {
@@ -62,7 +69,7 @@ func main() {
 	httpc := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
 	http.DefaultTransport = httpc.Transport
 
-	// 1. the profile
+	// 1. the profile (downloaded again on a renewal: each one carries a new SCEP challenge)
 	u := *base + "/enroll"
 	if *code != "" {
 		u += "?code=" + url.QueryEscape(*code)
@@ -70,34 +77,37 @@ func main() {
 	if *profileURL != "" {
 		u = *profileURL
 	}
-	resp, err := httpc.Get(u)
-	if err != nil {
-		fatal("profile: " + err.Error())
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		fatal(fmt.Sprintf("profile: %d %s", resp.StatusCode, strings.TrimSpace(string(body))))
-	}
-	var prof struct{ PayloadContent []map[string]interface{} }
-	if err := plist.Unmarshal(body, &prof); err != nil {
-		fatal("profile: " + err.Error())
-	}
-	var scepURL, challenge, serverURL, topic string
-	for _, p := range prof.PayloadContent {
-		switch p["PayloadType"] {
-		case "com.apple.security.scep":
-			c := p["PayloadContent"].(map[string]interface{})
-			scepURL, _ = c["URL"].(string)
-			challenge, _ = c["Challenge"].(string)
-		case "com.apple.mdm":
-			serverURL, _ = p["ServerURL"].(string)
-			topic, _ = p["Topic"].(string)
+	loadProfile := func() (scepURL, challenge, serverURL, topic string) {
+		resp, err := httpc.Get(u)
+		if err != nil {
+			fatal("profile: " + err.Error())
 		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			fatal(fmt.Sprintf("profile: %d %s", resp.StatusCode, strings.TrimSpace(string(body))))
+		}
+		var prof struct{ PayloadContent []map[string]interface{} }
+		if err := plist.Unmarshal(body, &prof); err != nil {
+			fatal("profile: " + err.Error())
+		}
+		for _, p := range prof.PayloadContent {
+			switch p["PayloadType"] {
+			case "com.apple.security.scep":
+				c := p["PayloadContent"].(map[string]interface{})
+				scepURL, _ = c["URL"].(string)
+				challenge, _ = c["Challenge"].(string)
+			case "com.apple.mdm":
+				serverURL, _ = p["ServerURL"].(string)
+				topic, _ = p["Topic"].(string)
+			}
+		}
+		if scepURL == "" || serverURL == "" || challenge == "" {
+			fatal("the profile has no SCEP or MDM payload")
+		}
+		return scepURL, challenge, serverURL, topic
 	}
-	if scepURL == "" || serverURL == "" || challenge == "" {
-		fatal("the profile has no SCEP or MDM payload")
-	}
+	scepURL, challenge, serverURL, topic := loadProfile()
 	out("profile", "topic="+topic, "server_url="+serverURL, "scep_url="+scepURL)
 
 	// 2. the identity. The profile's addresses are the public ones; this talks to the base it was given.
@@ -113,7 +123,13 @@ func main() {
 	if err != nil {
 		fatal("scep: " + err.Error())
 	}
-	out("identity", "cn="+cert.Subject.CommonName, "serial="+cert.SerialNumber.String())
+	identityLine := func() {
+		out("identity", "cn="+cert.Subject.CommonName, "serial="+cert.SerialNumber.String(), "not_after="+cert.NotAfter.UTC().Format(time.RFC3339), fmt.Sprintf("expires_in=%ds", int64(time.Until(cert.NotAfter)/time.Second)))
+		if *expectWithin > 0 && time.Until(cert.NotAfter) > *expectWithin {
+			fatal(fmt.Sprintf("the identity certificate expires at %s, which is not within %s: run the server with a shorter FLEETCORE_SCEP_VALIDITY_DAYS", cert.NotAfter.UTC().Format(time.RFC3339), *expectWithin))
+		}
+	}
+	identityLine()
 
 	su, _ := url.Parse(serverURL)
 	target := *base + su.EscapedPath()
@@ -280,6 +296,44 @@ func main() {
 				}
 				ddm()
 				out("polled", fmt.Sprintf("answered=%d", n))
+			}
+			if l == "identity" {
+				identityLine()
+			}
+			if l == "renew" {
+				// A fresh profile has a new challenge; a new key and certificate replace the old ones for every request after it.
+				scepURL2, challenge2, _, _ := loadProfile()
+				scepTo2 := *base + "/scep"
+				if *asis {
+					scepTo2 = scepURL2
+				}
+				newKey, err := rsa.GenerateKey(rand.Reader, 2048)
+				if err != nil {
+					fatal(err.Error())
+				}
+				newCert, err := scepEnroll(ctx, scepTo2, challenge2, *udid, newKey)
+				if err != nil {
+					out("renew", "failed", "scep: "+err.Error())
+					continue
+				}
+				oldCert, oldKey := cert, key
+				cert, key = newCert, newKey
+				identityLine()
+				ok := true
+				for _, s := range steps[:2] {
+					c, b := post(true, s.msg)
+					out("checkin", s.name, fmt.Sprintf("status=%d", c))
+					if c != 200 {
+						out("renew", "failed", s.name+": "+strings.TrimSpace(string(b)))
+						ok = false
+						break
+					}
+				}
+				if !ok {
+					cert, key = oldCert, oldKey
+					continue
+				}
+				out("renew", "ok", "serial="+cert.SerialNumber.String())
 			}
 			if l == "checkout" {
 				c, _ := post(true, dict(`<key>MessageType</key><string>CheckOut</string><key>Topic</key><string>`+topic+`</string><key>UDID</key><string>`+*udid+`</string>`))

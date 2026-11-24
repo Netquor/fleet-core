@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/netquor/fleetcore/fleetcore/identity"
 	"github.com/netquor/fleetcore/fleetcore/osreleases"
 	"github.com/netquor/fleetcore/fleetcore/relay"
 	"github.com/netquor/fleetcore/fleetcore/schemas"
@@ -485,6 +486,15 @@ func identityC(ctx context.Context, g *gatherer) error {
 		return err
 	}
 	g.gauge("identity_certificates", "Device identity certificates by state.", rev, []string{"state"}, "revoked")
+	// The soonest expiry among the devices' current certificates (a certificate a newer one replaced does not count), as certificate_expiry_timestamp_seconds{kind="device_identity",name="soonest"}
+	// and certificate_expires_in_seconds. Absent when no device holds a valid certificate. Alert on it a few weeks ahead; GET /v1/certificates/expiring says which devices.
+	soonest, err := identity.Directory{DB: d.Database, Tenant: d.Tenant, Now: d.now}.Soonest(ctx)
+	if err != nil {
+		return err
+	}
+	if soonest != nil {
+		certExpiry(g, "device_identity", "soonest", soonest.NotAfter)
+	}
 	ua, err := d.count(ctx, "ua_tokens", bson.D{{Key: "expires_at", Value: bson.D{{Key: "$gt", Value: now}}}})
 	if err != nil {
 		return err

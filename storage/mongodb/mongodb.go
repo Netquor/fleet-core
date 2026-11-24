@@ -390,6 +390,9 @@ func (s *MongoDBStorage) StoreTokenUpdate(r *mdm.Request, msg *mdm.TokenUpdate) 
 			{Key: "topic", Value: lit(msg.Topic)},
 			{Key: "push_magic", Value: lit(msg.PushMagic)},
 			{Key: "token_hex", Value: lit(msg.Token.String())},
+			// A fresh token ends what was recorded about the old one: APNs's refusal of it, and an administrator's clearing of it.
+			{Key: "push_failure", Value: "$$REMOVE"},
+			{Key: "push_cleared_at", Value: "$$REMOVE"},
 			{Key: "enabled", Value: true},
 			{Key: "last_seen_at", Value: "$$NOW"},
 			{Key: "updated_at", Value: "$$NOW"},

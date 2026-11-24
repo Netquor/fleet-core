@@ -126,6 +126,8 @@ func NewMongoDepot(ctx context.Context, db *mongo.Database, tenant string) (*Mon
 		{Keys: lead(bson.D{{Key: "serial", Value: 1}}), Options: options.Index().SetUnique(true)},
 		// The certificate counts in /metrics (valid, expiring, expired, revoked) read these two fields.
 		{Keys: lead(bson.D{{Key: "revoked", Value: 1}, {Key: "not_after", Value: 1}})},
+		// A device's certificate is found by the hash its enrollment is associated with (the device API's certificate expiry, GET /v1/certificates/expiring).
+		{Keys: lead(bson.D{{Key: "sha256", Value: 1}})},
 	}); err != nil {
 		return nil, err
 	}
@@ -280,9 +282,52 @@ func (d *MongoDepot) Put(name string, crt *x509.Certificate) error {
 	_, err := d.db.Collection(cCerts).InsertOne(context.Background(), d.stamp(bson.D{
 		{Key: "serial", Value: crt.SerialNumber.String()}, {Key: "cn", Value: crt.Subject.CommonName}, {Key: "name", Value: name}, {Key: "subject", Value: crt.Subject.String()},
 		{Key: "not_before", Value: crt.NotBefore}, {Key: "not_after", Value: crt.NotAfter}, {Key: "cert_pem", Value: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: crt.Raw}))},
-		{Key: "issued_at", Value: time.Now().UTC()}, {Key: "revoked", Value: false},
+		{Key: "issued_at", Value: time.Now().UTC()}, {Key: "revoked", Value: false}, {Key: "sha256", Value: Fingerprint(crt)},
 	}))
 	return err
+}
+
+// Fingerprint is the SHA-256 of the certificate's DER encoding, in lower-case hex: the value the MDM storage associates a device's enrollment with (certauth.HashCert computes the same).
+func Fingerprint(crt *x509.Certificate) string {
+	h := sha256.Sum256(crt.Raw)
+	return hex.EncodeToString(h[:])
+}
+
+// BackfillFingerprints records the fingerprint of the certificates an earlier version issued without one, so every certificate can be matched to a device. It returns how many it filled in;
+// running it again finds nothing to do.
+func (d *MongoDepot) BackfillFingerprints(ctx context.Context) (int, error) {
+	n := 0
+	for ctx.Err() == nil {
+		cur, err := d.db.Collection(cCerts).Find(ctx, d.scope(bson.D{{Key: "sha256", Value: bson.D{{Key: "$exists", Value: false}}}}),
+			options.Find().SetLimit(500).SetProjection(bson.D{{Key: "cert_pem", Value: 1}}))
+		if err != nil {
+			return n, err
+		}
+		var rows []struct {
+			ID   any    `bson:"_id"`
+			Cert string `bson:"cert_pem"`
+		}
+		if err := cur.All(ctx, &rows); err != nil {
+			return n, err
+		}
+		if len(rows) == 0 {
+			return n, nil
+		}
+		for _, r := range rows {
+			// A row whose certificate cannot be read gets an empty fingerprint, so it is not found again; it matches no device.
+			fp := ""
+			if b, _ := pem.Decode([]byte(r.Cert)); b != nil {
+				if crt, err := x509.ParseCertificate(b.Bytes); err == nil {
+					fp = Fingerprint(crt)
+				}
+			}
+			if _, err := d.db.Collection(cCerts).UpdateOne(ctx, d.scope(bson.D{{Key: "_id", Value: r.ID}}), bson.D{{Key: "$set", Value: bson.D{{Key: "sha256", Value: fp}}}}); err != nil {
+				return n, err
+			}
+			n++
+		}
+	}
+	return n, ctx.Err()
 }
 
 // HasCN, like the file depot's: with allowTime days or fewer as the renewal window, a certificate of the same name that still has longer than that to run is a refusal; with allowTime 0 (what MDM wants:

@@ -63,7 +63,31 @@ func newError(body io.Reader, statusCode int) error {
 	if decodeErr := json.NewDecoder(body).Decode(err); decodeErr != nil {
 		err = fmt.Errorf("decoding JSON push error: %w", decodeErr)
 	}
-	return fmt.Errorf("push HTTP status: %d: %w", statusCode, err)
+	return &StatusError{Status: statusCode, Err: err}
+}
+
+// StatusError is an answer of APNs that is not 200: its HTTP status, and the JSON error it carried (a *JSONPushError when the body could be read).
+type StatusError struct {
+	Status int
+	Err    error
+}
+
+func (e *StatusError) Error() string { return fmt.Sprintf("push HTTP status: %d: %v", e.Status, e.Err) }
+func (e *StatusError) Unwrap() error { return e.Err }
+
+// StaleToken reports whether APNs refused a push because the device token is no longer usable: the device is gone or unregistered (410, Unregistered), or the token is not valid
+// (BadDeviceToken). reason is what APNs said. BadDeviceToken is also what APNs answers when the token belongs to the other APNs environment (a development token sent to production, or the
+// reverse) or is malformed, so it does not prove that the device is gone: the caller decides whether to forget the token.
+func StaleToken(err error) (status int, reason string, ok bool) {
+	var se *StatusError
+	if !errors.As(err, &se) {
+		return 0, "", false
+	}
+	var je *JSONPushError
+	if errors.As(se.Err, &je) {
+		reason = je.Reason
+	}
+	return se.Status, reason, se.Status == http.StatusGone || reason == "Unregistered" || reason == "BadDeviceToken"
 }
 
 // retries is how many more times a push is tried after a failure that may pass: APNs closed the connection with a GOAWAY, asked to slow down (429), or answered with a server error (500,

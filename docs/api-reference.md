@@ -269,7 +269,7 @@ Surprise: the serial must already be in the local device list, which the syncer 
 | Implementation | the SCEP server library mounted at exactly `/scep` |
 | Operations | `GET /scep?operation=GetCACaps`, `GET /scep?operation=GetCACert`, `GET /scep?operation=PKIOperation&message=<base64>`, `POST /scep?operation=PKIOperation` with the PKCS#7 message as the body |
 | Auth | the CSR must carry a valid challenge password. The challenge is checked and consumed with `FindOneAndDelete` (live, one use). A missing, expired or already used challenge fails the PKIOperation with a SCEP failure response. |
-| Issued certificate | signed by the server CA, validity `Config.SCEPValidityDays` (default 365; `-scep-validity-days`), client-auth usage; renewal within the validity window is not allowed (`WithAllowRenewalDays(0)`) |
+| Issued certificate | signed by the server CA, validity `Config.SCEPValidityDays` (default 1825 days; 1 to 3650; `-scep-validity-days`), client-auth usage; renewal within the validity window is not allowed (`WithAllowRenewalDays(0)`): a device that asks again with a new challenge gets a new certificate and the old one stays valid until it expires. Nothing renews a certificate by itself: see [Renewing device identity certificates](operations.md#renewing-device-identity-certificates) |
 | Response | per SCEP: `application/x-x509-ca-cert` or `application/x-x509-ca-ra-cert` for `GetCACert`, the capability list for `GetCACaps`, `application/x-pki-message` for `PKIOperation` |
 
 Body limits, status codes and failure encoding come from the SCEP library; fleetcore adds none.
@@ -360,7 +360,7 @@ Any other `Endpoint` answers `400 unknown declarative management endpoint "<name
 
 ### ACME (device attestation)
 
-Mounted at `/acme/` only when ACME is enabled (`-acme`). `-acme-for-enrollment` makes enrollment profiles use `<base>/acme/directory` instead of SCEP (iOS 16, iPadOS 16, macOS 13.1 or later). The certificate comes from the same CA as SCEP and is accepted exactly like a SCEP one (client auth, CN = first identifier value, validity `Config.SCEPValidityDays`, default 365).
+Mounted at `/acme/` only when ACME is enabled (`-acme`). `-acme-for-enrollment` makes enrollment profiles use `<base>/acme/directory` instead of SCEP (iOS 16, iPadOS 16, macOS 13.1 or later). The certificate comes from the same CA as SCEP and is accepted exactly like a SCEP one (client auth, CN = first identifier value, validity `Config.SCEPValidityDays`, default 1825).
 
 Common rules (`fleetcore/acme/server.go`, `jws.go`):
 
@@ -768,6 +768,19 @@ Returned by the device endpoints (`id` is the enrollment ID). Omitted when empty
 | `users` | string[] | User-channel enrollment IDs (macOS users, Shared iPad) |
 | `supervised` | bool or null | Learned from the device; absent until known |
 | `os_checked_at` | time | When the OS version was last confirmed from the device |
+| `identity_certificate` | object | In the device endpoints' answers (not stored): the device's current identity certificate, the one that expires last of those it enrolled with. `serial`, `common_name`, `sha256`, `not_before`, `not_after`, `expires_in_seconds` (negative once expired), `expired`. Absent when the device has none on record |
+
+#### GET /v1/certificates/expiring
+
+Lists the devices whose current identity certificate expires within a period, or has expired already, soonest first. A certificate that a newer one replaced, one that no enrolled device used and a revoked one are not counted (see [Renewing device identity certificates](operations.md#renewing-device-identity-certificates)).
+
+Query parameters: `within` (a Go duration in hours such as `720h`; default `720h`; more than 0 and at most `87600h`), `limit` (1 to 1000, default 100).
+
+Response `200`: `{"within": "720h0m0s", "total": 3, "certificates": [...]}`. `total` counts every match; `certificates` has at most `limit` rows, each the `identity_certificate` object above plus `enrollment_id` and `device` (`id`, `udid`, `serial`, `name`, `platform`, `last_seen`; omitted when the device record is gone). Errors: `400` for a bad `within` or `limit`, `401`, `405` for a method other than `GET`.
+
+```sh
+curl -u fleetcore:$API_KEY "$HOST/v1/certificates/expiring?within=2160h"
+```
 
 #### GET /v1/devices
 
@@ -1735,7 +1748,7 @@ curl -u fleetcore:$API_KEY $HOST/v1/commands/5C0D0F7E-1111-4222-8333-94445555666
 
 ### Listings
 
-Source: `fleetcore/server/listing.go`, `storage/mongodb/query.go`. Available only when the storage is MongoDB. Mounted at `/v1/enrollments`, `/v1/enrollments/`, `/v1/queue` and `/v1/queue/`. Only `GET` is routed (other methods are `405` from the Go 1.22 mux).
+Source: `fleetcore/server/listing.go`, `storage/mongodb/query.go`. Available only when the storage is MongoDB. Mounted at `/v1/enrollments`, `/v1/enrollments/`, `/v1/queue` and `/v1/queue/`. Only `GET` is routed, and `DELETE` on `/v1/enrollments/{id}/push-token` (other methods are `405` from the Go 1.22 mux).
 
 Paging for all lists (including `GET /v1/commands`): `limit` defaults to 100 and is clamped to 1000. The response has `next`, an opaque URL-safe base64 keyset cursor; pass it back as `cursor` to continue. `next` is the empty string exactly when there are no more rows (the server reads one row beyond the page to know). Cursors stay valid while data is added and never skip or repeat a row. A malformed cursor gives `400` (`bad cursor`).
 
@@ -1762,6 +1775,7 @@ Response `200`: `{"enrollments": [...], "next": "..."}`. Row fields:
 | `enabled` | bool | |
 | `last_seen_at` | RFC 3339 | |
 | `enrolled_at` | RFC 3339 | |
+| `push_failure` | object | Present while APNs's last answer to a push for this enrollment was a refusal of its token: `status`, `reason` (`Unregistered`, `BadDeviceToken`), `at`. Ended by a new TokenUpdate, an accepted push or clearing the token |
 
 Errors: `400` with `{"error": ...}` (bad cursor, storage error).
 
@@ -1775,6 +1789,17 @@ One enrollment (the object above, unwrapped). `404 {"error":"not found"}` if non
 
 ```sh
 curl -u fleetcore:$API_KEY $HOST/v1/enrollments/00008103-001234567890001E
+```
+
+#### `GET /v1/enrollments/{id}/push-token` and `DELETE /v1/enrollments/{id}/push-token`
+
+`GET` answers `200` with the APNs token's state: `id`, `topic`, `has_token`, `token` (the first eight hex characters; the token and the push magic are never returned), `stale` (APNs refused the last push as `410`/`Unregistered` or `BadDeviceToken`), `failure` (`status`, `reason`, `at`) and `cleared_at` (when it was cleared). `404` for an unknown enrollment.
+
+`DELETE` forgets the token and the push magic and the recorded refusal: `204` (`404` for an unknown enrollment). The enrollment stays, and nothing is pushed to it until the device sends a new token with its next TokenUpdate. Nothing clears a token on its own, because `BadDeviceToken` can also mean a token from the other APNs environment: see [Stale APNs tokens](operations.md#stale-apns-tokens).
+
+```sh
+curl -u fleetcore:$API_KEY $HOST/v1/enrollments/00008103-001234567890001E/push-token
+curl -u fleetcore:$API_KEY -X DELETE $HOST/v1/enrollments/00008103-001234567890001E/push-token
 ```
 
 #### `GET /v1/queue/summary`
@@ -2331,8 +2356,8 @@ Verify a delivery by computing the HMAC over `timestamp + "." + raw body` with t
 | `fleetcore_dep_devices`, `fleetcore_dep_names` | `dep` | |
 | `fleetcore_vpp_tokens`, `fleetcore_vpp_licenses` | | |
 | `fleetcore_vault_secrets`, `fleetcore_vault_access_24h` | `kind`; `action` | |
-| `fleetcore_identity_certificates`, `fleetcore_identity_certificates_expiring` | `state`; `within` (7d, 30d, 90d) | |
-| `fleetcore_certificate_expires_in_seconds`, `fleetcore_certificate_expiry_timestamp_seconds` | `kind` (device_identity_ca, apns_push_certificate, dep_access_token, vpp_content_token), `name` | alert on these |
+| `fleetcore_identity_certificates`, `fleetcore_identity_certificates_expiring` | `state`; `within` (7d, 30d, 90d) | count certificates, including ones a newer certificate replaced |
+| `fleetcore_certificate_expires_in_seconds`, `fleetcore_certificate_expiry_timestamp_seconds` | `kind` (device_identity_ca, device_identity, apns_push_certificate, dep_access_token, vpp_content_token), `name` | alert on these. `device_identity` (name `soonest`) is the soonest expiry among the devices' current identity certificates; absent when none is valid. `GET /v1/certificates/expiring` says which devices |
 | `fleetcore_user_auth_tokens`, `fleetcore_acme_accounts` | | |
 | `fleetcore_event_log_last_sequence`, `_event_log_events`, `_event_log_oldest_age_seconds`, `fleetcore_event_subscriptions`, `fleetcore_event_subscription_delivered_total`, `_consecutive_failures` | `state`; `subscription`, `name` | |
 | `fleetcore_schema_snapshot_timestamp_seconds`, `fleetcore_schema_definitions`, `fleetcore_os_releases_refresh_timestamp_seconds`, `fleetcore_os_releases_known`, `fleetcore_os_latest_release_timestamp_seconds` | | Apple's feeds |

@@ -18,21 +18,30 @@ import (
 
 // enrollmentDoc is an enrollment as stored.
 type enrollmentDoc struct {
-	ID         string    `bson:"id"`
-	DeviceID   string    `bson:"device_id"`
-	UserID     string    `bson:"user_id"`
-	Type       string    `bson:"type"`
-	Topic      string    `bson:"topic"`
-	Enabled    bool      `bson:"enabled"`
-	LastSeenAt time.Time `bson:"last_seen_at"`
-	CreatedAt  time.Time `bson:"created_at"`
+	ID          string    `bson:"id"`
+	DeviceID    string    `bson:"device_id"`
+	UserID      string    `bson:"user_id"`
+	Type        string    `bson:"type"`
+	Topic       string    `bson:"topic"`
+	Enabled     bool      `bson:"enabled"`
+	LastSeenAt  time.Time `bson:"last_seen_at"`
+	CreatedAt   time.Time `bson:"created_at"`
+	PushFailure *struct {
+		Status int       `bson:"status"`
+		Reason string    `bson:"reason"`
+		At     time.Time `bson:"at"`
+	} `bson:"push_failure"`
 }
 
 func (d enrollmentDoc) listing() listing.Enrollment {
-	return listing.Enrollment{ID: d.ID, DeviceID: d.DeviceID, UserID: d.UserID, Type: d.Type, Topic: d.Topic, Enabled: d.Enabled, LastSeenAt: d.LastSeenAt, EnrolledAt: d.CreatedAt}
+	e := listing.Enrollment{ID: d.ID, DeviceID: d.DeviceID, UserID: d.UserID, Type: d.Type, Topic: d.Topic, Enabled: d.Enabled, LastSeenAt: d.LastSeenAt, EnrolledAt: d.CreatedAt}
+	if f := d.PushFailure; f != nil {
+		e.PushFailure = &listing.PushFailure{Status: f.Status, Reason: f.Reason, At: f.At}
+	}
+	return e
 }
 
-var enrollmentProjection = bson.D{{Key: "id", Value: 1}, {Key: "device_id", Value: 1}, {Key: "user_id", Value: 1}, {Key: "type", Value: 1}, {Key: "topic", Value: 1}, {Key: "enabled", Value: 1}, {Key: "last_seen_at", Value: 1}, {Key: "created_at", Value: 1}}
+var enrollmentProjection = bson.D{{Key: "id", Value: 1}, {Key: "device_id", Value: 1}, {Key: "user_id", Value: 1}, {Key: "type", Value: 1}, {Key: "topic", Value: 1}, {Key: "enabled", Value: 1}, {Key: "last_seen_at", Value: 1}, {Key: "created_at", Value: 1}, {Key: "push_failure", Value: 1}}
 
 // ListEnrollments returns a page of enrollments ordered by ID, and the cursor of the next page (empty at the end).
 func (s *MongoDBStorage) ListEnrollments(ctx context.Context, f listing.EnrollmentFilter, p listing.Page) ([]listing.Enrollment, string, error) {

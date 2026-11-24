@@ -15,7 +15,7 @@ var opts = tenantlint.Options{
 
 // Every package that keeps tenant data in shared collections.
 func TestTenantIsolationInSource(t *testing.T) {
-	for _, dir := range []string{"../../storage/mongodb", "../blueprints", "../ddm", "../dep", "../pki", "../applicability", "../byod", "../vault/docstorage", "../workflows", "../vpp", "../acme", "../userauth", "../relay", "../metrics"} {
+	for _, dir := range []string{"../../storage/mongodb", "../blueprints", "../ddm", "../dep", "../pki", "../applicability", "../byod", "../identity", "../vault/docstorage", "../workflows", "../vpp", "../acme", "../userauth", "../relay", "../metrics"} {
 		dir := dir
 		t.Run(dir, func(t *testing.T) { tenantlint.Check(t, dir, opts) })
 	}

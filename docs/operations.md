@@ -13,12 +13,13 @@ What to set before real devices enroll, what to watch, and what to do about keys
 | `FLEETCORE_METRICS_TOKEN` (16 characters or more) | lets Prometheus scrape `/metrics` without the management key |
 | `FLEETCORE_CERT_SOURCE` | `tls` when this process ends TLS (`FLEETCORE_TLS_CERT` and `FLEETCORE_TLS_KEY`, or `FLEETCORE_AUTOCERT`); `signature` when a proxy or CDN does (the profile then makes devices sign each request); `header` when a proxy passes the client certificate. Anything but `tls` with a server reachable directly lets a caller choose what the header says: put the server only behind the proxy |
 | `FLEETCORE_TRUST_FORWARDED_FOR=1` behind a reverse proxy | the per-address limit on wrong enrollment codes then counts the client, not the proxy. Never set it when clients can reach the server directly |
-| `FLEETCORE_COMMAND_RETENTION` (for example `2160h`) | without it every command and every result is kept for ever (see [Data growth](#data-growth)) |
+| `FLEETCORE_SCEP_VALIDITY_DAYS` (optional) | how long a device identity certificate lives: 1 to 3650 days, **1825 (five years) when unset**. Nothing renews a certificate by itself, so this is how long a device can run before it must be enrolled again ([Renewing device identity certificates](#renewing-device-identity-certificates)). A value outside the range stops the start. It applies to certificates issued from then on; earlier ones keep the lifetime they were issued with (365 days before this default changed) |
+| `FLEETCORE_COMMAND_RETENTION` (for example `2160h`) | **off by default**: unset (or `0`), every command and every result is kept for ever and the server logs a notice at start. With a value (24h or more), answered commands older than that are deleted (see [Data growth](#data-growth)) |
 | a MongoDB replica set | transactions need one; use `FLEETCORE_MONGO_CERT` and `FLEETCORE_MONGO_CA` (certificate login, no password) and one database per tenant for the cluster to keep tenants apart |
 
 Switches take `1`, `true`, `yes`, `on`, `0`, `false`, `no`, `off` or nothing; any other value stops the start with a message. (Earlier versions treated any non-empty value as on, so `FLEETCORE_ENROLL_OPEN=false` opened enrollment.) A number or a duration that does not parse also stops the start.
 
-What the server refuses or warns about at start: no key (refuses), `-api-key` or `-metrics-token` under 16 characters (refuses), a named key under 16 characters (refuses), `-command-retention` under 24 hours (refuses), an enrollment secret under 16 characters (warns), a base URL that is not https (warns), enrollment closed (says so).
+What the server refuses or warns about at start: no key (refuses), `-api-key` or `-metrics-token` under 16 characters (refuses), a named key under 16 characters (refuses), `-command-retention` under 24 hours (refuses), `-scep-validity-days` outside 1 to 3650 (refuses), command retention off (says so), a new identity certificate that would outlive the CA (warns), an enrollment secret under 16 characters (warns), a base URL that is not https (warns), enrollment closed (says so).
 
 Then upload the push certificate: `PUT /v1/pushcert` ([below](#certificates-and-tokens)). Enrollment answers `503` until one exists.
 
@@ -54,9 +55,46 @@ Everything the server depends on that expires is in `fleetcore_certificate_expir
 | **DEP token** (`dep_access_token`) | about a year (**unverified**: the metric reads the expiry Apple put in the token) | Download a new server token in Apple Business Manager and `PUT` it to `/v1/dep/tokenpki/{name}` (or `PUT /v1/dep/tokens/{name}`); see the DEP section of the API reference |
 | **Apps and Books token** (`vpp_content_token`) | read from the token | Download a new one in Apple Business Manager and `PUT /v1/vpp/tokens/{name}` it again |
 | **Device identity CA** (`device_identity_ca`) | 10 years from the first start | **No rotation procedure exists.** Every device identity chains to it. Plan to enroll devices again under a new CA before it lapses; the expiry is on the alert rules |
-| **Device identity certificates** | 365 days (`FLEETCORE_SCEP_VALIDITY_DAYS`) | **There is no renewal flow.** The server verifies each certificate's validity, so a device whose certificate has expired is refused at its next request. `fleetcore_identity_certificates_expiring{within}` counts them. How a Mac behaves then, and whether pushing a fresh enrollment profile through the MDM channel replaces its identity, was **not tested** here. Until a renewal flow exists, set `FLEETCORE_SCEP_VALIDITY_DAYS` to the period you are prepared to re-enroll at (for example 1825 for five years) **before** the first devices enroll |
+| **Device identity certificates** | 1825 days by default (`FLEETCORE_SCEP_VALIDITY_DAYS`; 365 before this default changed) | **Nothing renews them.** The server verifies each certificate's validity, so a device whose certificate has expired is refused at its next request. Watch for it: `GET /v1/certificates/expiring`, `fleetcore_certificate_expires_in_seconds{kind="device_identity"}`, and `identity_certificate` on each device. Renewal is a manual procedure whose server side is tested and whose effect on a real Mac is **unverified**: [Renewing device identity certificates](#renewing-device-identity-certificates) |
 | **Management API keys** | until you change them | See [Rotating keys](#rotating-keys) |
 | **TLS certificate** (`FLEETCORE_TLS_CERT`) | yours | The file is read at start: restart to load a new one. With `FLEETCORE_AUTOCERT` it renews itself |
+
+## Renewing device identity certificates
+
+A Mac proves who it is with the identity certificate it got from the SCEP service when it enrolled. The certificate has a fixed lifetime (`FLEETCORE_SCEP_VALIDITY_DAYS`, 1825 days unless set) and fleetcore has no automatic renewal: a certificate that passes its end date is refused at the device's next request, and the device is cut off until it is enrolled again. This section says how to see it coming and what the manual renewal is. Each step is marked **tested** (the code and a test in this repository, no Apple device involved) or **unverified** (needs a real Mac).
+
+### See it coming
+
+- `GET /v1/certificates/expiring?within=720h` lists the devices whose current identity certificate expires within the period (default 720 hours, thirty days; at most 87600h), or has expired already, soonest first, with `total`, the certificate's `not_after`, `expires_in_seconds` (negative once expired) and the device (`id`, `serial`, `name`). `limit` (1 to 1000, default 100) caps the rows; `total` still counts them all. **Tested.**
+- `GET /v1/devices/{id}` and the device lists carry `identity_certificate` (`serial`, `common_name`, `not_before`, `not_after`, `expires_in_seconds`, `expired`) for a device that has one. **Tested.**
+- A device's *current* certificate is the one that expires last among those it was enrolled with. A certificate that a newer one replaced is not reported, and neither is one that was issued but never used by an enrolled device (an abandoned enrollment). A revoked certificate does not count.
+- Metric: `fleetcore_certificate_expires_in_seconds{kind="device_identity",name="soonest"}` (and `fleetcore_certificate_expiry_timestamp_seconds`) is the time left on the soonest current certificate among those still valid; it is absent when no enrolled device has one. The shipped alert `FleetcoreCertificateExpiresSoon` (30 days) and `FleetcoreCertificateExpiresVerySoon` (7 days) in `deploy/fleetcore/prometheus-rules.yaml` already cover it. `fleetcore_identity_certificates_expiring{within}` counts certificates, **including ones a newer certificate replaced**, so after a renewal it can stay above zero until the old certificates lapse; use the soonest-expiry gauge or the endpoint to decide whether anything needs doing. **Tested.**
+- Pick the lifetime for the period you accept between enrollments. Five years leaves months of warning; the shorter it is, the more often every Mac must be renewed by hand.
+
+### Renew a device (manual)
+
+1. Find the devices: `curl -u fleetcore:$API_KEY "$HOST/v1/certificates/expiring?within=2160h"`.
+2. Get the device a fresh enrollment profile. Every download of `/enroll` (with the enrollment code, or an enrollment link from `POST /v1/enrollment-links`) mints a new SCEP challenge, valid for `FLEETCORE_CHALLENGE_TTL` (24 hours) and good once. **Tested.**
+3. The device installs the profile and asks SCEP for a new identity with it. The server issues a new certificate for the same name (it does not refuse a device that enrolls again), and the old certificate stays valid until its own end date. **Tested** (a fake Mac does exactly this: `tools/fakemac` and the test `TestIdentityCertificateExpiry`).
+4. The device must present the new certificate in an **Authenticate** check-in. The server ties a certificate to a device only at Authenticate; a device that uses a new certificate for TokenUpdate or an Idle poll without having presented it in an Authenticate is refused. This is deliberate: anyone holding an enrollment challenge can ask SCEP for a certificate with any name, so the name alone must never make a certificate the device's. **Tested.**
+5. From then on `GET /v1/devices/{id}` shows the new `not_after`, and the device is no longer listed for the old certificate. **Tested.**
+
+What is **unverified** because it needs a real Mac, and must be tried on one before the first certificate runs out:
+
+- How to deliver the fresh profile. The two candidates are asking the person to install it again (a re-enrollment) and sending it through the MDM channel with an `InstallProfile` command (`POST /v1/commands`, or the raw command API). Whether macOS accepts an enrollment profile that way, whether it keeps the enrollment, and whether it sends a new Authenticate with the new identity (step 4: without that the server refuses the new certificate) has not been tried. ACME renewal (`-acme-for-enrollment`, macOS 13.1 or later) is the other candidate and is untried too.
+- What a Mac does once its certificate has expired: whether it can still reach `/enroll` and be enrolled again without being erased, and how long it takes to notice. Plan on the worst case: a device that lapses is cut off until someone with the profile reaches it.
+- Whether a profile re-sent over MDM replaces the old identity on the device or leaves both installed.
+- A **CA rotation** has no procedure and is not covered here: every identity chains to the CA (10 years, `device_identity_ca` in the table above).
+
+To rehearse the server's side without a Mac: run the server with `FLEETCORE_SCEP_VALIDITY_DAYS=1`, run `go run ./tools/fakemac -base URL -code CODE -expect-expiry-within 48h` (it stops with an error if the certificate it was given is not that short), then type `identity` and `renew` on its standard input and watch `GET /v1/certificates/expiring`.
+
+## Stale APNs tokens
+
+When APNs refuses a push because the device token is not usable (`410` or `Unregistered`, or `BadDeviceToken`), the server records it on the enrollment and carries on: it does not stop sending, and does not delete anything by itself. `GET /v1/enrollments/{id}/push-token` says whether the enrollment has a token (`has_token`, the first eight hex characters in `token`, never the push magic), whether the last push was refused (`stale`, `failure` with the status, reason and time), and when an administrator cleared it. The enrollment list (`GET /v1/enrollments`) carries the same `push_failure` on the rows that have one.
+
+`DELETE /v1/enrollments/{id}/push-token` forgets the token and push magic (`204`; `404` for an unknown enrollment). Nothing is pushed to that enrollment until the device sends a new token with a TokenUpdate, which also ends the record. The enrollment itself stays. A record also ends when a later push to the enrollment is accepted.
+
+Clear a token only when you know it is dead. `BadDeviceToken` is also what APNs says for a token from the other APNs environment or a malformed token, and a device whose token is cleared while it is perfectly healthy cannot be woken by a push until it next sends a TokenUpdate (when a real Mac does that is unverified). That is why nothing clears tokens automatically. **Tested** against the server and a fake APNs error; what real APNs sends for a real retired device, and how soon a real Mac sends a fresh token, is **unverified**.
 
 ## Rotating keys
 
@@ -77,7 +115,7 @@ Everything the server depends on that expires is in `fleetcore_certificate_expir
 
 | Alert | Metric | Means |
 | --- | --- | --- |
-| a certificate or token expires | `fleetcore_certificate_expires_in_seconds` | see the table above |
+| a certificate or token expires | `fleetcore_certificate_expires_in_seconds` | see the table above; `kind="device_identity"` is the soonest device identity certificate (`GET /v1/certificates/expiring` lists the devices) |
 | the server is down or not ready | `up`, `/readyz` | |
 | the push certificate is missing | `absent(fleetcore_certificate_expires_in_seconds{kind="apns_push_certificate"})` | enrollment answers 503 and pushes go nowhere |
 | webhook receiver not taking events | `fleetcore_webhook_outbox_oldest_age_seconds`, `GET /v1/webhook/status` | events wait (kept seven days) |
@@ -108,7 +146,7 @@ Everything the server depends on that expires is in `fleetcore_certificate_expir
 
 | Collection | Kept | Grows with |
 | --- | --- | --- |
-| `commands`, `enrollment_queue` (commands and results) | **for ever**, unless `FLEETCORE_COMMAND_RETENTION` is set: then answered commands older than that go (waiting and NotNow ones never) | every command and result; inventories are large |
+| `commands`, `enrollment_queue` (commands and results) | **for ever by default** (`FLEETCORE_COMMAND_RETENTION` unset or `0`: nothing is deleted, and the server logs a notice at start). Set it to 24 hours or more (for example `2160h`, ninety days) and answered commands older than that, with their results, are deleted in batches while the server runs; waiting and NotNow commands are never deleted, whatever their age; a value under 24 hours stops the start | every command and result; inventories are large |
 | `pki_certs` | for ever | one document per identity certificate issued |
 | `cert_revoked` | for ever | one small document per identity certificate of a deleted device |
 | `relay_events` | 7 days | events |
@@ -125,9 +163,9 @@ Everything the server depends on that expires is in `fleetcore_certificate_expir
 
 These are real, found by reading and running the code, and not fixed here because each needs a decision or a device:
 
-- **No identity certificate renewal, no CA rotation** (above). The first anniversary is the first outage if nothing is done.
+- **No automatic identity certificate renewal, no CA rotation** ([above](#renewing-device-identity-certificates)). Expiry is visible and the server side of a manual renewal is tested, but how a real Mac takes a renewed identity is unverified. The lifetime defaults to five years, so the first outage is the fifth anniversary if nothing is done.
 - **Revocation covers deleted devices only.** `DELETE /v1/devices/{id}` records the hashes of the identity certificates that device was associated with as revoked (`cert_revoked`), and every device request is checked against that list (one indexed lookup; a lookup that fails refuses the request, with `400` as for other certificate failures). There is no call to revoke a certificate of a device that is still enrolled, and certificates of devices deleted by an earlier version are not on the list. The behavior of a real Mac that is deleted while still enrolled (it keeps sending check-ins and is refused) is **unverified** on a device.
 - **API keys have no scopes.** Every key and certificate is a full administrator; the actor header is trusted from any of them.
 - **No rate limit** on ACME, the open enrollment mode or the device check-in endpoints. Use the proxy.
-- **Command history is unbounded by default.**
-- **APNs stale tokens** (`Unregistered`, `BadDeviceToken`) are reported to the caller but not acted on; the reconciler asks again after an hour (`PendingTimeout`).
+- **Command history is unbounded by default** (`FLEETCORE_COMMAND_RETENTION` is off until set).
+- **APNs stale tokens** (`Unregistered`, `BadDeviceToken`) are recorded and can be cleared by hand ([above](#stale-apns-tokens)), but are never cleared automatically; the reconciler asks again after an hour (`PendingTimeout`).

@@ -285,6 +285,90 @@ paths:
                   stale_ids: {type: array, items: {type: string}}
         '400':
           description: older_than is not a duration.
+  /v1/certificates/expiring:
+    get:
+      description: The devices whose current identity certificate expires within a period or has expired, soonest first. A certificate a newer one replaced, one no enrolled device used and a revoked one are not counted.
+      security:
+        - basicAuth: []
+      parameters:
+        - {in: query, name: within, schema: {type: string, example: "720h"}, description: A Go duration in hours, more than 0 and at most 87600h; default 720h.}
+        - {in: query, name: limit, schema: {type: integer, minimum: 1, maximum: 1000}, description: Rows to return; default 100. total still counts every match.}
+      responses:
+        '200':
+          description: The devices.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  within: {type: string}
+                  total: {type: integer}
+                  certificates:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        enrollment_id: {type: string}
+                        common_name: {type: string}
+                        serial: {type: string}
+                        sha256: {type: string}
+                        not_before: {type: string, format: date-time}
+                        not_after: {type: string, format: date-time}
+                        expires_in_seconds: {type: integer, description: Negative once expired.}
+                        expired: {type: boolean}
+                        device:
+                          type: object
+                          properties:
+                            id: {type: string}
+                            udid: {type: string}
+                            serial: {type: string}
+                            name: {type: string}
+                            platform: {type: string}
+                            last_seen: {type: string, format: date-time}
+        '400':
+          description: within or limit is not valid.
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+  /v1/enrollments/{id}/push-token:
+    get:
+      description: The state of an enrollment's APNs token, and whether APNs refused it (410 Unregistered, BadDeviceToken) at the last push. The token itself is not returned in full.
+      security:
+        - basicAuth: []
+      parameters:
+        - {in: path, name: id, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: The state.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: {type: string}
+                  topic: {type: string}
+                  has_token: {type: boolean}
+                  token: {type: string, description: The first eight hex characters.}
+                  stale: {type: boolean}
+                  failure:
+                    type: object
+                    properties:
+                      status: {type: integer}
+                      reason: {type: string}
+                      at: {type: string, format: date-time}
+                  cleared_at: {type: string, format: date-time}
+        '404':
+          description: No such enrollment.
+    delete:
+      description: Forget the token and the push magic. Nothing is pushed to the enrollment until the device sends a new token with a TokenUpdate. Nothing clears tokens on its own.
+      security:
+        - basicAuth: []
+      parameters:
+        - {in: path, name: id, required: true, schema: {type: string}}
+      responses:
+        '204':
+          description: Cleared.
+        '404':
+          description: No such enrollment.
   /v1/devices/{id}:
     delete:
       description: Remove a device and its enrollments, queue, results, group memberships, declarations, workflow records and secrets. 204 also when the device is unknown.

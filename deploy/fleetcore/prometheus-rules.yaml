@@ -14,7 +14,7 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "{{ $labels.kind }} {{ $labels.name }} expires in {{ $value | humanizeDuration }}"
-          description: "The APNs push certificate, the DEP token, the Apps and Books token and the device identity CA all stop devices from being managed when they expire."
+          description: "The APNs push certificate, the DEP token, the Apps and Books token, the device identity CA and a device identity certificate (kind device_identity, name soonest: GET /v1/certificates/expiring lists the devices) all stop devices from being managed when they expire."
       - alert: FleetcoreCertificateExpiresVerySoon
         expr: fleetcore_certificate_expires_in_seconds < 7 * 86400
         labels: { severity: critical }

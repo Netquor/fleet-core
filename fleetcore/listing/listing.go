@@ -46,6 +46,8 @@ type Enrollment struct {
 	Enabled    bool      `json:"enabled"`
 	LastSeenAt time.Time `json:"last_seen_at"`
 	EnrolledAt time.Time `json:"enrolled_at"`
+	// PushFailure is set while the last push APNs refused for this enrollment was a refusal of its token (see PushToken); a TokenUpdate, an accepted push or a clearing of the token ends it.
+	PushFailure *PushFailure `json:"push_failure,omitempty"`
 }
 
 // QueueFilter selects queue entries (a command for an enrollment).
@@ -102,4 +104,42 @@ type Lister interface {
 	ListCommands(ctx context.Context, requestType string, contents bool, p Page) ([]CommandInfo, string, error)
 	// SummarizeQueue counts pending commands across all enrollments, or one enrollment's when id is given. A command is stale when it was queued more than olderThan ago.
 	SummarizeQueue(ctx context.Context, id string, olderThan time.Duration, idLimit int) (*QueueSummary, error)
+}
+
+// PushFailure is the last time APNs refused a push to an enrollment because its device token is not usable.
+type PushFailure struct {
+	// Status is the HTTP status APNs answered with (410 when the token is no longer registered).
+	Status int `json:"status"`
+	// Reason is what APNs said: Unregistered, BadDeviceToken.
+	Reason string    `json:"reason,omitempty"`
+	At     time.Time `json:"at"`
+}
+
+// PushToken is what is known about the APNs token of an enrollment. The token itself is not returned in full: it is enough to tell one from another.
+type PushToken struct {
+	ID    string `json:"id"`
+	Topic string `json:"topic"`
+	// HasToken is false after the token was cleared, until the device sends a new one (a TokenUpdate).
+	HasToken bool `json:"has_token"`
+	// Token is the start of the token, in hex.
+	Token string `json:"token,omitempty"`
+	// Stale is true when APNs refused the last push as 410 Unregistered or BadDeviceToken; Failure says when and why.
+	Stale   bool         `json:"stale"`
+	Failure *PushFailure `json:"failure,omitempty"`
+	// ClearedAt is when an administrator cleared the token.
+	ClearedAt time.Time `json:"cleared_at,omitempty"`
+}
+
+// PushTokens is what the push-token API needs from a storage.
+type PushTokens interface {
+	// GetPushToken returns the token state of an enrollment; nil when there is no such enrollment.
+	GetPushToken(ctx context.Context, id string) (*PushToken, error)
+	// ClearPushToken forgets the enrollment's push token and push magic, so nothing is sent to APNs for it until the device sends a TokenUpdate. It reports whether the enrollment exists.
+	ClearPushToken(ctx context.Context, id string) (bool, error)
+}
+
+// PushRecorder keeps the outcome of pushes, so a token APNs refuses can be found and cleared.
+type PushRecorder interface {
+	// RecordPushOutcomes stores the refusals (by enrollment ID) and clears the earlier refusal of the enrollments whose push was accepted.
+	RecordPushOutcomes(ctx context.Context, failed map[string]PushFailure, accepted []string) error
 }

@@ -47,7 +47,7 @@ Every option is a flag or an environment variable.
 | `FLEETCORE_API_KEY` | `-api-key` | management API key (basic auth; the password is the key, the user name is ignored) |
 | `FLEETCORE_API_KEYS` | `-api-keys` | further keys as `name:key,name:key`; calls are logged and audited under the name |
 | `FLEETCORE_ENROLL_SECRET`, `FLEETCORE_ENROLL_AUTH_URL`, `FLEETCORE_ENROLL_OPEN` | `-enroll-secret`, `-enroll-auth-url`, `-enroll-open` | who may download the enrollment profile; closed if none is set |
-| `FLEETCORE_SEPARATE_CHECKIN`, `FLEETCORE_SCEP_VALIDITY_DAYS`, `FLEETCORE_CHALLENGE_TTL`, `FLEETCORE_SCEP_RATE_LIMIT` | `-separate-checkin`, `-scep-validity-days`, `-challenge-ttl`, `-scep-rate-limit` | check-in at `/checkin`; identity certificate lifetime (365); SCEP challenge lifetime (24h); SCEP requests per client address per minute (600, `-1` flag for none) |
+| `FLEETCORE_SEPARATE_CHECKIN`, `FLEETCORE_SCEP_VALIDITY_DAYS`, `FLEETCORE_CHALLENGE_TTL`, `FLEETCORE_SCEP_RATE_LIMIT` | `-separate-checkin`, `-scep-validity-days`, `-challenge-ttl`, `-scep-rate-limit` | check-in at `/checkin`; identity certificate lifetime in days, 1 to 3650 (default 1825, five years; see [renewal](operations.md#renewing-device-identity-certificates)); SCEP challenge lifetime (24h); SCEP requests per client address per minute (600, `-1` flag for none) |
 | `FLEETCORE_WEBHOOK_URL`, `FLEETCORE_WEBHOOK_HMAC_KEY` | `-webhook-url`, `-webhook-hmac-key` | post every check-in and command report as a webhook event, stored first and retried until the receiver answers 200 (see [Webhook events](#webhook-events)) |
 | `FLEETCORE_NO_METRICS`, `FLEETCORE_METRICS_TOKEN` | `-metrics`, `-metrics-token` | `/metrics` (on by default) and the bearer token a scraper uses |
 | `FLEETCORE_RELAY_TYPES`, `FLEETCORE_EVENTS_ALLOW_PRIVATE` | `-relay-types`, `-events-allow-private` | event types the NATS and webhook sinks take; let subscriptions point at private addresses |
@@ -56,7 +56,7 @@ Every option is a flag or an environment variable.
 | `FLEETCORE_TENANT_KEYS` | `-tenant-keys` | this tenant's encryption keys |
 | `FLEETCORE_MASTER_KEY`, `FLEETCORE_MASTER_KEY_FILE` | `-master-key` | master keys (for a single-tenant server, or an operator) |
 | `FLEETCORE_ALLOW_UNSEALED` | `-allow-unsealed` | start with no key at all (development only): without one the server refuses to start, because secrets and the CA key would be stored unencrypted |
-| `FLEETCORE_COMMAND_RETENTION` | `-command-retention` | delete commands devices answered longer ago than this (for example `2160h`), with their results; at least 24h; empty keeps everything |
+| `FLEETCORE_COMMAND_RETENTION` | `-command-retention` | delete commands devices answered longer ago than this (for example `2160h`), with their results; at least 24h. **Default: off** (empty or `0` keeps everything for ever, and the server logs a notice at start) |
 | `FLEETCORE_TRUST_FORWARDED_FOR` | `-trust-forwarded-for` | count clients by the last `X-Forwarded-For` address in the per-address limits; behind a reverse proxy only |
 | `FLEETCORE_NO_FEEDS` | `-no-feeds` | do not contact Apple's schema, release and GDMF feeds |
 | `FLEETCORE_UA_REALM`, `FLEETCORE_UA_USERS`, `FLEETCORE_UA_VERIFY_URL`, `FLEETCORE_UA_VERIFY_SECRET`, `FLEETCORE_UA_REQUIRE_TOKEN` | `-ua-realm`, `-ua-users`, `-ua-verify-url`, `-ua-verify-secret`, `-ua-require-token` | the UserAuthenticate handshake |

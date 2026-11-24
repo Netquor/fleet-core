@@ -36,6 +36,7 @@ import (
 	"github.com/netquor/fleetcore/fleetcore/dep"
 	"github.com/netquor/fleetcore/fleetcore/enroll"
 	"github.com/netquor/fleetcore/fleetcore/enrolllink"
+	"github.com/netquor/fleetcore/fleetcore/identity"
 	"github.com/netquor/fleetcore/fleetcore/listing"
 	"github.com/netquor/fleetcore/fleetcore/metrics"
 	"github.com/netquor/fleetcore/fleetcore/osreleases"
@@ -102,7 +103,7 @@ type Config struct {
 	// CAPass encrypts the CA's private key at rest; empty stores it unencrypted (development only).
 	CAPass string
 	CA     pki.CAOptions
-	// SCEPValidityDays is how long a device identity certificate lives (default 365).
+	// SCEPValidityDays is how long a device identity certificate lives: 1 to 3650 days; 0 means DefaultSCEPValidityDays (1825, five years).
 	SCEPValidityDays int
 	// ChallengeTTL is how long a one-use SCEP challenge works (default 24 hours).
 	ChallengeTTL time.Duration
@@ -265,8 +266,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.CertSource == "" {
 		cfg.CertSource = CertFromTLS
 	}
+	if err := ValidateSCEPValidityDays(cfg.SCEPValidityDays); err != nil {
+		return nil, err
+	}
 	if cfg.SCEPValidityDays == 0 {
-		cfg.SCEPValidityDays = 365
+		cfg.SCEPValidityDays = DefaultSCEPValidityDays
 	}
 	if cfg.ProfileIdentifier == "" {
 		cfg.ProfileIdentifier = "mdm.enroll"
@@ -291,6 +295,12 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	crts, key, err := depot.CA([]byte(cfg.CAPass))
 	if err != nil {
 		return nil, fmt.Errorf("ca: %w", err)
+	}
+	if _, err := depot.BackfillFingerprints(ctx); err != nil {
+		return nil, fmt.Errorf("pki: %w", err)
+	}
+	if end := time.Now().AddDate(0, 0, cfg.SCEPValidityDays); end.After(caCert.NotAfter) {
+		cfg.Logger.Info("msg", "the device identity CA expires before a new identity certificate would: certificates stop working when the CA does, so rotate the CA before then", "ca_expires", caCert.NotAfter.UTC().Format(time.RFC3339), "validity_days", cfg.SCEPValidityDays)
 	}
 	challenges := depot.Challenges(cfg.ChallengeTTL)
 	signer := scepdepot.NewSigner(depot, scepdepot.WithCAPass(cfg.CAPass), scepdepot.WithAllowRenewalDays(0), scepdepot.WithValidityDays(cfg.SCEPValidityDays))
@@ -354,8 +364,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	ps := pushsvc.New(cfg.Storage, cfg.Storage, apns.NewFactory(popts...), logger.With("service", "push"))
 	var pusher push.Pusher = ps
+	if rec, ok := cfg.Storage.(listing.PushRecorder); ok {
+		pusher = recordingPusher{Pusher: ps, rec: rec, logger: logger.With("service", "push")}
+	}
 	if cfg.Metrics != nil {
-		pusher = cfg.Metrics.WrapPusher(ps)
+		pusher = cfg.Metrics.WrapPusher(pusher)
 	}
 
 	// ---- blueprints: desired state, kept true by a reconciler that learns of devices from check-ins ----
@@ -788,7 +801,8 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		var cl commands.Lister
 		if l, ok := cfg.Storage.(listing.Lister); ok {
 			cl = commandLister{l}
-			lh := adminAuth(http.StripPrefix("/v1", listingHandler(l)))
+			pt, _ := cfg.Storage.(listing.PushTokens)
+			lh := adminAuth(http.StripPrefix("/v1", listingHandler(l, pt)))
 			for _, p := range []string{"/v1/enrollments", "/v1/enrollments/", "/v1/queue", "/v1/queue/"} {
 				mux.Handle(p, lh)
 			}
@@ -801,7 +815,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		mux.Handle("/v1/commands/", adminAuth(ch))
 
 		// ---- blueprints, groups, devices, platform applicability, schemas, OS releases ----
-		bpAPI := &blueprints.API{Engine: engine, Applicability: profileRules, OSReleases: relFeed, SchemaRefresher: schemaFeed}
+		identities := identity.Directory{DB: cfg.PKIDB, Tenant: cfg.PKITenant}
+		bpAPI := &blueprints.API{Engine: engine, Applicability: profileRules, OSReleases: relFeed, SchemaRefresher: schemaFeed, Identities: identities}
+		mux.Handle("/v1/certificates/expiring", adminAuth(expiringCertificates(identities, bpStore.GetDevice)))
 		var bootstrap workflows.BootstrapReader
 		if b, ok := cfg.Storage.(workflows.BootstrapReader); ok {
 			bootstrap = b

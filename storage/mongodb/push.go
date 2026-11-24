@@ -36,6 +36,9 @@ func (s *MongoDBStorage) RetrievePushInfo(ctx context.Context, ids []string) (ma
 		if err := cur.Decode(&d); err != nil {
 			return nil, err
 		}
+		if d.Token == "" {
+			continue // the token was cleared (see ClearPushToken): there is nothing to push to until the device sends a new one
+		}
 		push := &mdm.Push{Topic: d.Topic, PushMagic: d.Magic}
 		if err := push.SetTokenString(d.Token); err != nil {
 			return nil, err

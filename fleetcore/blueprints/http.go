@@ -12,6 +12,7 @@ import (
 	"github.com/micromdm/plist"
 	"github.com/netquor/fleetcore/fleetcore/applicability"
 	"github.com/netquor/fleetcore/fleetcore/ddm"
+	"github.com/netquor/fleetcore/fleetcore/identity"
 	"github.com/netquor/fleetcore/fleetcore/osreleases"
 	"github.com/netquor/fleetcore/fleetcore/schemas"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -25,6 +26,45 @@ type API struct {
 	SchemaRefresher *schemas.Refresher
 	// ResolveApp finds the bundle identifier of an App Store app, for items that give only its number. Nil: the item must carry it.
 	ResolveApp func(ctx context.Context, adamID string) (bundleID string, err error)
+	// Identities finds when each device's identity certificate expires (see package identity). Nil: the device records carry no certificate.
+	Identities IdentityLookup
+}
+
+// IdentityLookup returns the current identity certificate of each device, by device ID; a device without one is left out.
+type IdentityLookup interface {
+	ForEnrollments(ctx context.Context, ids []string) (map[string]identity.Cert, error)
+}
+
+// DeviceView is a device as the API shows it: the record, and when its identity certificate expires (omitted when it is not known).
+type DeviceView struct {
+	Device
+	IdentityCertificate *identity.Cert `json:"identity_certificate,omitempty"`
+}
+
+// views attaches the identity certificates to a page of devices. A failed lookup shows the devices without them: the record is the answer, the certificate is a detail.
+func (a *API) views(ctx context.Context, ds []Device) []DeviceView {
+	out := make([]DeviceView, len(ds))
+	for i, d := range ds {
+		out[i].Device = d
+	}
+	if a.Identities == nil || len(ds) == 0 {
+		return out
+	}
+	ids := make([]string, len(ds))
+	for i, d := range ds {
+		ids[i] = d.ID
+	}
+	certs, err := a.Identities.ForEnrollments(ctx, ids)
+	if err != nil {
+		return out
+	}
+	for i := range out {
+		if c, ok := certs[out[i].ID]; ok {
+			c := c
+			out[i].IdentityCertificate = &c
+		}
+	}
+	return out
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -506,7 +546,7 @@ func (a *API) Handler() http.Handler {
 			ds = ds[:n]
 			next = ds[n-1].ID
 		}
-		writeJSON(w, 200, map[string]any{"devices": ds, "next": next})
+		writeJSON(w, 200, map[string]any{"devices": a.views(r.Context(), ds), "next": next})
 	})
 	mux.HandleFunc("POST /devices/query", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -538,7 +578,7 @@ func (a *API) Handler() http.Handler {
 			ds = ds[:n]
 			next = ds[n-1].ID
 		}
-		writeJSON(w, 200, map[string]any{"devices": ds, "next": next})
+		writeJSON(w, 200, map[string]any{"devices": a.views(r.Context(), ds), "next": next})
 	})
 	mux.HandleFunc("GET /devices/{id}", func(w http.ResponseWriter, r *http.Request) {
 		d, err := st.GetDevice(r.Context(), r.PathValue("id"))
@@ -547,7 +587,7 @@ func (a *API) Handler() http.Handler {
 			return
 		}
 		apps, _ := st.Applications(r.Context(), d.ID)
-		out := map[string]any{"device": d, "applications": apps}
+		out := map[string]any{"device": a.views(r.Context(), []Device{*d})[0], "applications": apps}
 		if e.Releases != nil {
 			if s, ok := e.Releases.Compare(d.Platform, d.OSVersion); ok {
 				out["os_status"] = s

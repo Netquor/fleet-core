@@ -122,7 +122,7 @@ func main() {
 		enrollOpen     = flag.Bool("enroll-open", envBool("FLEETCORE_ENROLL_OPEN"), "let anyone who can reach the server download the enrollment profile")
 		apiKeys        = flag.String("api-keys", env("FLEETCORE_API_KEYS", ""), "further management API keys as name:key,name:key (calls are logged under the name)")
 		sepCheckin     = flag.Bool("separate-checkin", envBool("FLEETCORE_SEPARATE_CHECKIN"), "serve check-ins at /checkin and commands at /mdm")
-		scepDays       = flag.Int("scep-validity-days", envInt("FLEETCORE_SCEP_VALIDITY_DAYS"), "days a device identity certificate lives (default 365)")
+		scepDays       = flag.Int("scep-validity-days", envInt("FLEETCORE_SCEP_VALIDITY_DAYS"), "days a device identity certificate lives, 1 to 3650 (default 1825, five years). Nothing renews a certificate by itself: see docs/operations.md")
 		challengeT     = flag.Duration("challenge-ttl", envDuration("FLEETCORE_CHALLENGE_TTL"), "how long a one-use SCEP challenge works (default 24h)")
 		webhookURL     = flag.String("webhook-url", env("FLEETCORE_WEBHOOK_URL", ""), "post every check-in and command report as a webhook event (stored and retried until this URL answers 200)")
 		webhookKey     = flag.String("webhook-hmac-key", env("FLEETCORE_WEBHOOK_HMAC_KEY", ""), "HMAC key that signs those events (X-Hmac-Signature)")
@@ -146,7 +146,7 @@ func main() {
 		masterFile     = flag.String("master-key-file", env("FLEETCORE_MASTER_KEY_FILE", ""), "file holding the master keys (same format); use instead of -master-key")
 		tenantKeys     = flag.String("tenant-keys", env("FLEETCORE_TENANT_KEYS", ""), "this tenant's own keys, <id>:<base64>, current first (from 'fleetcore tenant-key'): the server then never holds the master key")
 		rekey          = flag.Bool("rekey", false, "seal every stored secret with the current master key, print what changed and exit")
-		cmdRetention   = flag.Duration("command-retention", envDuration("FLEETCORE_COMMAND_RETENTION"), "delete commands that devices answered longer ago than this, with their results (at least 24h; 0 keeps everything, so the database grows without bound)")
+		cmdRetention   = flag.Duration("command-retention", envDuration("FLEETCORE_COMMAND_RETENTION"), "delete commands that devices answered longer ago than this, with their results (at least 24h; the default, 0, is off: everything is kept for ever and the database grows without bound)")
 		scepRate       = flag.Int("scep-rate-limit", envInt("FLEETCORE_SCEP_RATE_LIMIT"), "SCEP requests one client address may send a minute (default 600; -1 for no limit)")
 		trustXFF       = flag.Bool("trust-forwarded-for", envBool("FLEETCORE_TRUST_FORWARDED_FOR"), "count clients by the last X-Forwarded-For address (the one a reverse proxy in front appended) in the per-address limits; set it behind a proxy, never when clients reach the server directly")
 		allowUnsealed  = flag.Bool("allow-unsealed", envBool("FLEETCORE_ALLOW_UNSEALED"), "start with no master key, tenant keys or CA passphrase: secrets and the CA key are then stored unencrypted (development only)")
@@ -187,6 +187,12 @@ func main() {
 			fatal(logger, errors.New("no key to seal secrets with: set FLEETCORE_TENANT_KEYS (or FLEETCORE_MASTER_KEY, from 'fleetcore keygen'), or -allow-unsealed (FLEETCORE_ALLOW_UNSEALED=1) for development, where secrets and the CA key are stored unencrypted"))
 		}
 		logger.Info("msg", "no key: secrets and the CA key are stored unencrypted (-allow-unsealed). Never run like this with real devices")
+	}
+	if err := server.ValidateSCEPValidityDays(*scepDays); err != nil {
+		fatal(logger, fmt.Errorf("-scep-validity-days: %w", err))
+	}
+	if *cmdRetention == 0 {
+		logger.Info("msg", "command retention is off (FLEETCORE_COMMAND_RETENTION is unset): every command and every result a device sent is kept for ever and the database grows without bound; set it (for example 2160h) to delete answered commands after that time")
 	}
 	if *cmdRetention < 0 || (*cmdRetention > 0 && *cmdRetention < 24*time.Hour) {
 		fatal(logger, errors.New("-command-retention must be 0 (keep everything) or at least 24h"))

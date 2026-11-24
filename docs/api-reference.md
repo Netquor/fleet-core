@@ -56,7 +56,7 @@ All paths below are relative to the server's public base URL (`-url`, for exampl
 |---|---|---|---|
 | Management API | `/v1/...` (this file: `/v1/dep/...`) | operators, a control plane | `adminAuth`: API key and/or admin client certificate (below) |
 | MDM protocol | `/mdm`, `/checkin`, `/ddm/profile/`, `/ddm/asset/` | enrolled devices | the device identity certificate, carried per `CertSource` (below) |
-| Enrollment and public | `/enroll`, `/enroll/ade`, `/enroll/byod`, `/.well-known/com.apple.remotemanagement`, `/scep`, `/acme/...`, `/ca.pem`, `/healthz`, `/version` | people, devices not yet enrolled, monitors | per endpoint (none, Apple-signed request, OIDC bearer token, ACME JWS, SCEP challenge) |
+| Enrollment and public | `/enroll`, `/enroll/ade`, `/enroll/byod`, `/.well-known/com.apple.remotemanagement`, `/scep`, `/acme/...`, `/ca.pem`, `/healthz`, `/readyz`, `/version` | people, devices not yet enrolled, monitors | per endpoint (none, Apple-signed request, OIDC bearer token, ACME JWS, SCEP challenge) |
 
 ### Management API authentication
 
@@ -138,6 +138,16 @@ Device identity for each endpoint family:
 | Caller | load balancers, monitors |
 | Auth | none |
 | Response | `200`, body `ok` (plain text) |
+
+#### `GET /readyz`
+
+| | |
+|---|---|
+| Caller | load balancers, orchestrators (readiness probe) |
+| Auth | none |
+| Response | `200`, body `ready` when the server can reach its MongoDB primary (checked with a 3 second timeout); `503`, body `the database is not reachable` otherwise (the cause is in the server log) |
+
+`/healthz` says the process is up and never looks at the database; use it for liveness and `/readyz` for taking an instance out of rotation.
 
 #### `GET /version`
 
@@ -641,7 +651,7 @@ curl -u fleetcore:$API_KEY -X POST https://mdm.example.com/v1/dep/proxy/prod/dev
 
 | Item | Detail |
 |---|---|
-| Management API routes outside this file | `/v1/enrollments`, `/v1/queue`, `/v1/commands`, the push, enqueue, push certificate and escrow key unlock routes (`httpapi.HandleAPIv1`), `/v1/enrollment-links`, `/v1/webhook/status`, `/v1/blueprints`, `/v1/groups`, `/v1/devices`, `/v1/applicability`, `/v1/schemas`, `/v1/os-releases`, `/v1/ddm/`, `/v1/vpp/`; all share the authentication above. |
+| Management API routes outside this file | `/v1/enrollments`, `/v1/queue`, `/v1/commands`, the push, enqueue, push certificate and escrow key unlock routes (`httpapi.HandleAPIv1`), `/v1/enrollment-links`, `/v1/webhook/status`, `/v1/webhook/dead`, `/v1/webhook/dead/requeue`, `/v1/blueprints`, `/v1/groups`, `/v1/devices`, `/v1/applicability`, `/v1/schemas`, `/v1/os-releases`, `/v1/ddm/`, `/v1/vpp/`; all share the authentication above. |
 
 ## Blueprints, groups, devices and Apple definitions
 
@@ -846,7 +856,7 @@ curl -u fleetcore:$API_KEY "$API/devices/ENROLLMENT_ID"
 
 #### DELETE /v1/devices/{id}
 
-Removes a device and everything kept for it: its enrollments (device and user channels), the command queue and results, certificate associations, the inventory record (which takes it out of every static group and drops its tags), what blueprints applied, declarations with their status, workflow records and vault secrets (the vault's audit trail stays and notes the removal). `204` with no body, also when the device was not there, so it can be repeated. Audited under `X-Actor`.
+Removes a device and everything kept for it: its enrollments (device and user channels), the command queue and results, certificate associations (the identity certificates the device used are also revoked, so it cannot enroll or check in with them again; a device that enrolls anew gets a new certificate), the inventory record (which takes it out of every static group and drops its tags), what blueprints applied, declarations with their status, workflow records and vault secrets (the vault's audit trail stays and notes the removal). `204` with no body, also when the device was not there, so it can be repeated. Audited under `X-Actor`.
 
 ```sh
 curl -u fleetcore:$API_KEY -X DELETE $HOST/v1/devices/00008103-001234567890001E
@@ -2148,7 +2158,8 @@ The APNs topic comes from the stored certificate, not from configuration. A cert
 
 | Status | When |
 |---|---|
-| `400` | Unusable PEM: unrecognized PEM type, encrypted key, cert/key pair mismatch, cert unparseable, no topic |
+| `400` | Unusable PEM: unrecognized PEM type, encrypted key, cert/key pair mismatch, cert unparseable, no topic; a certificate that has expired or is not yet valid (a little leeway for clocks) |
+| `413` | Body over 1 MiB |
 | `500` | Body read or storage failure |
 
 `DELETE` removes the active certificate and key (or the one `topic` names) and answers `204`, whether or not there was one. Enrollment profile endpoints answer `503` while no certificate is stored.
@@ -2347,7 +2358,9 @@ The event log, its types and the subscription API are in [Events and subscriptio
 
 `-webhook-url` (`server.Config.WebhookURL`, with `-webhook-hmac-key`) makes the MDM service post every check-in and command report as a JSON envelope (`service/webhook`): `topic` (`mdm.Authenticate`, `mdm.TokenUpdate`, `mdm.CheckOut`, `mdm.UserAuthenticate`, `mdm.SetBootstrapToken`, `mdm.GetBootstrapToken`, `mdm.GetToken`, `mdm.DeclarativeManagement`, `mdm.Connect`), `event_id`, `created_at`, and `checkin_event` or `acknowledge_event` with `udid`, `enrollment_id`, `ids` (`id`, `parent_id`, `type`: the normalized enrollment ID, `UDID:GUID` for a user channel), `raw_payload` (base64 of the device's plist), `url_params` (the request URL's query, such as an invite token), `token_update_tally` on TokenUpdate, and `status` and `command_uuid` on command reports (`status` is `Idle` for a device with nothing to report). With a key, the body is signed in `X-Hmac-Signature` (base64 of HMAC-SHA256 of the body). Exact shapes: [fleet-integration.md](fleet-integration.md#webhook-events).
 
-Delivery is durable. Each event is written to a MongoDB outbox (collection `webhook_outbox`, sealed with the tenant's key, kept seven days) as soon as the request is handled, and one dispatcher per tenant (a lease in the database) posts them oldest first, one at a time. A `200` answer deletes the event; any other status or a failure to connect or answer within 15 seconds keeps it and tries again after 1 second, doubling to 2 minutes, and later events wait so order is kept. Delivery is at least once. `GET /v1/webhook/status` (management login) answers `{"url", "pending", "oldest_at", "head_attempts", "last_delivered_at", "last_error", "last_error_at"}`.
+Delivery is durable. Each event is written to a MongoDB outbox (collection `webhook_outbox`, sealed with the tenant's key, kept seven days) as soon as the request is handled, and one dispatcher per tenant (a lease in the database) posts them oldest first, one at a time. A `200` answer deletes the event; any other status or a failure to connect or answer within 15 seconds keeps it and tries again after 1 second, doubling to 2 minutes, and later events wait so order is kept. Delivery is at least once. `GET /v1/webhook/status` (management login) answers `{"url", "pending", "oldest_at", "head_attempts", "last_delivered_at", "last_error", "last_error_at", "dead", "oldest_dead_at"}`; stored errors never carry the receiver's path or query (webhook URLs often hold a token).
+
+A receiver that refuses the oldest event with a client error (4xx other than 408, 425 and 429, which are about timing) 20 times in a row has that event set aside as a dead letter, so the events behind it flow again; a server error, a timeout or no answer never sets one aside (an outage loses nothing, up to the seven days). `GET /v1/webhook/dead?limit=` lists the dead letters (`seq`, `created_at`, `dead_at`, `attempts`, `error`; never the body, which holds device data) and `POST /v1/webhook/dead/requeue` puts them all back at the end of the queue (`{"requeued": n}`). Dead letters are deleted after 30 days. `fleetcore_webhook_outbox_pending`, `fleetcore_webhook_outbox_oldest_age_seconds` and `fleetcore_webhook_dead_events` are the gauges; `deploy/fleetcore/prometheus-rules.yaml` alerts on them.
 
 ### UserAuthenticate bridge (`-ua-verify-url`)
 

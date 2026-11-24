@@ -185,3 +185,23 @@ func (s *Store) DeleteDevice(ctx context.Context, device, who string) (int, erro
 	}
 	return n, err
 }
+
+// resealer is what a repository offers to bring its stored secrets to the current key.
+type resealer interface {
+	ResealSecrets(ctx context.Context, fn func(kind, stored string) (string, bool, error)) (int, error)
+}
+
+// Rewrap seals every stored secret (every version) with the current key: values stored before sealing was on, and those under an older key. It reports how many versions it changed;
+// run it again after rotating the master key until it reports none. Removing the old key before that makes the secrets still under it unreadable.
+func (s *Store) Rewrap(ctx context.Context) (int, error) {
+	if s.Sealer == nil {
+		return 0, errors.New("no sealer configured")
+	}
+	r, ok := s.repo.(resealer)
+	if !ok {
+		return 0, errors.New("this repository cannot re-seal its secrets")
+	}
+	return r.ResealSecrets(ctx, func(kind, stored string) (string, bool, error) {
+		return seal.Reseal(s.Sealer, purpose(kind), stored)
+	})
+}

@@ -66,6 +66,8 @@ func defaultNewClient(cert *tls.Certificate) (*http.Client, error) {
 	if err != nil {
 		return client, fmt.Errorf("creating mTLS client: %w", err)
 	}
+	// ClientWithCert starts from a client with no timeout at all: a connection APNs stops answering would hold the push (and what waits on it) for good.
+	client.Timeout = 30 * time.Second
 	UseProxyFromEnvironment(client)
 	return client, ForceHTTP2(client)
 }

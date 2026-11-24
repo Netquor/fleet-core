@@ -39,7 +39,8 @@ func CheckinHandler(svc service.Checkin, logger log.Logger) http.HandlerFunc {
 		bodyBytes, err := mdmhttp.ReadAllAndReplaceBody(r)
 		if err != nil {
 			logger.Info("msg", "reading body", "err", err)
-			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			status := mdmhttp.ReadErrorStatus(err)
+			http.Error(w, http.StatusText(status), status)
 			return
 		}
 		respBytes, err := service.CheckinRequest(svc, RequestFromHTTP(r), bodyBytes)
@@ -72,7 +73,8 @@ func CommandAndReportResultsHandler(svc service.CommandAndReportResults, logger 
 		bodyBytes, err := mdmhttp.ReadAllAndReplaceBody(r)
 		if err != nil {
 			logger.Info("msg", "reading body", "err", err)
-			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			status := mdmhttp.ReadErrorStatus(err)
+			http.Error(w, http.StatusText(status), status)
 			return
 		}
 		respBytes, err := service.CommandAndReportResultsRequest(svc, RequestFromHTTP(r), bodyBytes)

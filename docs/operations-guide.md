@@ -1,6 +1,6 @@
 # Operations Guide
 
-How to run fleetcore and the endpoints for waking devices and queueing raw commands. Configuration (flags and environment variables) is in [fleetcore.md](fleetcore.md#configuration); every endpoint is in [api-reference.md](api-reference.md); what Fleet calls is in [fleet-integration.md](fleet-integration.md).
+How to run fleetcore and the endpoints for waking devices and queueing raw commands. Running it in production (checklist, rotation, backup, upgrade, monitoring, limits): [operations.md](operations.md). Configuration (flags and environment variables) is in [fleetcore.md](fleetcore.md#configuration); every endpoint is in [api-reference.md](api-reference.md); what Fleet calls is in [fleet-integration.md](fleet-integration.md).
 
 ## Enrollment IDs
 

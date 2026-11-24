@@ -160,6 +160,9 @@ func ParseTenantKeys(s string) []string {
 
 func (s *Sealer) isPlain() bool { return s == nil || s.plain }
 
+// IsPlain reports whether the sealer stores values as they are (the development one) instead of encrypting them.
+func (s *Sealer) IsPlain() bool { return s.isPlain() }
+
 func (s *Sealer) aead(i int) (cipher.AEAD, error) {
 	b, err := aes.NewCipher(s.keys[i].key)
 	if err != nil {

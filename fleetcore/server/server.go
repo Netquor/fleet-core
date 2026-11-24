@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	kitlog "github.com/go-kit/kit/log"
@@ -39,6 +41,7 @@ import (
 	"github.com/netquor/fleetcore/fleetcore/osreleases"
 	"github.com/netquor/fleetcore/fleetcore/outbox"
 	"github.com/netquor/fleetcore/fleetcore/pki"
+	"github.com/netquor/fleetcore/fleetcore/ratelimit"
 	"github.com/netquor/fleetcore/fleetcore/relay"
 	"github.com/netquor/fleetcore/fleetcore/schemas"
 	"github.com/netquor/fleetcore/fleetcore/seal"
@@ -65,6 +68,7 @@ import (
 	scepdepot "github.com/micromdm/scep/v2/depot"
 	scepserver "github.com/micromdm/scep/v2/server"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
 // CertSource is how the device's identity certificate reaches the MDM handlers.
@@ -150,6 +154,14 @@ type Config struct {
 	ACME *ACMEConfig
 	// MAIDDEPName is the DEP name whose key signs Managed Apple Account tokens; empty uses the only DEP name there is.
 	MAIDDEPName string
+	// CommandRetention, when positive, deletes commands whose device answered with a final status (Acknowledged, Error, CommandFormatError) longer ago than this, with their results; checked
+	// hourly. Zero keeps everything for ever, which means the command history and the results grow without bound. At least 24 hours.
+	CommandRetention time.Duration
+	// TrustForwardedFor makes the per-address limits (below) use the last address in X-Forwarded-For, which a reverse proxy in front appended, instead of the connection's address. Set it
+	// when such a proxy is in front (otherwise every client counts as the proxy), and never when clients can reach the server directly (they could name any address).
+	TrustForwardedFor bool
+	// SCEPRateLimit is how many SCEP requests one address may send a minute (default 600; -1 for no limit).
+	SCEPRateLimit int
 	// NoFeeds stops the server from reaching out to Apple (the device-management schemas on GitHub, the OS releases feed). The built-in snapshot is used.
 	NoFeeds bool
 
@@ -227,6 +239,10 @@ type Server struct {
 	ddmStore   *ddm.Store
 	releases   *osreleases.Refresher
 	schemaFeed *schemas.Refresher
+	vault      *vault.Store
+	vpp        *vpp.Store
+	workflows  *workflows.Service
+	evStore    *relay.Store
 	cfg        Config
 }
 
@@ -267,6 +283,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pki: %w", err)
 	}
+	depot.Sealer = cfg.Sealer
 	caCert, err := depot.EnsureCA(ctx, cfg.CAPass, cfg.CA)
 	if err != nil {
 		return nil, fmt.Errorf("ca: %w", err)
@@ -287,9 +304,14 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	pool := x509.NewCertPool()
 	pool.AddCert(caCert)
 	caPEM := cryptoutil.PEMCertificate(caCert.Raw)
-	verifier, err := certverify.NewPoolVerifier(caPEM, nil, x509.ExtKeyUsageClientAuth)
+	poolVerifier, err := certverify.NewPoolVerifier(caPEM, nil, x509.ExtKeyUsageClientAuth)
 	if err != nil {
 		return nil, err
+	}
+	// A device that was deleted must not get back in with the certificate it still holds.
+	var verifier httpmdm.CertVerifier = poolVerifier
+	if rev, ok := cfg.Storage.(certverify.Revocations); ok {
+		verifier = &certverify.RevocationVerifier{Next: poolVerifier, Revoked: rev, Hash: certauth.HashCert}
 	}
 
 	// ---- the MDM service ----
@@ -486,6 +508,26 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	mdmAuth.Handle("/ddm/asset/", download)
 
 	// ---- SCEP and enrollment ----
+	// SCEP needs no login (the one-use challenge inside the request is the proof), and each request costs a private key operation: one address may send SCEPRateLimit requests a minute
+	// (default 600, enough for an office of Macs behind one address enrolling together); -1 turns it off.
+	scepLimit := cfg.SCEPRateLimit
+	if scepLimit == 0 {
+		scepLimit = 600
+	}
+	if scepLimit > 0 {
+		perAddress := ratelimit.New(scepLimit, time.Minute)
+		inner := scepHandler
+		scepHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			key := ratelimit.ClientKey(r, cfg.TrustForwardedFor)
+			if wait, blocked := perAddress.Blocked(key); blocked {
+				w.Header().Set("Retry-After", strconv.Itoa(int(wait/time.Second)+1))
+				http.Error(w, "too many requests from this address: try again later", http.StatusTooManyRequests)
+				return
+			}
+			perAddress.Fail(key) // every request counts; the limiter only knows "failures"
+			inner.ServeHTTP(w, r)
+		})
+	}
 	mux.Handle(endpointSCEP, scepHandler)
 	prof := enroll.Options{
 		Organization: cfg.Organization, Identifier: cfg.ProfileIdentifier, ServerURL: cfg.BaseURL + endpointMDM, SCEPURL: cfg.BaseURL + endpointSCEP,
@@ -533,8 +575,19 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("enrollment links: %w", err)
 	}
 	type redeemedKey struct{}
+	// Guessing the enrollment code: an address with ten wrong codes in a minute is turned away for the rest of that minute, whatever it sends (devices that enroll with the right code are not
+	// counted, so an office of Macs behind one address is not slowed).
+	codeGuesses := ratelimit.New(10, time.Minute)
+	tooMany := func(w http.ResponseWriter, wait time.Duration) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait/time.Second)+1))
+		http.Error(w, "too many wrong enrollment codes from this address: try again later", http.StatusTooManyRequests)
+	}
 	withLink := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if wait, blocked := codeGuesses.Blocked(ratelimit.ClientKey(r, cfg.TrustForwardedFor)); blocked && cfg.EnrollAuthorize != nil {
+				tooMany(w, wait)
+				return
+			}
 			if code := r.URL.Query().Get("code"); code != "" {
 				l, err := links.Redeem(r.Context(), code)
 				if err != nil {
@@ -554,7 +607,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		if r.Context().Value(redeemedKey{}) != nil || cfg.EnrollAuthorize == nil {
 			return nil
 		}
-		return cfg.EnrollAuthorize(r)
+		err := cfg.EnrollAuthorize(r)
+		if err != nil {
+			codeGuesses.Fail(ratelimit.ClientKey(r, cfg.TrustForwardedFor))
+		}
+		return err
 	}
 	mux.Handle(endpointEnroll, withLink(enroll.Handler(prof, challenges, authorize)))
 	if cfg.BYOD != nil {
@@ -566,14 +623,35 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		w.Header().Set("Content-Type", "application/x-pem-file")
 		_, _ = w.Write(caPEM)
 	})
+	// /healthz says the process is up (for a liveness probe); /readyz says it can reach its database, so a load balancer takes an instance out of rotation when it cannot. Neither needs a login
+	// and neither says more than ok or not.
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if err := cfg.PKIDB.Client().Ping(ctx, readpref.Primary()); err != nil {
+			logger.Info("msg", "not ready: the database does not answer", "err", err)
+			http.Error(w, "the database is not reachable", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("ready"))
+	})
 	mux.HandleFunc("/version", nlhttp.NewJSONVersionHandler(cfg.Version))
 
 	// adminAuth guards the management API: a client certificate from the admin CA and/or the API key, and every call is logged with who made it.
+	// An address that sends 30 wrong logins in a minute is turned away for the rest of that minute, whatever it sends.
+	badLogins := ratelimit.New(30, time.Minute)
 	adminAuth := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			who := ""
+			addr := ratelimit.ClientKey(r, cfg.TrustForwardedFor)
+			if wait, blocked := badLogins.Blocked(addr); blocked {
+				w.Header().Set("Retry-After", strconv.Itoa(int(wait/time.Second)+1))
+				http.Error(w, "too many failed logins from this address: try again later", http.StatusTooManyRequests)
+				return
+			}
 			denied := func() {
+				badLogins.Fail(addr)
 				if cfg.Metrics != nil {
 					cfg.Metrics.AdminAuth(false, "none")
 				}
@@ -761,6 +839,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		mux.Handle("/v1/enrollment-links/", linksHandler)
 		if webhookOutbox != nil {
 			mux.Handle("/v1/webhook/status", adminAuth(webhookStatus(webhookOutbox, cfg.WebhookURL)))
+			deadHandler := adminAuth(webhookDead(webhookOutbox))
+			mux.Handle("/v1/webhook/dead", deadHandler)
+			mux.Handle("/v1/webhook/dead/requeue", deadHandler)
 		}
 		// ---- events: the log, the sinks, subscriptions ----
 		evStore, err = relay.NewStore(ctx, cfg.PKIDB, cfg.PKITenant, sealer)
@@ -787,7 +868,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		cfg.Metrics.Registry.MustRegister(&metrics.DB{Database: cfg.PKIDB, Tenant: cfg.PKITenant, Releases: catalog, Relay: evStore})
 		handler = cfg.Metrics.Middleware(handler)
 	}
-	return &Server{Webhook: webhookDispatcher, Relay: eventRelay, Dispatcher: eventDispatcher, Handler: handler, CAPool: pool, Depot: depot, DEP: depSvc, Blueprints: engine, sealer: sealer, bpStore: bpStore, ddmStore: ddmStore, releases: relFeed, schemaFeed: schemaFeed, cfg: cfg}, nil
+	return &Server{Webhook: webhookDispatcher, Relay: eventRelay, Dispatcher: eventDispatcher, Handler: handler, CAPool: pool, Depot: depot, DEP: depSvc, Blueprints: engine, sealer: sealer, bpStore: bpStore, ddmStore: ddmStore, releases: relFeed, schemaFeed: schemaFeed, vault: vaultStore, vpp: vppStore, workflows: wf, evStore: evStore, cfg: cfg}, nil
 }
 
 // TLSConfig for a listener that terminates TLS here: the given certificate (a public one devices trust), and a request for a client certificate, which is checked by the MDM handlers
@@ -811,14 +892,54 @@ func newTraceID(_ *http.Request) string {
 }
 
 // Run starts the background work (the blueprint reconciler, the DEP syncers, the feeds from Apple) and returns when ctx ends.
+//
+// It waits for everything it started to stop before it returns, so a process that shuts down on a signal does not close the database under a reconciler or a webhook delivery in the middle
+// of its work.
 func (s *Server) Run(ctx context.Context) error {
-	go s.Blueprints.Run(ctx)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	start := func(f func()) {
+		wg.Add(1)
+		go func() { defer wg.Done(); f() }()
+	}
+	start(func() { s.Blueprints.Run(ctx) })
 	if s.Webhook != nil {
-		go s.Webhook.Run(ctx)
+		start(func() { s.Webhook.Run(ctx) })
+	}
+	if p, ok := s.cfg.Storage.(interface {
+		PruneCommands(context.Context, time.Time) (int, int, error)
+	}); ok && s.cfg.CommandRetention > 0 {
+		start(func() {
+			prune := func() {
+				q, c, err := p.PruneCommands(ctx, time.Now().Add(-s.cfg.CommandRetention))
+				switch {
+				case err != nil && ctx.Err() == nil:
+					s.cfg.Logger.Info("msg", "pruning old commands failed", "err", err, "queue_entries", q, "commands", c)
+				case q+c > 0:
+					s.cfg.Logger.Info("msg", "pruned old commands", "queue_entries", q, "commands", c, "older_than", s.cfg.CommandRetention.String())
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Minute): // not in the first minute: the start-up work comes first
+			}
+			prune()
+			t := time.NewTicker(time.Hour)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					prune()
+				}
+			}
+		})
 	}
 	if !s.cfg.NoFeeds {
-		go s.releases.Run(ctx, time.Hour)
-		go s.schemaFeed.Run(ctx, 24*time.Hour)
+		start(func() { s.releases.Run(ctx, time.Hour) })
+		start(func() { s.schemaFeed.Run(ctx, 24*time.Hour) })
 	}
 	if s.DEP == nil {
 		<-ctx.Done()
@@ -879,9 +1000,28 @@ func (s *Server) Rekey(ctx context.Context) (map[string]int, error) {
 	if out["declarations"], err = s.ddmStore.Rewrap(ctx); err != nil {
 		return out, fmt.Errorf("declarations: %w", err)
 	}
+	if changed, err := s.Depot.Reseal(ctx, s.cfg.CAPass); err != nil {
+		return out, fmt.Errorf("the CA key: %w", err)
+	} else if changed {
+		out["ca key"] = 1
+	}
 	if s.DEP != nil {
 		if out["dep"], err = s.DEP.Store.Rewrap(ctx); err != nil {
 			return out, fmt.Errorf("dep: %w", err)
+		}
+	}
+	if out["vault"], err = s.vault.Rewrap(ctx); err != nil {
+		return out, fmt.Errorf("vault: %w", err)
+	}
+	if out["vpp"], err = s.vpp.Rewrap(ctx); err != nil {
+		return out, fmt.Errorf("vpp tokens: %w", err)
+	}
+	if out["workflows"], err = s.workflows.Rewrap(ctx); err != nil {
+		return out, fmt.Errorf("workflows: %w", err)
+	}
+	if s.evStore != nil {
+		if out["subscriptions"], err = s.evStore.Rewrap(ctx); err != nil {
+			return out, fmt.Errorf("event subscriptions: %w", err)
 		}
 	}
 	if r, ok := s.cfg.Storage.(interface {

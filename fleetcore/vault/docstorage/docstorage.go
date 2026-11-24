@@ -290,3 +290,46 @@ func (b secretBody) record() (vault.SecretRecord, error) {
 	}
 	return vault.SecretRecord{Device: b.Device, Kind: b.Kind, Version: b.Version, Sealed: b.Value, CreatedAt: at.UTC(), CreatedBy: b.CreatedBy}, nil
 }
+
+// ResealSecrets passes every stored secret version's value to fn, with its kind, and stores the value fn returns when it reports a change. A version that another writer changed in the
+// meantime is left for the next run. It returns how many versions it changed.
+func (r *Repo) ResealSecrets(ctx context.Context, fn func(kind, stored string) (string, bool, error)) (int, error) {
+	n := 0
+	var after docstore.Cursor
+	for {
+		page, err := r.secrets.Find(ctx, docstore.Query{Limit: docstore.MaxLimit, After: after})
+		if err != nil {
+			return n, err
+		}
+		for _, d := range page.Docs {
+			b, err := decodeSecret(d)
+			if err != nil {
+				return n, err
+			}
+			out, changed, err := fn(b.Kind, b.Value)
+			if err != nil {
+				return n, fmt.Errorf("vault secret %s: %w", d.ID, err)
+			}
+			if !changed {
+				continue
+			}
+			b.Value = out
+			body, err := json.Marshal(b)
+			if err != nil {
+				return n, err
+			}
+			rev := d.Rev
+			if _, err := r.secrets.Put(ctx, d.ID, body, &rev); err != nil {
+				if errors.Is(err, docstore.ErrConflict) {
+					continue
+				}
+				return n, err
+			}
+			n++
+		}
+		if page.Next == "" {
+			return n, nil
+		}
+		after = page.Next
+	}
+}

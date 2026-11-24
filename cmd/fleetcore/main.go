@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,11 +34,56 @@ import (
 
 var version = "dev"
 
+// minSecretLen is the shortest management key or token the server accepts: 16 characters, as for the named keys.
+const minSecretLen = 16
+
 func env(name, def string) string {
 	if v := os.Getenv(name); v != "" {
 		return v
 	}
 	return def
+}
+
+// envBool reads a switch: 1, true, yes or on turn it on; unset, empty, 0, false, no or off leave it off. Anything else stops the start, because a typo that silently turned on an open
+// enrollment (or turned off metrics) is worse than a refusal. (Earlier versions treated any non-empty value as on, so FLEETCORE_ENROLL_OPEN=false opened enrollment.)
+func envBool(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "", "0", "false", "no", "off":
+		return false
+	case "1", "true", "yes", "on":
+		return true
+	}
+	fmt.Fprintf(os.Stderr, "fleetcore: %s must be 1, true, yes, on, 0, false, no, off or empty, not %q\n", name, os.Getenv(name))
+	os.Exit(2)
+	return false
+}
+
+// envInt reads a non-negative number; an unset variable is 0 (the default); a value that is no number stops the start.
+func envInt(name string) int {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		fmt.Fprintf(os.Stderr, "fleetcore: %s must be a whole number of zero or more, not %q\n", name, v)
+		os.Exit(2)
+	}
+	return n
+}
+
+// envDuration reads a non-negative duration such as 24h; an unset variable is 0 (the default); a value that is no duration stops the start.
+func envDuration(name string) time.Duration {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		fmt.Fprintf(os.Stderr, "fleetcore: %s must be a duration such as 24h, not %q\n", name, v)
+		os.Exit(2)
+	}
+	return d
 }
 
 func main() {
@@ -61,28 +107,28 @@ func main() {
 		uaUsers        = flag.String("ua-users", env("FLEETCORE_UA_USERS", ""), "file of user:realm:ha1 lines (see: fleetcore ua-hash) the people are checked against")
 		uaVerify       = flag.String("ua-verify-url", env("FLEETCORE_UA_VERIFY_URL", ""), "bridge to your directory that checks a digest it holds the password for")
 		uaSecret       = flag.String("ua-verify-secret", env("FLEETCORE_UA_VERIFY_SECRET", ""), "bearer secret for the bridge")
-		uaRequire      = flag.Bool("ua-require-token", os.Getenv("FLEETCORE_UA_REQUIRE_TOKEN") != "", "refuse user-channel requests from a user who has not completed the handshake")
+		uaRequire      = flag.Bool("ua-require-token", envBool("FLEETCORE_UA_REQUIRE_TOKEN"), "refuse user-channel requests from a user who has not completed the handshake")
 		relayNATS      = flag.String("relay-nats", env("FLEETCORE_RELAY_NATS", ""), "NATS URL to publish events to (enrollments, commands, application state, blueprints, DEP assignments)")
 		relayPfx       = flag.String("relay-nats-prefix", env("FLEETCORE_RELAY_NATS_PREFIX", "fleetcore.events"), "subject prefix of the events: <prefix>.<type>.<key>")
-		relayJS        = flag.Bool("relay-jetstream", os.Getenv("FLEETCORE_RELAY_JETSTREAM") != "", "publish through JetStream with an acknowledgement (the stream must exist)")
+		relayJS        = flag.Bool("relay-jetstream", envBool("FLEETCORE_RELAY_JETSTREAM"), "publish through JetStream with an acknowledgement (the stream must exist)")
 		relayHook      = flag.String("relay-webhook", env("FLEETCORE_RELAY_WEBHOOK", ""), "URL to post events to, signed with -relay-webhook-secret")
-		metricsOn      = flag.Bool("metrics", os.Getenv("FLEETCORE_NO_METRICS") == "", "serve Prometheus metrics at /metrics (login: the management API key or certificate, or -metrics-token)")
+		metricsOn      = flag.Bool("metrics", !envBool("FLEETCORE_NO_METRICS"), "serve Prometheus metrics at /metrics (login: the management API key or certificate, or -metrics-token)")
 		metricsToken   = flag.String("metrics-token", env("FLEETCORE_METRICS_TOKEN", ""), "bearer token a Prometheus scraper uses at /metrics")
 		relayTypesFlag = flag.String("relay-types", env("FLEETCORE_RELAY_TYPES", ""), "event types (comma separated, e.g. command.*,device.*) the NATS and webhook sinks take; empty is all")
-		eventsPrivate  = flag.Bool("events-allow-private", os.Getenv("FLEETCORE_EVENTS_ALLOW_PRIVATE") != "", "let event subscriptions point at private and loopback addresses")
+		eventsPrivate  = flag.Bool("events-allow-private", envBool("FLEETCORE_EVENTS_ALLOW_PRIVATE"), "let event subscriptions point at private and loopback addresses")
 		relaySec       = flag.String("relay-webhook-secret", env("FLEETCORE_RELAY_WEBHOOK_SECRET", ""), "HMAC secret that signs the webhook body")
 		enrollSec      = flag.String("enroll-secret", env("FLEETCORE_ENROLL_SECRET", ""), "code required to download the enrollment profile (?code=, bearer token or basic-auth password)")
 		enrollURL      = flag.String("enroll-auth-url", env("FLEETCORE_ENROLL_AUTH_URL", ""), "forward-auth URL: a 2xx answer to the profile request's headers lets it through")
-		enrollOpen     = flag.Bool("enroll-open", os.Getenv("FLEETCORE_ENROLL_OPEN") != "", "let anyone who can reach the server download the enrollment profile")
+		enrollOpen     = flag.Bool("enroll-open", envBool("FLEETCORE_ENROLL_OPEN"), "let anyone who can reach the server download the enrollment profile")
 		apiKeys        = flag.String("api-keys", env("FLEETCORE_API_KEYS", ""), "further management API keys as name:key,name:key (calls are logged under the name)")
-		sepCheckin     = flag.Bool("separate-checkin", os.Getenv("FLEETCORE_SEPARATE_CHECKIN") != "", "serve check-ins at /checkin and commands at /mdm")
-		scepDays       = flag.Int("scep-validity-days", func() int { n, _ := strconv.Atoi(env("FLEETCORE_SCEP_VALIDITY_DAYS", "0")); return n }(), "days a device identity certificate lives (default 365)")
-		challengeT     = flag.Duration("challenge-ttl", func() time.Duration { d, _ := time.ParseDuration(env("FLEETCORE_CHALLENGE_TTL", "0")); return d }(), "how long a one-use SCEP challenge works (default 24h)")
+		sepCheckin     = flag.Bool("separate-checkin", envBool("FLEETCORE_SEPARATE_CHECKIN"), "serve check-ins at /checkin and commands at /mdm")
+		scepDays       = flag.Int("scep-validity-days", envInt("FLEETCORE_SCEP_VALIDITY_DAYS"), "days a device identity certificate lives (default 365)")
+		challengeT     = flag.Duration("challenge-ttl", envDuration("FLEETCORE_CHALLENGE_TTL"), "how long a one-use SCEP challenge works (default 24h)")
 		webhookURL     = flag.String("webhook-url", env("FLEETCORE_WEBHOOK_URL", ""), "post every check-in and command report as a webhook event (stored and retried until this URL answers 200)")
 		webhookKey     = flag.String("webhook-hmac-key", env("FLEETCORE_WEBHOOK_HMAC_KEY", ""), "HMAC key that signs those events (X-Hmac-Signature)")
-		acmeOn         = flag.Bool("acme", os.Getenv("FLEETCORE_ACME") != "", "serve ACME with Apple device attestation at /acme (hardware-bound device identities)")
-		acmeEnroll     = flag.Bool("acme-for-enrollment", os.Getenv("FLEETCORE_ACME_FOR_ENROLLMENT") != "", "enrollment profiles ask for the identity by ACME instead of SCEP (iOS 16, macOS 13.1 or later)")
-		acmeOpen       = flag.Bool("acme-allow-unassigned", os.Getenv("FLEETCORE_ACME_ALLOW_UNASSIGNED") != "", "any genuine Apple device may get a certificate, not only those assigned by Apple Business Manager")
+		acmeOn         = flag.Bool("acme", envBool("FLEETCORE_ACME"), "serve ACME with Apple device attestation at /acme (hardware-bound device identities)")
+		acmeEnroll     = flag.Bool("acme-for-enrollment", envBool("FLEETCORE_ACME_FOR_ENROLLMENT"), "enrollment profiles ask for the identity by ACME instead of SCEP (iOS 16, macOS 13.1 or later)")
+		acmeOpen       = flag.Bool("acme-allow-unassigned", envBool("FLEETCORE_ACME_ALLOW_UNASSIGNED"), "any genuine Apple device may get a certificate, not only those assigned by Apple Business Manager")
 		mongoCA        = flag.String("mongo-ca", env("FLEETCORE_MONGO_CA", ""), "CA certificate that signed the MongoDB servers' certificates")
 		storeKind      = flag.String("store", env("FLEETCORE_STORE", "mongo"), "database that holds the features stored through the document port (today: the vault): mongo or postgres. Everything else stays on MongoDB")
 		pgURL          = flag.String("pg-url", env("FLEETCORE_PG_URL", ""), "PostgreSQL connection URL, when -store=postgres")
@@ -100,7 +146,11 @@ func main() {
 		masterFile     = flag.String("master-key-file", env("FLEETCORE_MASTER_KEY_FILE", ""), "file holding the master keys (same format); use instead of -master-key")
 		tenantKeys     = flag.String("tenant-keys", env("FLEETCORE_TENANT_KEYS", ""), "this tenant's own keys, <id>:<base64>, current first (from 'fleetcore tenant-key'): the server then never holds the master key")
 		rekey          = flag.Bool("rekey", false, "seal every stored secret with the current master key, print what changed and exit")
-		noFeeds        = flag.Bool("no-feeds", os.Getenv("FLEETCORE_NO_FEEDS") != "", "do not contact Apple's feeds (device-management schemas on GitHub, OS releases); use the built-in snapshot")
+		cmdRetention   = flag.Duration("command-retention", envDuration("FLEETCORE_COMMAND_RETENTION"), "delete commands that devices answered longer ago than this, with their results (at least 24h; 0 keeps everything, so the database grows without bound)")
+		scepRate       = flag.Int("scep-rate-limit", envInt("FLEETCORE_SCEP_RATE_LIMIT"), "SCEP requests one client address may send a minute (default 600; -1 for no limit)")
+		trustXFF       = flag.Bool("trust-forwarded-for", envBool("FLEETCORE_TRUST_FORWARDED_FOR"), "count clients by the last X-Forwarded-For address (the one a reverse proxy in front appended) in the per-address limits; set it behind a proxy, never when clients reach the server directly")
+		allowUnsealed  = flag.Bool("allow-unsealed", envBool("FLEETCORE_ALLOW_UNSEALED"), "start with no master key, tenant keys or CA passphrase: secrets and the CA key are then stored unencrypted (development only)")
+		noFeeds        = flag.Bool("no-feeds", envBool("FLEETCORE_NO_FEEDS"), "do not contact Apple's feeds (device-management schemas on GitHub, OS releases); use the built-in snapshot")
 		debug          = flag.Bool("debug", false, "log more")
 		showVer        = flag.Bool("version", false, "print the version and exit")
 	)
@@ -133,7 +183,25 @@ func main() {
 		fatal(logger, err)
 	}
 	if sealer == nil {
-		logger.Info("msg", "no key: secrets are stored unencrypted. Set FLEETCORE_TENANT_KEYS (or FLEETCORE_MASTER_KEY) outside development")
+		if !*allowUnsealed {
+			fatal(logger, errors.New("no key to seal secrets with: set FLEETCORE_TENANT_KEYS (or FLEETCORE_MASTER_KEY, from 'fleetcore keygen'), or -allow-unsealed (FLEETCORE_ALLOW_UNSEALED=1) for development, where secrets and the CA key are stored unencrypted"))
+		}
+		logger.Info("msg", "no key: secrets and the CA key are stored unencrypted (-allow-unsealed). Never run like this with real devices")
+	}
+	if *cmdRetention < 0 || (*cmdRetention > 0 && *cmdRetention < 24*time.Hour) {
+		fatal(logger, errors.New("-command-retention must be 0 (keep everything) or at least 24h"))
+	}
+	if *apiKey != "" && len(*apiKey) < minSecretLen {
+		fatal(logger, fmt.Errorf("-api-key must be at least %d characters (use: fleetcore keygen, or openssl rand -hex 24)", minSecretLen))
+	}
+	if *metricsToken != "" && len(*metricsToken) < minSecretLen {
+		fatal(logger, fmt.Errorf("-metrics-token must be at least %d characters", minSecretLen))
+	}
+	if *enrollSec != "" && len(*enrollSec) < minSecretLen {
+		logger.Info("msg", "-enroll-secret is shorter than the length that withstands guessing; use at least "+strconv.Itoa(minSecretLen)+" random characters", "length", len(*enrollSec))
+	}
+	if !strings.HasPrefix(*base, "https://") {
+		logger.Info("msg", "-url is not https: the enrollment profile sends devices to this address, and the management and device traffic carries secrets; set FLEETCORE_URL to the public https address (TLS may end at a proxy in front)", "url", *base)
 	}
 	clientOpts := options.Client().ApplyURI(*uri)
 	if *mongoCert != "" {
@@ -244,15 +312,17 @@ func main() {
 	srv, err := server.New(ctx, server.Config{
 		BaseURL: *base, Organization: *org, Storage: store, PKIDB: mc.Database(*dbName), PKITenant: *tenant, Docs: docs,
 		CAPass: *caPass, CertSource: server.CertSource(*source), CertHeader: *header, APIKey: *apiKey, Logger: logger, Debug: *debug, Version: version, NoFeeds: *noFeeds, Sealer: sealer, AdminCA: adminPool, BYOD: byodCfg, MAIDDEPName: *maidDEP, ACME: acmeCfg, UserAuth: uaCfg,
-		APIKeys: namedKeys, Metrics: metricSet, MetricsToken: *metricsToken, RelaySinks: relaySinks, EventsAllowPrivate: *eventsPrivate, EnrollAuthorize: enrollAuthorizer(*enrollSec, *enrollURL, *enrollOpen), SeparateCheckin: *sepCheckin, SCEPValidityDays: *scepDays, ChallengeTTL: *challengeT, WebhookURL: *webhookURL, WebhookHMACKey: *webhookKey,
+		APIKeys: namedKeys, Metrics: metricSet, MetricsToken: *metricsToken, RelaySinks: relaySinks, EventsAllowPrivate: *eventsPrivate, EnrollAuthorize: enrollAuthorizer(*enrollSec, *enrollURL, *enrollOpen), SeparateCheckin: *sepCheckin, TrustForwardedFor: *trustXFF, SCEPRateLimit: *scepRate, CommandRetention: *cmdRetention, SCEPValidityDays: *scepDays, ChallengeTTL: *challengeT, WebhookURL: *webhookURL, WebhookHMACKey: *webhookKey,
 	})
 	if err != nil {
 		fatal(logger, err)
 	}
 
+	var workers sync.WaitGroup // the event relay and its dispatcher; Run (below) waits for its own
 	if srv.Relay != nil && !*rekey {
-		go func() { _ = srv.Relay.Run(ctx) }()
-		go srv.Dispatcher.Run(ctx)
+		workers.Add(2)
+		go func() { defer workers.Done(); _ = srv.Relay.Run(ctx) }()
+		go func() { defer workers.Done(); srv.Dispatcher.Run(ctx) }()
 	}
 	if *rekey {
 		res, err := srv.Rekey(ctx)
@@ -264,12 +334,17 @@ func main() {
 		}
 		return
 	}
+	background := make(chan struct{})
 	go func() {
+		defer close(background)
 		if err := srv.Run(ctx); err != nil {
 			logger.Info("msg", "background work stopped", "err", err)
 		}
+		workers.Wait()
 	}()
-	hs := &http.Server{Addr: *listen, Handler: srv.Handler, ReadHeaderTimeout: 15 * time.Second}
+	// Timeouts bound what one slow or silent client can hold: the headers, the whole request body (the largest are uploads of blueprints and assets), and an idle kept-alive connection.
+	// There is no write timeout because the event stream (GET /v1/events/stream) is a long response.
+	hs := &http.Server{Addr: *listen, Handler: srv.Handler, ReadHeaderTimeout: 15 * time.Second, ReadTimeout: 5 * time.Minute, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
 	var serve func() error
 	switch {
 	case *acme != "":
@@ -279,7 +354,13 @@ func main() {
 			cfg.ClientAuth = tls.RequestClientCert
 		}
 		hs.Addr, hs.TLSConfig = ":443", cfg
-		go http.ListenAndServe(":80", m.HTTPHandler(nil))
+		redirect := &http.Server{Addr: ":80", Handler: m.HTTPHandler(nil), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10}
+		go func() {
+			if err := redirect.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Info("msg", "port 80 listener stopped", "err", err)
+			}
+		}()
+		defer redirect.Close()
 		serve = func() error { return hs.ListenAndServeTLS("", "") }
 	case *tlsCert != "" && *tlsKey != "":
 		cfg, err := srv.TLSConfig(*tlsCert, *tlsKey)
@@ -294,16 +375,31 @@ func main() {
 		}
 		serve = hs.ListenAndServe
 	}
+	// On SIGTERM or SIGINT: stop taking requests, let the ones in flight finish (up to 25 seconds), then let the background work (the reconciler, the webhook outbox, the syncers) stop and
+	// return, so the deferred disconnects run after the work is done. serve returns the moment Shutdown is called; the process must wait for Shutdown, not exit with it.
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		<-ctx.Done()
-		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		logger.Info("msg", "shutting down: finishing requests in flight")
+		c, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
-		hs.Shutdown(c)
+		if err := hs.Shutdown(c); err != nil {
+			logger.Info("msg", "shutdown did not finish in time; closing connections", "err", err)
+			_ = hs.Close()
+		}
+		select {
+		case <-background:
+		case <-time.After(10 * time.Second):
+			logger.Info("msg", "background work did not stop within 10 seconds")
+		}
 	}()
 	logger.Info("msg", "fleetcore listening", "addr", hs.Addr, "url", *base, "version", version, "cert_source", strings.ToLower(*source))
 	if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fatal(logger, err)
 	}
+	<-drained
+	logger.Info("msg", "stopped")
 }
 
 func fatal(l interface{ Info(...interface{}) }, err error) {

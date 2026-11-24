@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"hash"
 	"net/http"
 	"time"
@@ -138,9 +137,23 @@ func Post(ctx context.Context, doer Doer, url string, body []byte) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("unexpected HTTP status: %s", resp.Status)
+		return &StatusError{Code: resp.StatusCode, Status: resp.Status}
 	}
 	return nil
+}
+
+// StatusError is a receiver's answer that is not a 2xx.
+type StatusError struct {
+	Code   int
+	Status string
+}
+
+func (e *StatusError) Error() string { return "unexpected HTTP status: " + e.Status }
+
+// Permanent reports whether the same event would be refused again: the receiver answered with a client error that is not about timing (408 request timeout, 425 too early, 429 too many).
+// A server error or no answer at all is not permanent: the receiver may be down.
+func (e *StatusError) Permanent() bool {
+	return e.Code >= 400 && e.Code < 500 && e.Code != http.StatusRequestTimeout && e.Code != http.StatusTooEarly && e.Code != http.StatusTooManyRequests
 }
 
 // New initializes a new [Webhook] sending events to url.

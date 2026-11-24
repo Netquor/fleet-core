@@ -66,15 +66,49 @@ func newError(body io.Reader, statusCode int) error {
 	return fmt.Errorf("push HTTP status: %d: %w", statusCode, err)
 }
 
-// do performs the HTTP push request
+// retries is how many more times a push is tried after a failure that may pass: APNs closed the connection with a GOAWAY, asked to slow down (429), or answered with a server error (500,
+// 503). A device token APNs refuses (BadDeviceToken, Unregistered 410) or a certificate it refuses (403) is not retried: the answer would be the same. Neither is a push that could not connect
+// at all: APNs is unreachable, and waiting here would hold up whatever sends the next push (the reconciler pushes one device at a time).
+const retries = 2
+
+// retryWait is the wait before retry number n (1 is the first retry): 200 ms, then 800 ms.
+func retryWait(n int) time.Duration { return time.Duration(200*n*n) * time.Millisecond }
+
+// transient reports whether a response may be different a moment later.
+func transient(r *push.Response, status int) bool {
+	if r.Err == nil {
+		return false
+	}
+	return status == statusGoAway || status == http.StatusTooManyRequests || status == http.StatusInternalServerError || status == http.StatusServiceUnavailable
+}
+
+// statusGoAway stands for "APNs closed the connection" where there is no HTTP status.
+const statusGoAway = -2
+
+// do performs the HTTP push request, trying again (briefly, in step with ctx) when the failure may pass.
 func (p *Provider) do(ctx context.Context, pushInfo *mdm.Push) *push.Response {
+	for attempt := 0; ; attempt++ {
+		resp, status := p.doOnce(ctx, pushInfo)
+		if attempt >= retries || !transient(resp, status) {
+			return resp
+		}
+		select {
+		case <-ctx.Done():
+			return resp
+		case <-time.After(retryWait(attempt + 1)):
+		}
+	}
+}
+
+// doOnce makes one request and returns the response and APNs's HTTP status (0 when there was none: the connection failed; statusGoAway when APNs closed it).
+func (p *Provider) doOnce(ctx context.Context, pushInfo *mdm.Push) (*push.Response, int) {
 	jsonPayload := []byte(`{"mdm":"` + pushInfo.PushMagic + `"}`)
 
 	url := p.baseURL + "/3/device/" + pushInfo.Token.String()
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(jsonPayload))
 
 	if err != nil {
-		return &push.Response{Err: err}
+		return &push.Response{Err: err}, -1
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -86,17 +120,17 @@ func (p *Provider) do(ctx context.Context, pushInfo *mdm.Push) *push.Response {
 	var goAwayErr http2.GoAwayError
 	if errors.As(err, &goAwayErr) {
 		body := strings.NewReader(goAwayErr.DebugData)
-		return &push.Response{Err: newError(body, int(goAwayErr.ErrCode))} // resp.StatusCode is not available so we use the err code from the GoAwayError
+		return &push.Response{Err: newError(body, int(goAwayErr.ErrCode))}, statusGoAway // resp.StatusCode is not available so we use the err code from the GoAwayError
 	} else if err != nil {
-		return &push.Response{Err: err}
+		return &push.Response{Err: err}, 0
 	}
 
 	defer r.Body.Close()
 	response := &push.Response{Id: r.Header.Get("apns-id")}
 	if r.StatusCode != http.StatusOK {
-		response.Err = newError(r.Body, r.StatusCode)
+		response.Err = newError(io.LimitReader(r.Body, 1<<16), r.StatusCode)
 	}
-	return response
+	return response, r.StatusCode
 }
 
 // pushSerial performs APNs pushes serially.

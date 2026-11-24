@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -447,4 +448,42 @@ func (e ErrInvalid) Error() string { return string(e) }
 func (s *Service) DeleteDevice(ctx context.Context, device string) error {
 	_, err := s.db.Collection("wf_commands").DeleteMany(ctx, s.scope(bson.D{{Key: "device", Value: device}}))
 	return err
+}
+
+// Rewrap seals every stored extra with the current key: values written before sealing was on, and those under an older key. It returns how many documents it changed; run it again after
+// rotating the master key until it reports none.
+func (s *Service) Rewrap(ctx context.Context) (int, error) {
+	if s.Sealer == nil {
+		return 0, errors.New("no sealer configured")
+	}
+	cur, err := s.db.Collection("wf_commands").Find(ctx, s.scope(bson.D{}), options.Find().SetProjection(bson.D{{Key: "extra", Value: 1}}))
+	if err != nil {
+		return 0, err
+	}
+	defer cur.Close(ctx)
+	n := 0
+	for cur.Next(ctx) {
+		var d struct {
+			ID    string `bson:"_id"`
+			Value string `bson:"extra"`
+		}
+		if err := cur.Decode(&d); err != nil {
+			return n, err
+		}
+		if d.Value == "" {
+			continue
+		}
+		out, changed, err := seal.Reseal(s.Sealer, "workflow.extra", d.Value)
+		if err != nil {
+			return n, fmt.Errorf("%s: %w", d.ID, err)
+		}
+		if !changed {
+			continue
+		}
+		if _, err := s.db.Collection("wf_commands").UpdateOne(ctx, s.scope(bson.D{{Key: "_id", Value: d.ID}, {Key: "extra", Value: d.Value}}), bson.D{{Key: "$set", Value: bson.D{{Key: "extra", Value: out}}}}); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, cur.Err()
 }

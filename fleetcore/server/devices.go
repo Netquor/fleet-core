@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/netquor/fleetcore/fleetcore/admin"
@@ -88,5 +89,41 @@ func webhookStatus(o interface {
 			URL string `json:"url"`
 			*outbox.Status
 		}{url, st})
+	})
+}
+
+// webhookDead answers GET /v1/webhook/dead (the events the receiver refused for good, without their contents) and POST /v1/webhook/dead/requeue (put them back in the queue).
+func webhookDead(o interface {
+	Dead(context.Context, int) ([]outbox.DeadEvent, error)
+	RequeueDead(context.Context) (int, error)
+}) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fail := func(err error) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": outbox.Describe(err)})
+		}
+		switch {
+		case r.URL.Path == "/v1/webhook/dead" && r.Method == http.MethodGet:
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			dead, err := o.Dead(r.Context(), limit)
+			if err != nil {
+				fail(err)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"dead": dead})
+		case r.URL.Path == "/v1/webhook/dead/requeue" && r.Method == http.MethodPost:
+			n, err := o.RequeueDead(r.Context())
+			if err != nil {
+				fail(err)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"requeued": n})
+		case r.URL.Path == "/v1/webhook/dead" || r.URL.Path == "/v1/webhook/dead/requeue":
+			w.Header().Set("Allow", map[bool]string{true: "GET", false: "POST"}[r.URL.Path == "/v1/webhook/dead"])
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
 	})
 }

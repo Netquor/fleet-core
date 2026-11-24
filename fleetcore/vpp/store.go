@@ -282,3 +282,41 @@ func (l *Licensing) EnsureLicense(ctx context.Context, token, adamID, serial, pl
 	l.mu.Unlock()
 	return false, true, st.setLicense(ctx, token, adamID, serial, licenseDoc{State: "pending", EventID: ev.EventID})
 }
+
+// Rewrap seals every stored token with the current key: values written before sealing was on, and those under an older key. It returns how many documents it changed; run it again after
+// rotating the master key until it reports none.
+func (s *Store) Rewrap(ctx context.Context) (int, error) {
+	if s.Sealer == nil {
+		return 0, errors.New("no sealer configured")
+	}
+	cur, err := s.db.Collection("vpp_tokens").Find(ctx, s.scope(bson.D{}), options.Find().SetProjection(bson.D{{Key: "token", Value: 1}}))
+	if err != nil {
+		return 0, err
+	}
+	defer cur.Close(ctx)
+	n := 0
+	for cur.Next(ctx) {
+		var d struct {
+			ID    string `bson:"_id"`
+			Value string `bson:"token"`
+		}
+		if err := cur.Decode(&d); err != nil {
+			return n, err
+		}
+		if d.Value == "" {
+			continue
+		}
+		out, changed, err := seal.Reseal(s.Sealer, "vpp.token", d.Value)
+		if err != nil {
+			return n, fmt.Errorf("%s: %w", d.ID, err)
+		}
+		if !changed {
+			continue
+		}
+		if _, err := s.db.Collection("vpp_tokens").UpdateOne(ctx, s.scope(bson.D{{Key: "_id", Value: d.ID}, {Key: "token", Value: d.Value}}), bson.D{{Key: "$set", Value: bson.D{{Key: "token", Value: out}}}}); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, cur.Err()
+}

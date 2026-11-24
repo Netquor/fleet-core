@@ -169,3 +169,41 @@ func TestPanicOnGoAwayError(t *testing.T) {
 
 	prov.Push(context.Background(), []*mdm.Push{pushInfo})
 }
+
+// A push that APNs answers with a server error or a request to slow down is tried again; one it refuses for the device or the certificate is not.
+func TestPushRetriesOnlyWhatMayPass(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		status []int // the answers in order; the last repeats
+		calls  int
+		ok     bool
+	}{
+		{"service unavailable then fine", []int{503, 200}, 2, true},
+		{"too many requests twice then fine", []int{429, 429, 200}, 3, true},
+		{"server error forever gives up after the retries", []int{500}, 1 + retries, false},
+		{"unregistered device is final", []int{410}, 1, false},
+		{"bad certificate is final", []int{403}, 1, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				st := c.status[min(calls, len(c.status)-1)]
+				calls++
+				if st != 200 {
+					w.WriteHeader(st)
+					_, _ = w.Write([]byte(`{"reason":"Test"}`))
+					return
+				}
+				w.Header().Set("apns-id", "X")
+			}))
+			defer srv.Close()
+			p := &Provider{client: srv.Client(), baseURL: srv.URL}
+			pi := &mdm.Push{PushMagic: "m", Topic: "t"}
+			_ = pi.SetTokenString("c2732227a1d8021cfaf781d71fb2f908c61f5861079a00954a5453f1d0281433")
+			resp := p.do(context.Background(), pi)
+			if calls != c.calls || (resp.Err == nil) != c.ok {
+				t.Errorf("%d calls (want %d), error %v (want ok=%v)", calls, c.calls, resp.Err, c.ok)
+			}
+		})
+	}
+}

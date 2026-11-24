@@ -43,7 +43,8 @@ func enrollAuthorizer(secret, forwardURL string, open bool) func(*http.Request) 
 			req.Header.Set("X-Forwarded-Method", r.Method)
 			resp, err := client.Do(req)
 			if err != nil {
-				return err
+				// the error names the gateway's address: the person who asked for the profile is not told it
+				return errors.New("the enrollment gateway did not answer")
 			}
 			resp.Body.Close()
 			if resp.StatusCode/100 == 2 {

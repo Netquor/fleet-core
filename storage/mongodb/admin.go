@@ -2,10 +2,12 @@ package mongodb
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/netquor/fleetcore/fleetcore/listing"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 // SummarizeQueue counts pending commands across all enrollments, or one enrollment's when id is given. A command is stale when it was queued more than olderThan ago.
@@ -100,6 +102,10 @@ func (s *MongoDBStorage) DeleteDevice(ctx context.Context, id string) ([]string,
 			}
 		}
 	}
+	// The identity certificates of the device stop working: a deleted device that still holds a valid certificate must not be able to talk to the MDM again.
+	if err := s.revokeCertsOf(ctx, in); err != nil {
+		return nil, err
+	}
 	if _, err := s.db.Collection(cCertAuth).DeleteMany(ctx, s.scope(bson.D{{Key: "id", Value: in}})); err != nil {
 		return nil, err
 	}
@@ -120,4 +126,28 @@ func (s *MongoDBStorage) DeleteDevice(ctx context.Context, id string) ([]string,
 		return nil, nil
 	}
 	return ids, nil
+}
+
+// revokeCertsOf records the certificate hashes associated with the enrollments (a bson $in filter value) as revoked. Running it again is harmless.
+func (s *MongoDBStorage) revokeCertsOf(ctx context.Context, in bson.D) error {
+	var hashes []string
+	if err := s.db.Collection(cCertAuth).Distinct(ctx, "sha256", s.scope(bson.D{{Key: "id", Value: in}})).Decode(&hashes); err != nil {
+		return err
+	}
+	t := now()
+	for _, h := range hashes {
+		_, err := s.db.Collection(cCertRevoked).UpdateOne(ctx, s.scope(bson.D{{Key: "sha256", Value: h}}),
+			bson.D{{Key: "$setOnInsert", Value: bson.D{{Key: "revoked_at", Value: t}}}}, options.UpdateOne().SetUpsert(true))
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// IsCertHashRevoked reports whether the certificate belonged to a device that was deleted. One indexed lookup.
+func (s *MongoDBStorage) IsCertHashRevoked(ctx context.Context, hash string) (bool, error) {
+	// tenant-ok: built with s.scope
+	n, err := s.db.Collection(cCertRevoked).CountDocuments(ctx, s.scope(bson.D{{Key: "sha256", Value: strings.ToLower(hash)}}), options.Count().SetLimit(1))
+	return n > 0, err
 }

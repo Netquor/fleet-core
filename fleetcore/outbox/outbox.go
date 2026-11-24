@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"sync"
 	"time"
@@ -22,9 +23,14 @@ import (
 const (
 	cEvents = "webhook_outbox"
 	cState  = "webhook_state"
+	cDead   = "webhook_dead"
 	// Retention is how long an undelivered event is kept.
 	Retention = 7 * 24 * time.Hour
-	purpose   = "webhook.event"
+	// DeadRetention is how long an event the receiver refused for good is kept for inspection and requeueing.
+	DeadRetention = 30 * 24 * time.Hour
+	// DefaultMaxRefusals is how many times in a row a receiver may refuse the head event with a client error (4xx other than 408, 425 and 429) before that event is set aside.
+	DefaultMaxRefusals = 20
+	purpose            = "webhook.event"
 )
 
 // Store keeps the events in MongoDB, scoped to a tenant like the other collections.
@@ -48,6 +54,12 @@ func New(ctx context.Context, db *mongo.Database, tenant string, sealer seal.Int
 	if _, err := db.Collection(cEvents).Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: lead(bson.D{{Key: "seq", Value: 1}}), Options: options.Index().SetUnique(true)},
 		{Keys: bson.D{{Key: "created_at", Value: 1}}, Options: options.Index().SetExpireAfterSeconds(int32(Retention / time.Second))},
+	}); err != nil {
+		return nil, err
+	}
+	if _, err := db.Collection(cDead).Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: lead(bson.D{{Key: "seq", Value: 1}}), Options: options.Index().SetUnique(true)},
+		{Keys: bson.D{{Key: "dead_at", Value: 1}}, Options: options.Index().SetExpireAfterSeconds(int32(DeadRetention / time.Second))},
 	}); err != nil {
 		return nil, err
 	}
@@ -95,6 +107,10 @@ func (s *Store) Enqueue(ctx context.Context, body []byte) error {
 	if err != nil {
 		return err
 	}
+	return s.enqueueSealed(ctx, sealed)
+}
+
+func (s *Store) enqueueSealed(ctx context.Context, sealed string) error {
 	var c struct {
 		N int64 `bson:"n"`
 	}
@@ -107,7 +123,7 @@ func (s *Store) Enqueue(ctx context.Context, body []byte) error {
 		return err
 	}
 	now := s.now()
-	_, err = s.db.Collection(cEvents).InsertOne(ctx, s.stamp(bson.D{{Key: "_id", Value: s.key(fmt.Sprintf("%020d", c.N))}, {Key: "seq", Value: c.N}, {Key: "body", Value: sealed},
+	_, err := s.db.Collection(cEvents).InsertOne(ctx, s.stamp(bson.D{{Key: "_id", Value: s.key(fmt.Sprintf("%020d", c.N))}, {Key: "seq", Value: c.N}, {Key: "body", Value: sealed},
 		{Key: "created_at", Value: now}, {Key: "attempts", Value: 0}, {Key: "next_at", Value: now}}))
 	return err
 }
@@ -119,6 +135,8 @@ type Event struct {
 	Seq      int64
 	Body     []byte
 	Attempts int
+	// Refusals is how many attempts in a row the receiver refused with a client error (see Dispatcher.MaxRefusals).
+	Refusals int
 	NextAt   time.Time
 }
 
@@ -128,6 +146,7 @@ func (s *Store) Head(ctx context.Context) (*Event, error) {
 		Seq      int64     `bson:"seq"`
 		Body     string    `bson:"body"`
 		Attempts int       `bson:"attempts"`
+		Refusals int       `bson:"refusals"`
 		NextAt   time.Time `bson:"next_at"`
 	}
 	err := s.db.Collection(cEvents).FindOne(ctx, s.scope(bson.D{}), options.FindOne().SetSort(bson.D{{Key: "seq", Value: 1}})).Decode(&d)
@@ -141,7 +160,7 @@ func (s *Store) Head(ctx context.Context) (*Event, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Event{Seq: d.Seq, Body: body, Attempts: d.Attempts, NextAt: d.NextAt}, nil
+	return &Event{Seq: d.Seq, Body: body, Attempts: d.Attempts, Refusals: d.Refusals, NextAt: d.NextAt}, nil
 }
 
 // Done removes a delivered event and records the delivery.
@@ -156,13 +175,102 @@ func (s *Store) Done(ctx context.Context, seq int64) error {
 
 // Failed records a failed attempt and when to try again.
 func (s *Store) Failed(ctx context.Context, seq int64, next time.Time, cause error) error {
+	inc := bson.D{{Key: "attempts", Value: 1}}
+	set := bson.D{{Key: "next_at", Value: next}}
+	var refused *webhook.StatusError
+	if errors.As(cause, &refused) && refused.Permanent() {
+		inc = append(inc, bson.E{Key: "refusals", Value: 1})
+	} else {
+		set = append(set, bson.E{Key: "refusals", Value: 0}) // the run of refusals is broken: the receiver is down or timing out, not rejecting this event
+	}
 	if _, err := s.db.Collection(cEvents).UpdateOne(ctx, bson.D{{Key: "_id", Value: s.key(fmt.Sprintf("%020d", seq))}},
-		bson.D{{Key: "$inc", Value: bson.D{{Key: "attempts", Value: 1}}}, {Key: "$set", Value: bson.D{{Key: "next_at", Value: next}}}}); err != nil {
+		bson.D{{Key: "$inc", Value: inc}, {Key: "$set", Value: set}}); err != nil {
 		return err
 	}
 	_, err := s.db.Collection(cState).UpdateOne(ctx, bson.D{{Key: "_id", Value: s.key("status")}},
-		bson.D{{Key: "$set", Value: s.stamp(bson.D{{Key: "last_error", Value: cause.Error()}, {Key: "last_error_at", Value: s.now()}})}}, options.UpdateOne().SetUpsert(true))
+		bson.D{{Key: "$set", Value: s.stamp(bson.D{{Key: "last_error", Value: Describe(cause)}, {Key: "last_error_at", Value: s.now()}})}}, options.UpdateOne().SetUpsert(true))
 	return err
+}
+
+// Bury sets the event with this sequence number aside (the receiver refused it for good): it leaves the queue, so the events behind it flow again, and is kept in the dead letters.
+func (s *Store) Bury(ctx context.Context, seq int64, attempts int, cause error) error {
+	id := s.key(fmt.Sprintf("%020d", seq))
+	var d struct {
+		Body      string    `bson:"body"`
+		CreatedAt time.Time `bson:"created_at"`
+	}
+	if err := s.db.Collection(cEvents).FindOne(ctx, bson.D{{Key: "_id", Value: id}}).Decode(&d); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return nil
+		}
+		return err
+	}
+	_, err := s.db.Collection(cDead).ReplaceOne(ctx, bson.D{{Key: "_id", Value: id}}, s.stamp(bson.D{{Key: "_id", Value: id}, {Key: "seq", Value: seq}, {Key: "body", Value: d.Body}, {Key: "created_at", Value: d.CreatedAt},
+		{Key: "dead_at", Value: s.now()}, {Key: "attempts", Value: attempts}, {Key: "error", Value: Describe(cause)}}), options.Replace().SetUpsert(true))
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Collection(cEvents).DeleteOne(ctx, bson.D{{Key: "_id", Value: id}})
+	return err
+}
+
+// DeadEvent describes an event that was set aside. The body is not part of it (it holds device data).
+type DeadEvent struct {
+	Seq       int64     `json:"seq" bson:"seq"`
+	CreatedAt time.Time `json:"created_at" bson:"created_at"`
+	DeadAt    time.Time `json:"dead_at" bson:"dead_at"`
+	Attempts  int       `json:"attempts" bson:"attempts"`
+	Error     string    `json:"error" bson:"error"`
+}
+
+// Dead lists the events that were set aside, oldest first, at most limit (1 to 1000, default 100).
+func (s *Store) Dead(ctx context.Context, limit int) ([]DeadEvent, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	cur, err := s.db.Collection(cDead).Find(ctx, s.scope(bson.D{}), options.Find().SetSort(bson.D{{Key: "seq", Value: 1}}).SetLimit(int64(limit)).SetProjection(bson.D{{Key: "body", Value: 0}}))
+	if err != nil {
+		return nil, err
+	}
+	out := []DeadEvent{}
+	return out, cur.All(ctx, &out)
+}
+
+// RequeueDead puts the events that were set aside back in the queue, after those already there, and reports how many. Use it once the receiver can take them (or has been fixed).
+func (s *Store) RequeueDead(ctx context.Context) (int, error) {
+	n := 0
+	for {
+		var d struct {
+			ID   string `bson:"_id"`
+			Seq  int64  `bson:"seq"`
+			Body string `bson:"body"`
+		}
+		err := s.db.Collection(cDead).FindOne(ctx, s.scope(bson.D{}), options.FindOne().SetSort(bson.D{{Key: "seq", Value: 1}})).Decode(&d)
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return n, nil
+		}
+		if err != nil {
+			return n, err
+		}
+		// the stored body is already sealed: it goes back as it is
+		if err := s.enqueueSealed(ctx, d.Body); err != nil {
+			return n, err
+		}
+		if _, err := s.db.Collection(cDead).DeleteOne(ctx, bson.D{{Key: "_id", Value: d.ID}}); err != nil {
+			return n, err
+		}
+		n++
+	}
+}
+
+// Describe is an error as it may be stored, logged and shown in the status: without the receiver's address. A failed request's error carries the whole URL, and a webhook URL often holds
+// a token in its path or query.
+func Describe(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Op + ": " + ue.Err.Error()
+	}
+	return err.Error()
 }
 
 // Status is what an operator needs to see whether events are flowing.
@@ -173,6 +281,10 @@ type Status struct {
 	LastDeliveredAt *time.Time `json:"last_delivered_at,omitempty"`
 	LastError       string     `json:"last_error,omitempty"`
 	LastErrorAt     *time.Time `json:"last_error_at,omitempty"`
+	// Dead is how many events the receiver refused for good and the server set aside (see Dispatcher.MaxRefusals); GET /v1/webhook/dead lists them and POST /v1/webhook/dead/requeue
+	// puts them back in the queue.
+	Dead         int64      `json:"dead"`
+	OldestDeadAt *time.Time `json:"oldest_dead_at,omitempty"`
 }
 
 // Status reports the queue.
@@ -191,6 +303,17 @@ func (s *Store) Status(ctx context.Context) (*Status, error) {
 		out.OldestAt, out.HeadAttempts = &h.CreatedAt, h.Attempts
 	case !errors.Is(err, mongo.ErrNoDocuments):
 		return nil, err
+	}
+	if out.Dead, err = s.db.Collection(cDead).CountDocuments(ctx, s.scope(bson.D{})); err != nil {
+		return nil, err
+	}
+	if out.Dead > 0 {
+		var dd struct {
+			DeadAt time.Time `bson:"dead_at"`
+		}
+		if err := s.db.Collection(cDead).FindOne(ctx, s.scope(bson.D{}), options.FindOne().SetSort(bson.D{{Key: "seq", Value: 1}})).Decode(&dd); err == nil {
+			out.OldestDeadAt = &dd.DeadAt
+		}
 	}
 	var st struct {
 		LastDeliveredAt time.Time `bson:"last_delivered_at"`
@@ -231,6 +354,10 @@ type Dispatcher struct {
 	Interval time.Duration
 	// MaxBackoff is the longest wait after a failure (default 2 minutes); the wait starts at one second and doubles.
 	MaxBackoff time.Duration
+	// MaxRefusals is how many times in a row the head event may be refused with a client error (4xx other than 408, 425 and 429, which are about timing) before it is set aside in the dead
+	// letters so the events behind it flow again (default DefaultMaxRefusals; -1 never sets one aside). An event that fails for any other reason (the receiver is down, a server error,
+	// no answer) is retried until it is delivered or older than Retention: an outage must not lose events.
+	MaxRefusals int
 	// Logf, if set, is told about failures.
 	Logf func(format string, args ...any)
 
@@ -248,6 +375,9 @@ func (d *Dispatcher) init() {
 		}
 		if d.MaxBackoff == 0 {
 			d.MaxBackoff = 2 * time.Minute
+		}
+		if d.MaxRefusals == 0 {
+			d.MaxRefusals = DefaultMaxRefusals
 		}
 		h, _ := os.Hostname()
 		d.owner = fmt.Sprintf("%s/%d/%d", h, os.Getpid(), time.Now().UnixNano())
@@ -298,7 +428,16 @@ func (d *Dispatcher) Drain(ctx context.Context) int {
 			return n
 		}
 		if err := webhook.Post(ctx, d.Doer, d.URL, ev.Body); err != nil {
-			d.logf("webhook delivery failed (attempt %d): %v", ev.Attempts+1, err)
+			d.logf("webhook delivery failed (attempt %d): %s", ev.Attempts+1, Describe(err))
+			var refused *webhook.StatusError
+			if errors.As(err, &refused) && refused.Permanent() && d.MaxRefusals > 0 && ev.Refusals+1 >= d.MaxRefusals {
+				d.logf("webhook: event %d refused %d times in a row, last with %s: set aside (see GET /v1/webhook/dead)", ev.Seq, ev.Refusals+1, refused.Status)
+				if berr := d.Store.Bury(ctx, ev.Seq, ev.Attempts+1, err); berr != nil {
+					d.logf("webhook outbox: %v", berr)
+					return n
+				}
+				continue
+			}
 			_ = d.Store.Failed(ctx, ev.Seq, d.Store.now().Add(Backoff(ev.Attempts+1, d.MaxBackoff)), err)
 			return n
 		}

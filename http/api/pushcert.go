@@ -154,9 +154,14 @@ func NewStorePushCertHandler(storage storage.PushCertStorer, logger log.Logger) 
 		logger := ctxlog.Logger(r.Context(), logger)
 
 		// read the body of the request
-		b, err := io.ReadAll(r.Body)
+		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 		if err != nil {
-			logAndWriteJSONError(logger, w, "reading body", err, 0)
+			status := 0
+			var tooBig *http.MaxBytesError
+			if errors.As(err, &tooBig) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			logAndWriteJSONError(logger, w, "reading body", err, status)
 			return
 		}
 
@@ -178,6 +183,15 @@ func NewStorePushCertHandler(storage storage.PushCertStorer, logger log.Logger) 
 		cert, err := cryptoutil.DecodePEMCertificate(certPEM)
 		if err != nil {
 			logAndWriteJSONError(logger, w, "decode PEM cert", err, http.StatusBadRequest)
+			return
+		}
+
+		// An expired certificate would become the active one (its topic goes into every new enrollment profile) and Apple would refuse every push made with it.
+		if now := time.Now(); now.After(cert.NotAfter) {
+			logAndWriteJSONError(logger, w, "check push cert", fmt.Errorf("the certificate expired on %s: renew it in the Apple Push Certificates Portal and upload the new one", cert.NotAfter.UTC().Format(time.RFC3339)), http.StatusBadRequest)
+			return
+		} else if now.Add(10 * time.Minute).Before(cert.NotBefore) { // a little leeway for clocks that differ
+			logAndWriteJSONError(logger, w, "check push cert", fmt.Errorf("the certificate is not valid before %s", cert.NotBefore.UTC().Format(time.RFC3339)), http.StatusBadRequest)
 			return
 		}
 

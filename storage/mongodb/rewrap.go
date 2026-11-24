@@ -37,11 +37,13 @@ func (s *MongoDBStorage) Rewrap(ctx context.Context) (int, error) {
 		if err != nil {
 			return total, err
 		}
-		var rows []bson.M
-		if err := cur.All(ctx, &rows); err != nil {
-			return total, err
-		}
-		for _, r := range rows {
+		// Read the collection as a stream: commands and results are the largest collections there are, and a server that has run for a year must not need them in memory to rotate a key.
+		for cur.Next(ctx) {
+			var r bson.M
+			if err := cur.Decode(&r); err != nil {
+				_ = cur.Close(ctx)
+				return total, err
+			}
 			set, unset := bson.D{}, bson.D{}
 			for field, purpose := range sp.fields {
 				v, ok := r[field].(string)
@@ -94,6 +96,10 @@ func (s *MongoDBStorage) Rewrap(ctx context.Context) (int, error) {
 			}
 			total++
 		}
+		if err := cur.Err(); err != nil {
+			return total, err
+		}
+		_ = cur.Close(ctx)
 	}
 	return total, nil
 }

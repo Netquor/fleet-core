@@ -201,7 +201,7 @@ func RawCommandEnqueueToIDsHandler(enqueuer storage.CommandEnqueuer, pusher push
 			return
 		}
 
-		cmdBytes, err := io.ReadAll(r.Body)
+		cmdBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20)) // the same limit as POST /v1/commands
 		if err != nil {
 			logger.Info("msg", "reading body", "err", err)
 			// synthesize an API result error

@@ -61,6 +61,10 @@ func NewStore(ctx context.Context, db *mongo.Database, tenant string) (*Store, e
 			{Keys: lead(bson.D{{Key: "tags", Value: 1}})},
 			{Keys: lead(bson.D{{Key: "groups", Value: 1}})},
 			{Keys: lead(bson.D{{Key: "serial", Value: 1}})},
+			// The device listing pages by id (GET /v1/devices, the rule queries): without this every page scans the collection.
+			{Keys: lead(bson.D{{Key: "id", Value: 1}})},
+			// Which device a user channel belongs to (every user-channel check-in asks).
+			{Keys: lead(bson.D{{Key: "users", Value: 1}})},
 		},
 		cDEP:        {{Keys: lead(bson.D{{Key: "serial", Value: 1}})}},
 		cExpected:   {{Keys: lead(bson.D{{Key: "serial", Value: 1}})}},

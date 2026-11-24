@@ -31,6 +31,7 @@ const (
 	cQueue        = "enrollment_queue"
 	cPushCerts    = "push_certs"
 	cCertAuth     = "cert_auth_associations"
+	cCertRevoked  = "cert_revoked"
 	defaultDBName = "fleetcore"
 )
 
@@ -238,7 +239,11 @@ func (s *MongoDBStorage) EnsureIndexes(ctx context.Context) error {
 			return idx(cQueue,
 				mongo.IndexModel{Keys: key("id", 1, "command_uuid", 1), Options: unique},
 				mongo.IndexModel{Keys: key("id", 1, "active", 1, "status", 1, "priority", -1, "created_at", 1)},
-				mongo.IndexModel{Keys: key("command_uuid", 1)})
+				mongo.IndexModel{Keys: key("command_uuid", 1)},
+				// What is waiting, by state and age (the queue summaries and the queue gauges in /metrics): the index above leads with the enrollment, which they do not name.
+				mongo.IndexModel{Keys: key("active", 1, "status", 1, "created_at", 1)},
+				// Entries that have an answer, by status and when it came (PruneCommands); entries still waiting are not in it.
+				mongo.IndexModel{Keys: key("status", 1, "result_at", 1), Options: options.Index().SetPartialFilterExpression(bson.D{{Key: "result_at", Value: bson.D{{Key: "$exists", Value: true}}}})})
 		},
 		func() error {
 			// command history, newest first, and by type
@@ -248,6 +253,10 @@ func (s *MongoDBStorage) EnsureIndexes(ctx context.Context) error {
 			return idx(cCertAuth,
 				mongo.IndexModel{Keys: key("id", 1, "sha256", 1), Options: unique},
 				mongo.IndexModel{Keys: key("sha256", 1)})
+		},
+		func() error {
+			// Certificates of deleted devices: looked up on every device request, by hash.
+			return idx(cCertRevoked, mongo.IndexModel{Keys: key("sha256", 1), Options: unique})
 		},
 	} {
 		if err := f(); err != nil {
@@ -464,7 +473,7 @@ func (s *MongoDBStorage) DeleteTenant(ctx context.Context) (deleted int64, err e
 	if s.tid == "" {
 		return 0, errors.New("DeleteTenant needs a tenant: drop the database when it belongs to one tenant")
 	}
-	for _, c := range []string{cQueue, cCommands, cEnrollments, cUsers, cDevices, cCertAuth, cPushCerts} {
+	for _, c := range []string{cQueue, cCommands, cEnrollments, cUsers, cDevices, cCertAuth, cCertRevoked, cPushCerts} {
 		// tenant-ok: the filter is the store's own tenant, and a store without one refused above
 		res, err := s.db.Collection(c).DeleteMany(ctx, bson.D{{Key: "t", Value: s.tid}})
 		if err != nil {

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	scepdepot "github.com/micromdm/scep/v2/depot"
+	fcseal "github.com/netquor/fleetcore/fleetcore/seal"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -37,6 +38,78 @@ const (
 type MongoDepot struct {
 	db  *mongo.Database
 	tid string
+	// Sealer seals the CA's private key with the tenant's key when no CA passphrase is given (set it before EnsureCA). Without it, and without a passphrase, the key is stored as it is.
+	// A key stored plain by an earlier version is sealed the next time EnsureCA runs.
+	Sealer fcseal.Interface
+}
+
+// caKeyPurpose binds a sealed CA key to its use: it opens nowhere else.
+const caKeyPurpose = "pki.cakey"
+
+// keySealer is the sealer to use for the CA key: the tenant's, unless there is none or it is the development one that stores values as they are.
+func (d *MongoDepot) keySealer() fcseal.Interface {
+	if d.Sealer == nil {
+		return nil
+	}
+	if p, ok := d.Sealer.(interface{ IsPlain() bool }); ok && p.IsPlain() {
+		return nil
+	}
+	return d.Sealer
+}
+
+// sealKey protects the CA key: with the passphrase when there is one, else with the tenant's key, else (development) not at all.
+func (d *MongoDepot) sealKey(raw []byte, pass string) (string, error) {
+	if pass == "" {
+		if s := d.keySealer(); s != nil {
+			return s.Seal(caKeyPurpose, raw)
+		}
+	}
+	return seal(raw, pass)
+}
+
+// openKey reads a stored CA key in any of the three forms: sealed with the tenant's key (s1.), with a passphrase (aesgcm:) or plain.
+func (d *MongoDepot) openKey(stored, pass string) ([]byte, error) {
+	if strings.HasPrefix(stored, "s1.") {
+		if d.Sealer == nil {
+			return nil, errors.New("the CA key is sealed with the tenant's key, which is not configured")
+		}
+		return d.Sealer.Open(caKeyPurpose, stored)
+	}
+	return open(stored, pass)
+}
+
+// Reseal brings the stored CA key to the tenant's current key: a key stored plain, sealed under an older key, or (with no passphrase configured) any other. It reports whether it changed
+// anything. It is safe to run again and while the server runs. With a passphrase configured the key stays under the passphrase.
+func (d *MongoDepot) Reseal(ctx context.Context, pass string) (bool, error) {
+	s := d.keySealer()
+	if pass != "" || s == nil {
+		return false, nil
+	}
+	var doc struct {
+		Key string `bson:"key"`
+	}
+	if err := d.db.Collection(cCA).FindOne(ctx, bson.D{{Key: "_id", Value: d.key("ca")}}).Decode(&doc); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return false, nil
+		}
+		return false, err
+	}
+	if c, ok := s.(interface{ Current(string) bool }); ok && strings.HasPrefix(doc.Key, "s1.") && c.Current(doc.Key) {
+		return false, nil
+	}
+	raw, err := d.openKey(doc.Key, pass)
+	if err != nil {
+		return false, fmt.Errorf("opening the CA key to seal it: %w", err)
+	}
+	sealed, err := s.Seal(caKeyPurpose, raw)
+	if err != nil {
+		return false, err
+	}
+	res, err := d.db.Collection(cCA).UpdateOne(ctx, bson.D{{Key: "_id", Value: d.key("ca")}, {Key: "key", Value: doc.Key}}, bson.D{{Key: "$set", Value: bson.D{{Key: "key", Value: sealed}}}})
+	if err != nil {
+		return false, err
+	}
+	return res.ModifiedCount > 0, nil
 }
 
 // NewMongoDepot returns the depot. tenant may be empty (the database belongs to one tenant).
@@ -51,6 +124,8 @@ func NewMongoDepot(ctx context.Context, db *mongo.Database, tenant string) (*Mon
 	if _, err := db.Collection(cCerts).Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: lead(bson.D{{Key: "cn", Value: 1}})},
 		{Keys: lead(bson.D{{Key: "serial", Value: 1}}), Options: options.Index().SetUnique(true)},
+		// The certificate counts in /metrics (valid, expiring, expired, revoked) read these two fields.
+		{Keys: lead(bson.D{{Key: "revoked", Value: 1}, {Key: "not_after", Value: 1}})},
 	}); err != nil {
 		return nil, err
 	}
@@ -96,6 +171,10 @@ type CAOptions struct {
 func (d *MongoDepot) EnsureCA(ctx context.Context, pass string, o CAOptions) (*x509.Certificate, error) {
 	crt, _, err := d.CA([]byte(pass))
 	if err == nil {
+		// A key an earlier version stored in the clear is sealed with the tenant's key now.
+		if _, err := d.Reseal(ctx, pass); err != nil {
+			return nil, err
+		}
 		return crt[0], nil
 	}
 	if !errors.Is(err, errNoCA) {
@@ -122,7 +201,7 @@ func (d *MongoDepot) EnsureCA(ctx context.Context, pass string, o CAOptions) (*x
 	if err != nil {
 		return nil, err
 	}
-	sealed, err := seal(x509.MarshalPKCS1PrivateKey(key), pass)
+	sealed, err := d.sealKey(x509.MarshalPKCS1PrivateKey(key), pass)
 	if err != nil {
 		return nil, err
 	}
@@ -160,9 +239,9 @@ func (d *MongoDepot) CA(pass []byte) ([]*x509.Certificate, *rsa.PrivateKey, erro
 	if err != nil {
 		return nil, nil, err
 	}
-	raw, err := open(doc.Key, string(pass))
+	raw, err := d.openKey(doc.Key, string(pass))
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening the CA key (wrong passphrase?): %w", err)
+		return nil, nil, fmt.Errorf("opening the CA key (wrong passphrase or key?): %w", err)
 	}
 	key, err := x509.ParsePKCS1PrivateKey(raw)
 	if err != nil {

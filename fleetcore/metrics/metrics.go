@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/netquor/fleetcore/fleetcore/relay"
@@ -33,6 +34,9 @@ type Metrics struct {
 	httpInFlight prometheus.Gauge
 	httpBytes    *prometheus.CounterVec
 	adminAuth    *prometheus.CounterVec
+
+	routesMu sync.Mutex
+	routes   map[string]bool // the route labels seen so far (at most maxRoutes)
 
 	checkins      *prometheus.CounterVec
 	checkinTime   *prometheus.HistogramVec
@@ -111,7 +115,7 @@ var (
 	uuidish = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
 	// literal path words kept in a route label; everything else in a path is an identifier and becomes {}
 	words = map[string]bool{
-		"v1": true, "mdm": true, "checkin": true, "enroll": true, "ade": true, "byod": true, "scep": true, "acme": true, "ca.pem": true, "healthz": true, "version": true, "metrics": true,
+		"v1": true, "mdm": true, "checkin": true, "enroll": true, "ade": true, "byod": true, "scep": true, "acme": true, "ca.pem": true, "healthz": true, "readyz": true, "version": true, "metrics": true,
 		".well-known": true, "com.apple.remotemanagement": true, "ddm": true, "profile": true, "asset": true,
 		"directory": true, "new-nonce": true, "new-account": true, "new-order": true, "authz": true, "challenge": true, "order": true, "finalize": true, "cert": true,
 		"dep": true, "tokens": true, "config": true, "tokenpki": true, "assigner": true, "names": true, "devices": true, "sync": true, "proxy": true, "profiles": true,
@@ -124,6 +128,35 @@ var (
 		"events": true, "stream": true, "event-subscriptions": true, "resume": true, "replay": true, "test": true, "deliveries": true,
 	}
 )
+
+// maxRoutes bounds the number of route labels: a path made of known words can be repeated and combined at will by anyone who can reach the server, and each distinct route would be
+// a new set of time series held in memory for the life of the process. Past the bound, new routes count as "other".
+const maxRoutes = 300
+
+func (m *Metrics) routeLabel(route string) string {
+	m.routesMu.Lock()
+	defer m.routesMu.Unlock()
+	if m.routes == nil {
+		m.routes = map[string]bool{}
+	}
+	if m.routes[route] {
+		return route
+	}
+	if len(m.routes) >= maxRoutes {
+		return "other"
+	}
+	m.routes[route] = true
+	return route
+}
+
+// methodLabel keeps the standard methods and folds the rest into OTHER: the HTTP server accepts any token as a method, and each one would be a new label value.
+func methodLabel(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions, http.MethodConnect, http.MethodTrace:
+		return method
+	}
+	return "OTHER"
+}
 
 // Route turns a request path into a label with a bounded set of values: known words are kept and identifiers become {}.
 func Route(path string) string {
@@ -197,8 +230,9 @@ func (m *Metrics) Middleware(next http.Handler) http.Handler {
 		if route == "/metrics" {
 			return // scrapes would only count themselves
 		}
-		m.httpRequests.WithLabelValues(route, r.Method, strconv.Itoa(rec.code)).Inc()
-		m.httpDuration.WithLabelValues(route, r.Method).Observe(time.Since(start).Seconds())
+		route, method := m.routeLabel(route), methodLabel(r.Method)
+		m.httpRequests.WithLabelValues(route, method, strconv.Itoa(rec.code)).Inc()
+		m.httpDuration.WithLabelValues(route, method).Observe(time.Since(start).Seconds())
 		m.httpBytes.WithLabelValues(route).Add(float64(rec.bytes))
 	})
 }

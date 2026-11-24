@@ -169,7 +169,7 @@ func (d *DB) gather() (ms, meta []prometheus.Metric) {
 	}{
 		{"enrollments", enrollments}, {"devices", devices}, {"os_currency", osCurrency}, {"reconcile_queue", reconcileQueue}, {"command_queue", commandQueue},
 		{"blueprints", blueprintsC}, {"declarations", declarationsC}, {"dep", depC}, {"vpp", vppC}, {"vault", vaultC}, {"identity", identityC}, {"certificates", certificates},
-		{"events", eventsC}, {"feeds", feedsC}, {"mongodb", mongoC},
+		{"events", eventsC}, {"webhook", webhookC}, {"feeds", feedsC}, {"mongodb", mongoC},
 	}
 	for _, c := range collectors {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -575,6 +575,30 @@ func certificates(ctx context.Context, g *gatherer) error {
 			certExpiry(g, "vpp_content_token", v.Name, v.Expires)
 		}
 	}
+	return nil
+}
+
+// webhookC reads the webhook outbox: what waits for the receiver, for how long, and what was set aside. The collections do not exist (and the counts are zero) without -webhook-url.
+func webhookC(ctx context.Context, g *gatherer) error {
+	pending, err := g.d.count(ctx, "webhook_outbox", bson.D{})
+	if err != nil {
+		return err
+	}
+	g.gauge("webhook_outbox_pending", "Webhook events stored and not yet delivered to the receiver.", pending, nil)
+	var head struct {
+		At time.Time `bson:"created_at"`
+	}
+	age := 0.0
+	err = g.d.Database.Collection("webhook_outbox").FindOne(ctx, g.d.scope(bson.D{}), options.FindOne().SetSort(bson.D{{Key: "seq", Value: 1}}).SetProjection(bson.D{{Key: "created_at", Value: 1}})).Decode(&head)
+	if err == nil {
+		age = g.d.now().Sub(head.At).Seconds()
+	}
+	g.gauge("webhook_outbox_oldest_age_seconds", "Age of the oldest undelivered webhook event (events older than seven days are dropped).", age, nil)
+	dead, err := g.d.count(ctx, "webhook_dead", bson.D{})
+	if err != nil {
+		return err
+	}
+	g.gauge("webhook_dead_events", "Webhook events the receiver refused for good and the server set aside (GET /v1/webhook/dead).", dead, nil)
 	return nil
 }
 

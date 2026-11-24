@@ -108,3 +108,20 @@ groups:
         for: 10m
         labels: { severity: warning }
         annotations: { summary: "the {{ $labels.sink }} event sink is refusing events (they are retried, and later events wait)" }
+
+  - name: fleetcore-webhook
+    rules:
+      - alert: FleetcoreWebhookBacklog
+        expr: fleetcore_webhook_outbox_oldest_age_seconds > 900
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "The oldest webhook event has waited {{ $value | humanizeDuration }}"
+          description: "The receiver is not taking events (GET /v1/webhook/status says why). Events older than seven days are dropped."
+      - alert: FleetcoreWebhookDeadEvents
+        expr: fleetcore_webhook_dead_events > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} webhook events were refused for good and set aside"
+          description: "GET /v1/webhook/dead lists them; POST /v1/webhook/dead/requeue sends them again once the receiver is fixed. They are deleted after 30 days."

@@ -158,7 +158,8 @@ func CertExtractMdmSignatureMiddleware(next http.Handler, verifier MdmSignatureV
 		b, err := mdmhttp.ReadAllAndReplaceBody(r)
 		if err != nil {
 			logger.Info("msg", "reading body", "err", err)
-			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			status := mdmhttp.ReadErrorStatus(err)
+			http.Error(w, http.StatusText(status), status)
 			return
 		}
 		cert, err := verifier.VerifyMdmSignature(mdmSig, b)

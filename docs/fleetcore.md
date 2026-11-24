@@ -47,7 +47,7 @@ Every option is a flag or an environment variable.
 | `FLEETCORE_API_KEY` | `-api-key` | management API key (basic auth; the password is the key, the user name is ignored) |
 | `FLEETCORE_API_KEYS` | `-api-keys` | further keys as `name:key,name:key`; calls are logged and audited under the name |
 | `FLEETCORE_ENROLL_SECRET`, `FLEETCORE_ENROLL_AUTH_URL`, `FLEETCORE_ENROLL_OPEN` | `-enroll-secret`, `-enroll-auth-url`, `-enroll-open` | who may download the enrollment profile; closed if none is set |
-| `FLEETCORE_SEPARATE_CHECKIN`, `FLEETCORE_SCEP_VALIDITY_DAYS`, `FLEETCORE_CHALLENGE_TTL` | `-separate-checkin`, `-scep-validity-days`, `-challenge-ttl` | check-in at `/checkin`; identity certificate lifetime (365); SCEP challenge lifetime (24h) |
+| `FLEETCORE_SEPARATE_CHECKIN`, `FLEETCORE_SCEP_VALIDITY_DAYS`, `FLEETCORE_CHALLENGE_TTL`, `FLEETCORE_SCEP_RATE_LIMIT` | `-separate-checkin`, `-scep-validity-days`, `-challenge-ttl`, `-scep-rate-limit` | check-in at `/checkin`; identity certificate lifetime (365); SCEP challenge lifetime (24h); SCEP requests per client address per minute (600, `-1` flag for none) |
 | `FLEETCORE_WEBHOOK_URL`, `FLEETCORE_WEBHOOK_HMAC_KEY` | `-webhook-url`, `-webhook-hmac-key` | post every check-in and command report as a webhook event, stored first and retried until the receiver answers 200 (see [Webhook events](#webhook-events)) |
 | `FLEETCORE_NO_METRICS`, `FLEETCORE_METRICS_TOKEN` | `-metrics`, `-metrics-token` | `/metrics` (on by default) and the bearer token a scraper uses |
 | `FLEETCORE_RELAY_TYPES`, `FLEETCORE_EVENTS_ALLOW_PRIVATE` | `-relay-types`, `-events-allow-private` | event types the NATS and webhook sinks take; let subscriptions point at private addresses |
@@ -55,9 +55,14 @@ Every option is a flag or an environment variable.
 | `FLEETCORE_MONGO_CERT`, `FLEETCORE_MONGO_CA` | `-mongo-cert`, `-mongo-ca` | log in to MongoDB with a certificate |
 | `FLEETCORE_TENANT_KEYS` | `-tenant-keys` | this tenant's encryption keys |
 | `FLEETCORE_MASTER_KEY`, `FLEETCORE_MASTER_KEY_FILE` | `-master-key` | master keys (for a single-tenant server, or an operator) |
+| `FLEETCORE_ALLOW_UNSEALED` | `-allow-unsealed` | start with no key at all (development only): without one the server refuses to start, because secrets and the CA key would be stored unencrypted |
+| `FLEETCORE_COMMAND_RETENTION` | `-command-retention` | delete commands devices answered longer ago than this (for example `2160h`), with their results; at least 24h; empty keeps everything |
+| `FLEETCORE_TRUST_FORWARDED_FOR` | `-trust-forwarded-for` | count clients by the last `X-Forwarded-For` address in the per-address limits; behind a reverse proxy only |
 | `FLEETCORE_NO_FEEDS` | `-no-feeds` | do not contact Apple's schema, release and GDMF feeds |
 | `FLEETCORE_UA_REALM`, `FLEETCORE_UA_USERS`, `FLEETCORE_UA_VERIFY_URL`, `FLEETCORE_UA_VERIFY_SECRET`, `FLEETCORE_UA_REQUIRE_TOKEN` | `-ua-realm`, `-ua-users`, `-ua-verify-url`, `-ua-verify-secret`, `-ua-require-token` | the UserAuthenticate handshake |
 | `FLEETCORE_RELAY_NATS`, `FLEETCORE_RELAY_NATS_PREFIX`, `FLEETCORE_RELAY_JETSTREAM`, `FLEETCORE_RELAY_WEBHOOK`, `FLEETCORE_RELAY_WEBHOOK_SECRET` | `-relay-nats`, `-relay-nats-prefix`, `-relay-jetstream`, `-relay-webhook`, `-relay-webhook-secret` | the event relay |
+
+Everything an operator does day to day (what to set, how to back up, upgrade, rotate keys and monitor) is in [operations.md](operations.md).
 
 Subcommands for operators: `fleetcore keygen`, `fleetcore tenant-key`, `fleetcore mongo-user`, `fleetcore ua-hash`. `fleetcore -rekey` seals everything stored with the current key and exits.
 
@@ -202,7 +207,9 @@ Give each tenant's server only its tenant key (`FLEETCORE_TENANT_KEYS`). The mas
 
 Sealing turns off the readable BSON copies of commands, results and token updates (they would hold the same secrets), so those can no longer be queried in the database.
 
-**Turning it on for existing data**: set the key, restart, run `fleetcore -rekey`. Values written before are still read meanwhile.
+The CA's private key is sealed with the tenant's key too (when no `-ca-pass` is given; with one it stays under that passphrase). A key an earlier version stored in the clear is sealed the first time the server starts with a key, and moves to the current key at every start after a rotation, so a database copy no longer holds the key that signs every device identity.
+
+**Turning it on for existing data**: set the key, restart, run `fleetcore -rekey`. Values written before are still read meanwhile. `-rekey` covers the MDM storage (commands, results, tokens, push certificate keys), blueprints, declarations and assets, DEP, the vault, Apps and Books tokens, event subscription secrets and in-flight workflows. Switches such as `FLEETCORE_ENROLL_OPEN` take 1, true, yes, on, 0, false, no, off or empty; any other value stops the start.
 **Rotating**: generate a new master key; run `tenant-key` with the new key first and the old one second; give servers both versions; restart; run `fleetcore -rekey` until it reports nothing changed; then remove the old key.
 
 ## Reaching an instance's management API

@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/netquor/fleetcore/cryptoutil"
 	"github.com/netquor/fleetcore/storage"
@@ -34,6 +35,8 @@ func pushcert(t *testing.T, ctx context.Context, a pushCertUploader, store pushS
 		t.Fatal(err)
 	}
 	pushTmpl.PublicKey = nil
+	// The fixture was issued years ago; the server refuses an expired push certificate, so the copy made here is valid from an hour ago for a year.
+	pushTmpl.NotBefore, pushTmpl.NotAfter = time.Now().Add(-time.Hour), time.Now().Add(365*24*time.Hour)
 
 	key, cert, err := test.SelfSignedCertRSAResigner(pushTmpl)
 	if err != nil {

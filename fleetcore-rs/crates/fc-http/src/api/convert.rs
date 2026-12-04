@@ -15,6 +15,7 @@ pub(crate) fn connect_err(e: AppError) -> ConnectError {
     match e {
         AppError::NotFound(m) => ConnectError::not_found(m),
         AppError::Invalid(m) => ConnectError::invalid_argument(m),
+        AppError::Conflict(m) => ConnectError::already_exists(m),
         AppError::Unauthorized(m) => ConnectError::permission_denied(m),
         AppError::NotConfigured(m) => ConnectError::failed_precondition(m),
         AppError::Unavailable(m) => {

@@ -131,6 +131,12 @@ async fn check_in(s: &Shared, body: &Bytes, cert: DeviceCert<'_>) -> Response {
             StatusCode::OK.into_response()
         }
         Ok(CheckInReply::BootstrapToken(t)) => plist(fc_apple::bootstrap_token_response(&t)),
+        Ok(CheckInReply::Json(body)) => json(body),
+        // A declaration the device's manifest does not name: Apple's protocol answers 404, and the device syncs again.
+        Err(AppError::NotFound(why)) if message_type == "DeclarativeManagement" => {
+            tracing::info!(message_type, who = who(&identity), status = 404, reason = %why, "declaration not found");
+            StatusCode::NOT_FOUND.into_response()
+        }
         Ok(CheckInReply::NotImplemented) => {
             tracing::info!(message_type, who = who(&identity), status = unsupported.as_u16(), "check-in message not supported");
             unsupported.into_response()
@@ -149,7 +155,15 @@ async fn command_report(s: &Shared, body: &Bytes, cert: DeviceCert<'_>) -> Respo
             return StatusCode::BAD_REQUEST.into_response();
         }
     };
-    match s.device.command_report(&identity, report, cert).await {
+    // The answer to a ProfileList command says which profiles the device has: drift is judged against it.
+    let inventory = (report.status == fc_domain::ReportStatus::Acknowledged).then(|| fc_apple::profile_list_identifiers(&report.raw)).flatten();
+    let result = s.device.command_report(&identity, report, cert).await;
+    if let (Some(ids), Ok(_), Ok(who_is)) = (inventory, &result, identity.resolve()) {
+        if let Err(e) = s.device.record_profile_inventory(&who_is.id, &ids).await {
+            tracing::warn!(error = %e, "could not record a profile list");
+        }
+    }
+    match result {
         Ok(Some(cmd)) => plist(cmd.payload),
         Ok(None) => StatusCode::OK.into_response(),
         Err(e) => refuse(&e, "CommandReport", &identity),
@@ -201,6 +215,11 @@ fn who(i: &Identity) -> &str {
     i.udid.as_deref().or(i.enrollment_id.as_deref()).unwrap_or("")
 }
 
+/// A response with a JSON body.
+fn json(body: Vec<u8>) -> Response {
+    ([(CONTENT_TYPE, HeaderValue::from_static("application/json"))], body).into_response()
+}
+
 /// A response with a plist body.
 fn plist(body: Vec<u8>) -> Response {
     ([(CONTENT_TYPE, HeaderValue::from_static("application/xml"))], body).into_response()
@@ -210,7 +229,7 @@ fn plist(body: Vec<u8>) -> Response {
 pub(crate) fn status_of(e: &AppError) -> StatusCode {
     match e {
         AppError::Unauthorized(_) => NOT_AUTHENTICATED,
-        AppError::Invalid(_) | AppError::NotFound(_) => StatusCode::BAD_REQUEST,
+        AppError::Invalid(_) | AppError::NotFound(_) | AppError::Conflict(_) => StatusCode::BAD_REQUEST,
         AppError::Unavailable(_) | AppError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
         AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }

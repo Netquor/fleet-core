@@ -405,6 +405,16 @@ pub struct Metrics {
     ade_enrollments: Family<OutcomeLabels, Counter>,
     ade_tokens_expiring: Counter,
 
+    reconcile_devices: Family<OutcomeLabels, Counter>,
+    reconcile_commands: Family<KindLabels, Counter>,
+    reconcile_batches: Family<KindLabels, Counter>,
+    reconcile_batch_seconds: Histogram,
+    reconcile_jobs_open: Family<OutcomeLabels, Gauge>,
+    reconcile_dirty: Gauge,
+    ddm_requests: Family<KindLabels, Counter>,
+    ddm_status_reports: Family<OutcomeLabels, Counter>,
+    catalog_refreshes: Family<OutcomeLabels, Counter>,
+
     acme_orders: Family<OutcomeLabels, Counter>,
     acme_attestations: Family<OutcomeLabels, Counter>,
     acme_certificates: Family<OutcomeLabels, Counter>,
@@ -507,6 +517,15 @@ impl Metrics {
             ade_profile_defines: reg!("ade_profile_defines", "Attempts to define an enrollment profile with Apple Business, by outcome (defined, unknown, refused, failed).", Family::default()),
             ade_enrollments: reg!("ade_enrollments", "Requests of devices in Setup Assistant for the enrollment profile, by outcome (issued, unknown_serial, invalid).", Family::default()),
             ade_tokens_expiring: reg!("ade_token_expiry_announcements", "ade_token_expiring events written by this instance.", Counter::default()),
+            reconcile_devices: reg!("reconcile_devices", "Enrollments the reconciler looked at, by outcome (changed: its desired state was rewritten; unchanged; superseded: a newer reconcile had already written it).", Family::default()),
+            reconcile_commands: reg!("reconcile_commands", "Commands the reconciler queued, counted once per enrollment, by kind (declarative_management, install_profile, remove_profile, command).", Family::default()),
+            reconcile_batches: reg!("reconcile_batches", "Reconcile batches (one transaction each), by source (job, dirty).", Family::default()),
+            reconcile_batch_seconds: reg!("reconcile_batch_seconds", "How long a reconcile batch took, from reading its inputs to its commit.", Histogram::new([0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0])),
+            reconcile_jobs_open: reg!("reconcile_jobs_open", "Reconcile jobs not finished, by state (queued, running). Read from the database.", Family::default()),
+            reconcile_dirty: reg!("reconcile_dirty", "Enrollments waiting to be looked at again. Read from the database.", Gauge::default()),
+            ddm_requests: reg!("ddm_requests", "Declarative management requests from devices, by endpoint (tokens, declaration_items, declaration, status).", Family::default()),
+            ddm_status_reports: reg!("ddm_status_reports", "Declarative status reports by outcome (stored, refused).", Family::default()),
+            catalog_refreshes: reg!("catalog_refreshes", "Checks of Apple's schemas and release catalogs, by outcome (updated, unchanged, failed, busy).", Family::default()),
             acme_orders: reg!("acme_orders", "ACME order requests by outcome (opened, repeated, refused: the grant was not good).", Family::default()),
             acme_attestations: reg!("acme_attestations", "Answers to the device-attest-01 challenge by outcome (verified, absent, ignored, or refused_chain, refused_freshness, refused_malformed, refused_key, refused_mismatch).", Family::default()),
             acme_certificates: reg!("acme_certificates", "Certificates issued over ACME, by whether the key was attested (attested, unattested).", Family::default()),
@@ -685,6 +704,35 @@ impl Metrics {
 
     pub(crate) fn account_grant(&self, event: &'static str) {
         self.account_grants.get_or_create(&OutcomeLabels { outcome: event }).inc();
+    }
+
+    pub(crate) fn reconciled(&self, outcome: &'static str, n: usize) {
+        if n > 0 {
+            self.reconcile_devices.get_or_create(&OutcomeLabels { outcome }).inc_by(n as u64);
+        }
+    }
+
+    pub(crate) fn reconcile_commands_queued(&self, kind: &'static str, n: usize) {
+        if n > 0 {
+            self.reconcile_commands.get_or_create(&KindLabels { kind }).inc_by(n as u64);
+        }
+    }
+
+    pub(crate) fn reconcile_batch(&self, source: &'static str, took: Duration) {
+        self.reconcile_batches.get_or_create(&KindLabels { kind: source }).inc();
+        self.reconcile_batch_seconds.observe(took.as_secs_f64());
+    }
+
+    pub(crate) fn ddm_request(&self, endpoint: &'static str) {
+        self.ddm_requests.get_or_create(&KindLabels { kind: endpoint }).inc();
+    }
+
+    pub(crate) fn ddm_status(&self, outcome: &'static str) {
+        self.ddm_status_reports.get_or_create(&OutcomeLabels { outcome }).inc();
+    }
+
+    pub(crate) fn catalog_refresh(&self, outcome: &'static str) {
+        self.catalog_refreshes.get_or_create(&OutcomeLabels { outcome }).inc();
     }
 
     pub(crate) fn account_enrollment(&self, outcome: &'static str) {
@@ -883,6 +931,10 @@ impl App {
         let (soonest, tokens) = fc_store::ade::expiry_stats(&mut c).await?;
         m.ade_tokens.set(tokens);
         m.ade_token_expiry.set(soonest.unwrap_or(0.0));
+        let (queued, running, _) = fc_store::desired::job_summary(&mut c).await?;
+        m.reconcile_jobs_open.get_or_create(&OutcomeLabels { outcome: "queued" }).set(queued);
+        m.reconcile_jobs_open.get_or_create(&OutcomeLabels { outcome: "running" }).set(running);
+        m.reconcile_dirty.set(fc_store::desired::dirty_count(&mut c).await?);
         Ok(())
     }
 }

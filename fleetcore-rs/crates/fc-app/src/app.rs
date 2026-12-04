@@ -88,6 +88,17 @@ pub(crate) struct Inner {
     pub acme_crypto: OnceLock<Arc<dyn AcmeCrypto>>,
     /// Set by the binary to replace the default sign-in step of account-driven enrollment (the bearer grant).
     pub account_auth: OnceLock<Arc<dyn crate::account::AccountAuthenticator>>,
+    /// Set once by the binary; without it desired state cannot make commands or profiles (the use cases say so).
+    pub plist_encoder: OnceLock<Arc<dyn crate::ports::PlistEncoder>>,
+    /// Set by the binary; without it the catalogs are never fetched (the built-in snapshot and what is stored are used).
+    pub catalog_source: OnceLock<Arc<dyn crate::ports::CatalogSource>>,
+    /// Apple's schemas, the overrides and the releases in use (see `catalog.rs`).
+    pub catalog: ArcSwap<crate::catalog::CatalogView>,
+    pub catalog_loaded: AtomicBool,
+    /// Wakes the reconcile workers: a change was made on this instance.
+    pub reconcile_wake: Notify,
+    /// A diagnostic for measurements: when set, the largest number of rows a reconcile batch had written when it committed.
+    pub batch_writes: OnceLock<Arc<std::sync::atomic::AtomicI64>>,
 }
 
 /// The certificate a device request came with, as the edge read it, and the URL parameters it was sent to. Plain
@@ -173,6 +184,12 @@ impl App {
                 ade_wake: Notify::new(),
                 acme_crypto: OnceLock::new(),
                 account_auth: OnceLock::new(),
+                plist_encoder: OnceLock::new(),
+                catalog_source: OnceLock::new(),
+                catalog: ArcSwap::from_pointee(crate::catalog::CatalogView::builtin()),
+                catalog_loaded: AtomicBool::new(false),
+                reconcile_wake: Notify::new(),
+                batch_writes: OnceLock::new(),
             }),
         }
     }

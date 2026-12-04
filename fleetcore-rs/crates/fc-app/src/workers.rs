@@ -53,6 +53,9 @@ pub struct HousekeepingReport {
     pub acme_accounts_pruned: u64,
     /// Account-driven enrollment grants deleted (expired or revoked more than a day ago).
     pub account_grants_pruned: u64,
+    /// Finished reconcile jobs and the declaration bodies of deleted blueprints deleted.
+    pub reconcile_jobs_pruned: u64,
+    pub declaration_bodies_pruned: u64,
 }
 
 /// ACME rows are deleted this many at a time, so a pass over a million dead orders is many short statements and never one
@@ -202,6 +205,24 @@ impl App {
                 break;
             }
         }
+        let mut reconcile_jobs_pruned = 0;
+        let job_keep = Duration::from_secs(s.get_i64("desired.job_retention_seconds").unwrap_or(604_800).max(60) as u64);
+        for _ in 0..PRUNE_BATCHES {
+            let n = fc_store::desired::prune_jobs(&mut c, job_keep, PRUNE_BATCH).await?;
+            reconcile_jobs_pruned += n;
+            if (n as i64) < PRUNE_BATCH {
+                break;
+            }
+        }
+        let mut declaration_bodies_pruned = 0;
+        let body_keep = Duration::from_secs(s.get_i64("desired.body_retention_seconds").unwrap_or(604_800).max(3600) as u64);
+        for _ in 0..PRUNE_BATCHES {
+            let n = fc_store::desired::prune_bodies(&mut c, body_keep, PRUNE_BATCH).await?;
+            declaration_bodies_pruned += n;
+            if (n as i64) < PRUNE_BATCH {
+                break;
+            }
+        }
         Ok(Some(HousekeepingReport {
             partitions_created,
             partitions_dropped,
@@ -213,6 +234,8 @@ impl App {
             acme_orders_pruned: acme.orders,
             acme_accounts_pruned: acme.accounts,
             account_grants_pruned,
+            reconcile_jobs_pruned,
+            declaration_bodies_pruned,
         }))
     }
 
@@ -280,6 +303,10 @@ impl App {
             tokio::spawn(sampler_loop(app.clone(), rx.clone())),
             tokio::spawn(event_notifier(app.clone(), rx.clone())),
             tokio::spawn(crate::ade::ade_loop(app.clone(), rx.clone())),
+            tokio::spawn(crate::catalog::catalog_loop(app.clone(), rx.clone())),
+            tokio::spawn(crate::desired::reconcile_job_loop(app.clone(), rx.clone())),
+            tokio::spawn(crate::desired::reconcile_dirty_loop(app.clone(), rx.clone())),
+            tokio::spawn(crate::compliance::compliance_loop(app.clone(), rx.clone())),
             tokio::spawn(repush_loop(app, rx)),
         ];
         Background { app: self.clone(), stop: tx, handles }

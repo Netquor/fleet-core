@@ -7,6 +7,7 @@ mod authority;
 mod cert_exceptions;
 mod command;
 mod convert;
+mod desired;
 mod enrollment;
 mod enrollment_link;
 mod enrollment_origin;
@@ -39,5 +40,10 @@ pub(crate) fn connect_router(shared: Arc<Shared>) -> Router {
         .add_service(Arc::new(apple_business::AppleBusiness(shared.clone())))
         .add_service(Arc::new(account_enrollment::AccountEnrollments(shared.clone())))
         .add_service(Arc::new(enrollment_origin::EnrollmentOrigins(shared.clone())))
+        .add_service(Arc::new(desired::Groups(shared.clone())))
+        .add_service(Arc::new(desired::Blueprints(shared.clone())))
+        .add_service(Arc::new(desired::Reconcile(shared.clone())))
+        .add_service(Arc::new(desired::Compliances(shared.clone())))
+        .add_service(Arc::new(desired::Catalogs(shared.clone())))
         .add_service(Arc::new(system::System(shared.clone())))
 }

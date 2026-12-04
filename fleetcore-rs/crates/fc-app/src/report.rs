@@ -90,6 +90,10 @@ impl App {
                 crate::checkin::with_params(&mut payload, cert);
                 let e = Event { kind: EventKind::CommandResult, enrollment_id: id.clone(), payload, raw: Some(report.raw) };
                 self.append_event(&mut tx, &e).await?;
+                // An answer to a profile or command the reconciler sent moves that item's state on.
+                if uuid.starts_with(fc_domain::desired::RECONCILE_UUID_PREFIX) {
+                    self.settle_classic(&mut tx, id.as_str(), uuid, report.status).await?;
+                }
             }
         }
         let next = commands::peek_next(&mut tx, id, include).await?;

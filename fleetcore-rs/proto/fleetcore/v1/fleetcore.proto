@@ -1043,3 +1043,565 @@ message ListEnrollmentOriginsResponse {
   repeated EnrollmentOrigin origins = 1;
   string next_page_token = 2;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Desired state: groups, blueprints, the reconciler, drift, and the catalogs they are judged by.
+// ---------------------------------------------------------------------------------------------------------------
+
+service GroupService {
+  rpc Create(CreateGroupRequest) returns (Group);
+  rpc Get(GetGroupRequest) returns (Group);
+  // Keyset paging by id.
+  rpc List(ListGroupsRequest) returns (ListGroupsResponse);
+  rpc Update(UpdateGroupRequest) returns (Group);
+  // Refused while a blueprint is assigned to the group.
+  rpc Delete(DeleteGroupRequest) returns (DeleteGroupResponse);
+  // Adds and removes any number of members (up to 50,000 ids a call) in one transaction. This is also how a product that
+  // computes a smart group pushes its membership: fleetcore stores and acts on membership and does not evaluate queries.
+  rpc ChangeMembers(ChangeGroupMembersRequest) returns (ChangeGroupMembersResponse);
+  // Keyset paging by enrollment id.
+  rpc ListMembers(ListGroupMembersRequest) returns (ListGroupMembersResponse);
+  rpc GroupsOf(GroupsOfEnrollmentRequest) returns (GroupsOfEnrollmentResponse);
+}
+
+enum GroupKind {
+  GROUP_KIND_UNSPECIFIED = 0;
+  // Kept by hand or by a script through ChangeMembers.
+  GROUP_KIND_STATIC = 1;
+  // Computed by a product, which pushes the membership through ChangeMembers. external_ref names it there.
+  GROUP_KIND_COMPUTED = 2;
+}
+
+message Group {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  GroupKind kind = 4;
+  string external_ref = 5;
+  // Exact: kept by the database whatever removes a member.
+  int64 member_count = 6;
+  google.protobuf.Timestamp created_at = 7;
+  string created_by = 8;
+  google.protobuf.Timestamp updated_at = 9;
+}
+
+message CreateGroupRequest {
+  string name = 1;
+  string description = 2;
+  GroupKind kind = 3;
+  string external_ref = 4;
+}
+
+message GetGroupRequest {
+  string id = 1;
+}
+
+message ListGroupsRequest {
+  uint32 limit = 1;
+  string page_token = 2;
+  // Only groups whose name starts with this.
+  string name_prefix = 3;
+}
+
+message ListGroupsResponse {
+  repeated Group groups = 1;
+  string next_page_token = 2;
+}
+
+message UpdateGroupRequest {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  string external_ref = 4;
+}
+
+message DeleteGroupRequest {
+  string id = 1;
+}
+
+message DeleteGroupResponse {}
+
+message ChangeGroupMembersRequest {
+  string id = 1;
+  repeated string add_enrollment_ids = 2;
+  repeated string remove_enrollment_ids = 3;
+}
+
+message ChangeGroupMembersResponse {
+  uint32 added = 1;
+  uint32 removed = 2;
+  // Ids to add that are not enrollments here. Nothing was done for them.
+  repeated string unknown_ids = 3;
+  // Ids already members (to add) or not members (to remove).
+  uint32 unchanged = 4;
+  // Enrollments the reconciler will look at because a blueprint is assigned to the group.
+  uint32 reconciling = 5;
+}
+
+message ListGroupMembersRequest {
+  string id = 1;
+  uint32 limit = 2;
+  string page_token = 3;
+}
+
+message ListGroupMembersResponse {
+  repeated string enrollment_ids = 1;
+  string next_page_token = 2;
+}
+
+message GroupsOfEnrollmentRequest {
+  string enrollment_id = 1;
+}
+
+message GroupsOfEnrollmentResponse {
+  repeated Group groups = 1;
+}
+
+service BlueprintService {
+  rpc Create(CreateBlueprintRequest) returns (Blueprint);
+  rpc Get(GetBlueprintRequest) returns (Blueprint);
+  rpc List(ListBlueprintsRequest) returns (ListBlueprintsResponse);
+  // Replaces the definition and raises the revision. A change that can alter what devices should have queues a reconcile
+  // job for everything the blueprint is assigned to, in the same transaction.
+  rpc Update(UpdateBlueprintRequest) returns (UpdateBlueprintResponse);
+  rpc Delete(DeleteBlueprintRequest) returns (DeleteBlueprintResponse);
+  // Assigns to groups (every member) and to single enrollments.
+  rpc Assign(AssignBlueprintRequest) returns (AssignBlueprintResponse);
+  rpc Unassign(AssignBlueprintRequest) returns (AssignBlueprintResponse);
+  rpc ListAssignments(ListAssignmentsRequest) returns (ListAssignmentsResponse);
+  // How many enrollments a change would make the reconciler look at, before it is made. Writes nothing.
+  rpc DryRun(DryRunRequest) returns (DryRunResponse);
+}
+
+enum BlueprintItemKind {
+  BLUEPRINT_ITEM_KIND_UNSPECIFIED = 0;
+  // A declarative configuration or management declaration (declaration_type, payload_json, no_activation, predicate).
+  BLUEPRINT_ITEM_KIND_DECLARATION = 1;
+  // Data a configuration refers to as "$asset:<item id>" (declaration_type, payload_json).
+  BLUEPRINT_ITEM_KIND_ASSET = 2;
+  // A classic configuration profile, installed with InstallProfile (profile).
+  BLUEPRINT_ITEM_KIND_PROFILE = 3;
+  // Moves devices to a release by a deadline (target, deadline_days, deadline_hour, details_url).
+  BLUEPRINT_ITEM_KIND_OS_UPDATE = 4;
+  // Any MDM command, sent once for each change of the item (request_type, params_json).
+  BLUEPRINT_ITEM_KIND_COMMAND = 5;
+}
+
+message BlueprintItem {
+  // Unique within the blueprint; part of declaration identifiers: letters, digits, '-' and '_'.
+  string id = 1;
+  string name = 2;
+  BlueprintItemKind kind = 3;
+  string declaration_type = 4;
+  string payload_json = 5;
+  bool no_activation = 6;
+  string predicate = 7;
+  // The .mobileconfig (XML or binary property list, not CMS-signed).
+  bytes profile = 8;
+  // Read from the profile.
+  string profile_identifier = 9;
+  string request_type = 10;
+  string params_json = 11;
+  // "latest", "latest-in-major" or a version such as 18.1.
+  string target = 12;
+  uint32 deadline_days = 13;
+  uint32 deadline_hour = 14;
+  string details_url = 15;
+  // The item's content hash (output only).
+  string hash = 16;
+}
+
+message Blueprint {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  // A disabled blueprint is assigned and kept, and puts nothing on any device.
+  bool enabled = 4;
+  // When two blueprints put the same profile (or a declaration type Apple allows only once) on a device, the higher
+  // priority wins.
+  int32 priority = 5;
+  repeated BlueprintItem items = 6;
+  // Extra status items devices in scope are asked to report.
+  repeated string status_items = 7;
+  // Leave profiles installed when a device leaves the blueprint, or the blueprint is deleted or disabled.
+  bool keep_on_leave = 8;
+  int64 revision = 9;
+  // When the items last changed: update deadlines count from here when it is later than the release.
+  google.protobuf.Timestamp rollout_at = 10;
+  google.protobuf.Timestamp created_at = 11;
+  string created_by = 12;
+  google.protobuf.Timestamp updated_at = 13;
+  string updated_by = 14;
+}
+
+message CreateBlueprintRequest {
+  string name = 1;
+  string description = 2;
+  bool enabled = 3;
+  int32 priority = 4;
+  repeated BlueprintItem items = 5;
+  repeated string status_items = 6;
+  bool keep_on_leave = 7;
+}
+
+message GetBlueprintRequest {
+  string id = 1;
+}
+
+message ListBlueprintsRequest {
+  uint32 limit = 1;
+  string page_token = 2;
+}
+
+message ListBlueprintsResponse {
+  repeated Blueprint blueprints = 1;
+  string next_page_token = 2;
+}
+
+message UpdateBlueprintRequest {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  bool enabled = 4;
+  int32 priority = 5;
+  repeated BlueprintItem items = 6;
+  repeated string status_items = 7;
+  bool keep_on_leave = 8;
+  // Refuse the update if the blueprint is not at this revision (0: do not check).
+  int64 expected_revision = 9;
+}
+
+message UpdateBlueprintResponse {
+  Blueprint blueprint = 1;
+  // The reconcile job the change queued, 0 if it changes nothing on any device.
+  int64 reconcile_job_id = 2;
+}
+
+message DeleteBlueprintRequest {
+  string id = 1;
+}
+
+message DeleteBlueprintResponse {
+  int64 reconcile_job_id = 1;
+}
+
+message AssignBlueprintRequest {
+  string blueprint_id = 1;
+  repeated string group_ids = 2;
+  repeated string enrollment_ids = 3;
+}
+
+message AssignBlueprintResponse {
+  // New (or removed) assignments of groups and of enrollments.
+  uint32 groups = 1;
+  uint32 enrollments = 2;
+  // Already assigned (or not assigned).
+  uint32 unchanged = 3;
+  // The job that looks at the groups' members; 0 if none. Enrollments are looked at without a job.
+  int64 reconcile_job_id = 4;
+}
+
+message Assignment {
+  string blueprint_id = 1;
+  // "group" or "enrollment".
+  string target_kind = 2;
+  string target_id = 3;
+  google.protobuf.Timestamp created_at = 4;
+  string created_by = 5;
+}
+
+message ListAssignmentsRequest {
+  string blueprint_id = 1;
+  uint32 limit = 2;
+  string page_token = 3;
+}
+
+message ListAssignmentsResponse {
+  repeated Assignment assignments = 1;
+  string next_page_token = 2;
+}
+
+enum DryRunKind {
+  DRY_RUN_KIND_UNSPECIFIED = 0;
+  // Assign blueprint_id to group_ids and enrollment_ids.
+  DRY_RUN_KIND_ASSIGN = 1;
+  DRY_RUN_KIND_UNASSIGN = 2;
+  // Edit, enable, disable or delete blueprint_id: everything it is assigned to.
+  DRY_RUN_KIND_EDIT = 3;
+  // Change members_changing members of group_id.
+  DRY_RUN_KIND_MEMBERS = 4;
+}
+
+message DryRunRequest {
+  DryRunKind kind = 1;
+  string blueprint_id = 2;
+  repeated string group_ids = 3;
+  repeated string enrollment_ids = 4;
+  string group_id = 5;
+  uint32 members_changing = 6;
+}
+
+message DryRunResponse {
+  // At most this many enrollments (the groups' member counts added up: one in two groups counts twice). Instant.
+  int64 upper_bound = 1;
+  // Exactly this many distinct device channels, when it could be counted within a few seconds.
+  bool exact_known = 2;
+  int64 exact = 3;
+  uint32 groups = 4;
+  uint32 enrollments = 5;
+}
+
+service ReconcileService {
+  // Newest first.
+  rpc ListJobs(ListReconcileJobsRequest) returns (ListReconcileJobsResponse);
+  rpc GetJob(GetReconcileJobRequest) returns (ReconcileJob);
+  // What is waiting, without paging anything.
+  rpc Status(ReconcileStatusRequest) returns (ReconcileStatusResponse);
+  // Looks again at everything a blueprint is assigned to; retry_failed also sends again what failed unchanged.
+  rpc ReconcileBlueprint(ReconcileBlueprintRequest) returns (ReconcileJob);
+  rpc ReconcileEverything(ReconcileEverythingRequest) returns (ReconcileJob);
+  // Tells fleetcore what it cannot learn from the device (a product reads IsSupervised from DeviceInformation).
+  rpc SetEnrollmentFacts(SetEnrollmentFactsRequest) returns (SetEnrollmentFactsResponse);
+}
+
+message ReconcileJob {
+  int64 id = 1;
+  string reason = 2;
+  string requested_by = 3;
+  // "queued", "running", "done" or "failed".
+  string state = 4;
+  // The targets as JSON.
+  string targets_json = 5;
+  bool retry_failed = 6;
+  // Devices it expects to look at, when known (an upper bound), and how many it has looked at, rewritten, and queued
+  // commands for.
+  int64 estimate = 7;
+  bool estimate_known = 8;
+  int64 processed = 9;
+  int64 changed = 10;
+  int64 commands = 11;
+  int64 batches = 12;
+  string holder = 13;
+  string error = 14;
+  google.protobuf.Timestamp created_at = 15;
+  google.protobuf.Timestamp started_at = 16;
+  google.protobuf.Timestamp finished_at = 17;
+}
+
+message ListReconcileJobsRequest {
+  uint32 limit = 1;
+  // The id of the last job of the previous page, as text.
+  string page_token = 2;
+  bool open_only = 3;
+}
+
+message ListReconcileJobsResponse {
+  repeated ReconcileJob jobs = 1;
+  string next_page_token = 2;
+}
+
+message GetReconcileJobRequest {
+  int64 id = 1;
+}
+
+message ReconcileStatusRequest {}
+
+message ReconcileStatusResponse {
+  int64 jobs_queued = 1;
+  int64 jobs_running = 2;
+  double oldest_queued_seconds = 3;
+  // Enrollments waiting to be looked at again.
+  int64 dirty = 4;
+}
+
+message ReconcileBlueprintRequest {
+  string blueprint_id = 1;
+  bool retry_failed = 2;
+}
+
+message ReconcileEverythingRequest {}
+
+message SetEnrollmentFactsRequest {
+  string enrollment_id = 1;
+  // macOS, iOS, iPadOS, tvOS, watchOS or visionOS; empty leaves it as it is (it is read from the model).
+  string platform = 2;
+  bool has_supervised = 3;
+  bool supervised = 4;
+  string os_version = 5;
+  string model = 6;
+}
+
+message SetEnrollmentFactsResponse {
+  bool changed = 1;
+}
+
+service ComplianceService {
+  // One enrollment: per blueprint and per item, computed now from what is stored.
+  rpc GetEnrollment(GetEnrollmentComplianceRequest) returns (EnrollmentCompliance);
+  // How many devices are in each state, per blueprint, from the last complete roll-up. Never scans devices.
+  rpc GetCounts(GetComplianceCountsRequest) returns (ComplianceCounts);
+  // Asks for a roll-up now.
+  rpc RequestRollup(RequestComplianceRollupRequest) returns (RequestComplianceRollupResponse);
+}
+
+enum ComplianceState {
+  COMPLIANCE_STATE_UNSPECIFIED = 0;
+  COMPLIANCE_STATE_NOT_APPLICABLE = 1;
+  COMPLIANCE_STATE_COMPLIANT = 2;
+  COMPLIANCE_STATE_PENDING = 3;
+  COMPLIANCE_STATE_FAILED = 4;
+  // Confirmed once, and the device's own report now says otherwise.
+  COMPLIANCE_STATE_DRIFTED = 5;
+}
+
+message ItemCompliance {
+  string blueprint_id = 1;
+  string item_id = 2;
+  string kind = 3;
+  ComplianceState state = 4;
+  string detail = 5;
+}
+
+message BlueprintStanding {
+  string blueprint_id = 1;
+  ComplianceState state = 2;
+  repeated ItemCompliance items = 3;
+}
+
+message GetEnrollmentComplianceRequest {
+  string enrollment_id = 1;
+}
+
+message EnrollmentCompliance {
+  string enrollment_id = 1;
+  // The declarations token the server wants the device to have, and when it last changed.
+  string declarations_token = 2;
+  google.protobuf.Timestamp token_at = 3;
+  google.protobuf.Timestamp reported_at = 4;
+  string os_version = 5;
+  string update_state = 6;
+  repeated BlueprintStanding blueprints = 7;
+}
+
+message StateCount {
+  ComplianceState state = 1;
+  int64 devices = 2;
+}
+
+message BlueprintCounts {
+  string blueprint_id = 1;
+  repeated StateCount counts = 2;
+}
+
+message GetComplianceCountsRequest {
+  // Empty: every blueprint.
+  string blueprint_id = 1;
+}
+
+message ComplianceCounts {
+  repeated BlueprintCounts blueprints = 1;
+  // When the roll-up these counts come from finished (unset if none has), how many devices it looked at and how long it took.
+  google.protobuf.Timestamp as_of = 2;
+  int64 scanned = 3;
+  int64 duration_ms = 4;
+  // A roll-up is under way and has looked at this many devices so far.
+  bool running = 5;
+  int64 running_scanned = 6;
+}
+
+message RequestComplianceRollupRequest {}
+
+message RequestComplianceRollupResponse {}
+
+service CatalogService {
+  rpc GetSchemaStatus(GetSchemaStatusRequest) returns (SchemaStatus);
+  rpc GetReleaseStatus(GetReleaseStatusRequest) returns (ReleaseStatus);
+  rpc ListReleases(ListReleasesRequest) returns (ListReleasesResponse);
+  // Looks at Apple now (the catalog lease allows one instance at a time).
+  rpc Refresh(RefreshCatalogRequest) returns (RefreshCatalogResponse);
+  rpc ListOverrides(ListOverridesRequest) returns (ListOverridesResponse);
+  rpc PutOverride(PutOverrideRequest) returns (PutOverrideResponse);
+  rpc DeleteOverride(DeleteOverrideRequest) returns (DeleteOverrideResponse);
+}
+
+message GetSchemaStatusRequest {}
+
+message SchemaStatus {
+  // The commit of apple/device-management in use, or builtin-<date>.
+  string reference = 1;
+  string fetched_at = 2;
+  // "builtin" (the snapshot in the binary) or "stored" (one that was fetched).
+  string source = 3;
+  uint32 profile_payloads = 4;
+  uint32 declarations = 5;
+  uint32 status_items = 6;
+  google.protobuf.Timestamp last_check_at = 7;
+  string last_error = 8;
+}
+
+message GetReleaseStatusRequest {}
+
+message ReleaseStatus {
+  uint32 releases = 1;
+  // GDMF has been read: only releases it offers can be enforced.
+  bool offered_known = 2;
+  google.protobuf.Timestamp last_check_at = 3;
+  string last_error = 4;
+}
+
+message OsRelease {
+  string platform = 1;
+  string version = 2;
+  string build = 3;
+  google.protobuf.Timestamp published_at = 4;
+  google.protobuf.Timestamp expires_at = 5;
+  uint32 devices = 6;
+  string source = 7;
+}
+
+message ListReleasesRequest {
+  // Empty: every platform.
+  string platform = 1;
+}
+
+message ListReleasesResponse {
+  repeated OsRelease releases = 1;
+}
+
+message RefreshCatalogRequest {
+  bool schemas = 1;
+  bool releases = 2;
+}
+
+message RefreshCatalogResponse {
+  // "updated", "unchanged", "failed", "skipped" or "busy".
+  string schemas = 1;
+  string releases = 2;
+  uint32 jobs = 3;
+}
+
+message ApplicabilityOverride {
+  string id = 1;
+  // A payload type or preference domain, or a prefix ending in "*".
+  string pattern = 2;
+  repeated string platforms = 3;
+  string note = 4;
+}
+
+message ListOverridesRequest {}
+
+message ListOverridesResponse {
+  repeated ApplicabilityOverride overrides = 1;
+}
+
+message PutOverrideRequest {
+  ApplicabilityOverride rule = 1;
+}
+
+message PutOverrideResponse {}
+
+message DeleteOverrideRequest {
+  string id = 1;
+}
+
+message DeleteOverrideResponse {}

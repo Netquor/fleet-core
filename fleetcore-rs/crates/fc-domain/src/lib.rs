@@ -5,14 +5,24 @@
 
 pub mod acme;
 pub mod ade;
+pub mod applicability;
+pub mod blueprint;
 pub mod checkin;
 pub mod command;
+pub mod compliance;
+pub mod ddm;
+pub mod desired;
 pub mod enroll;
 pub mod enrollment;
-pub mod link;
 pub mod event;
+pub mod group;
+pub mod link;
+pub mod osrelease;
+pub mod platform;
+pub mod plist_value;
 pub mod push;
 pub mod restrict;
+pub mod schema;
 
 pub use checkin::{CheckIn, Identity, TokenUpdate};
 pub use command::{Command, CommandReport, QueueState, ReportStatus};

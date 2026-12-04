@@ -9,6 +9,9 @@ pub enum AppError {
     Unauthorized(String),
     #[error("not found: {0}")]
     NotFound(String),
+    /// A name is taken, or the thing changed since the caller read it (409, `already_exists` or `aborted`).
+    #[error("{0}")]
+    Conflict(String),
     /// The request is malformed or breaks a protocol rule (400, `invalid_argument`).
     #[error("{0}")]
     Invalid(String),
@@ -48,6 +51,7 @@ impl From<StoreError> for AppError {
         match e {
             StoreError::Db(e) => e.into(),
             StoreError::Ambiguous(m) => AppError::Invalid(m),
+            StoreError::Conflict(m) => AppError::Conflict(m),
             other => AppError::Internal(other.to_string()),
         }
     }

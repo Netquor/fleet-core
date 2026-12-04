@@ -600,7 +600,12 @@ async fn bootstrap_tokens_are_sealed_at_rest() {
     let evs = events_of(&r.pool, &d).await;
     let ev = evs.iter().find(|e| e.0 == "bootstrap_token").unwrap();
     assert_eq!(ev.2, None);
-    for m in [CheckIn::DeclarativeManagement { endpoint: "tokens".into(), data: vec![] }, CheckIn::GetToken { service_type: "x".into(), parameters: vec![] }, CheckIn::UserAuthenticate { digest_response: None }] {
+    // Declarative management is served now: a device with nothing assigned is told it has no declarations.
+    match r.app.check_in(&dev(&d), CheckIn::DeclarativeManagement { endpoint: "tokens".into(), data: vec![] }, b"", DeviceCert::sha(&c)).await.unwrap() {
+        CheckInReply::Json(b) => assert!(String::from_utf8_lossy(&b).contains("DeclarationsToken")),
+        other => panic!("{other:?}"),
+    }
+    for m in [CheckIn::GetToken { service_type: "x".into(), parameters: vec![] }, CheckIn::UserAuthenticate { digest_response: None }] {
         assert_eq!(r.app.check_in(&dev(&d), m, b"", DeviceCert::sha(&c)).await.unwrap(), CheckInReply::NotImplemented);
     }
     // The enrollment must be authenticated even for those.

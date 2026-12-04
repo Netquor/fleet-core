@@ -443,6 +443,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
     .starting_with(&["https://", "http://"]),
     SettingDef::seconds("account.grant_seconds", 300, 10, 3600, "How long a minted grant can be redeemed when the mint call does not say."),
     SettingDef::seconds("account.token_seconds", 900, 30, 86_400, "How long a device's access token works after its grant was redeemed: the time in which the device must fetch its enrollment profile."),
+    SettingDef::int("desired.reconcile_batch", 2000, 10, 10_000, "Enrollments the reconciler looks at in one transaction. Each batch is a fixed number of statements however many enrollments it holds, and holds that many rows' locks until it commits: smaller means shorter locks, larger means fewer round trips."),
+    SettingDef::seconds("desired.lease_seconds", 60, 5, 3600, "How long an instance holds a reconcile job without renewing it (every batch renews it). A job whose holder stopped is taken over by another instance after this."),
+    SettingDef::int("desired.poll_interval_ms", 2000, 50, 60_000, "How long the reconcile workers sleep, in milliseconds, when there is nothing to do (they are also woken at once by a change made on the same instance)."),
+    SettingDef::seconds("desired.compliance_interval_seconds", 60, 5, 86_400, "How often the compliance counts are recomputed (a complete pass over every device that has state, in batches). Reads of the counts never scan; they say when they were computed. A pass can also be asked for."),
+    SettingDef::int("desired.compliance_batch", 2000, 10, 10_000, "Devices the compliance roll-up reads per statement."),
+    SettingDef::seconds("desired.job_retention_seconds", 604_800, 60, 31_536_000, "How long a finished reconcile job is kept for people to read."),
+    SettingDef::seconds("desired.body_retention_seconds", 604_800, 3600, 31_536_000, "How long the declarations of a deleted blueprint are kept before housekeeping deletes them."),
+    SettingDef::int("catalog.schemas_refresh_hours", 24, 0, 8760, "How often the Apple device-management schemas are checked for a new release and replaced. 0 turns it off (the snapshot built into the binary, or the last one fetched, stays in use)."),
+    SettingDef::int("catalog.releases_refresh_hours", 6, 0, 8760, "How often Apple's operating-system release feed and GDMF are read. 0 turns it off."),
+    SettingDef::text("catalog.schemas_ref", "release", "The branch, tag or commit of github.com/apple/device-management the schemas follow. release is the branch Apple publishes releases on.").checked(not_blank),
+    SettingDef::text("catalog.github_api_url", "https://api.github.com", "Where the schemas' commit is looked up. Change it only to reach a test server.").starting_with(&["https://", "http://"]),
+    SettingDef::text("catalog.github_download_url", "https://codeload.github.com", "Where the schemas' archive is downloaded from. Change it only to reach a test server.").starting_with(&["https://", "http://"]),
+    SettingDef::text("catalog.releases_feed_url", "https://developer.apple.com/news/releases/rss/releases.rss", "Apple's public releases feed.").starting_with(&["https://", "http://"]),
+    SettingDef::text("catalog.gdmf_url", "https://gdmf.apple.com/v2/pmv", "Apple's software lookup service (GDMF): the releases on offer, with their hardware and expiry.").starting_with(&["https://", "http://"]),
     SettingDef::int("push.batch", 500, 1, 5000, "Wake-ups one instance claims and sends per round."),
     SettingDef::seconds(
         "push.lease_seconds",
@@ -480,6 +494,14 @@ pub static DEFINITIONS: &[SettingDef] = &[
     )
     .restart(),
 ];
+
+fn not_blank(v: &str) -> std::result::Result<(), &'static str> {
+    if v.trim().is_empty() {
+        Err("must not be empty")
+    } else {
+        Ok(())
+    }
+}
 
 pub fn definition(key: &str) -> Option<&'static SettingDef> {
     DEFINITIONS.iter().find(|d| d.key == key)

@@ -689,6 +689,10 @@ async fn revoking_by_enrollment_or_by_code_and_a_renewed_certificate_keeps_the_d
 async fn without_an_authority_nothing_enrolls_and_the_instance_says_so() {
     let _g = SERIAL.lock().await;
     let pool = pool().await;
+    // Default settings and no authority, whatever the test before this one left behind.
+    for sql in ["DELETE FROM authority", "DELETE FROM settings"] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
     let app = App::new(pool.clone(), Arc::new(NoPush), Arc::new(SystemClock), Arc::new(PlainSealer), Config::default());
     app.reload_settings().await.unwrap();
     assert!(!app.authority_expected() && !app.authority_ready());

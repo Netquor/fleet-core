@@ -28,6 +28,11 @@ fc-push.workspace = true
 fc-store.workspace = true
 fc-domain.workspace = true
 async-trait.workspace = true
+flate2 = "1"
+reqwest = "0.13"
+serde_json.workspace = true
+serde_yaml = "0.9"
+tar = "0.4"
 aes-gcm = "0.10"
 anyhow.workspace = true
 axum.workspace = true
@@ -49,12 +54,10 @@ der = { version = "0.7", features = ["pem", "oid"] }
 futures.workspace = true
 plist.workspace = true
 rcgen = "0.14"
-reqwest = "0.13"
 sha2.workspace = true
 spki = "0.7"
 uuid.workspace = true
 x509-cert = "0.2.5"
-serde_json.workspace = true
 # The SCEP client of fc-pki's tests is included as test code (tests/e2e.rs, `scep_client`); it needs these.
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc", "std"] }

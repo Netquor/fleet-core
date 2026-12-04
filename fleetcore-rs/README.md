@@ -63,7 +63,7 @@ Device endpoints (called by enrolled devices):
 | Path | Purpose |
 | --- | --- |
 | `PUT` or `POST /mdm` | MDM check-in and command responses |
-| `PUT` or `POST /checkin` | MDM check-in (Authenticate, TokenUpdate, CheckOut) |
+| `PUT` or `POST /checkin` | MDM check-in (Authenticate, TokenUpdate, CheckOut, DeclarativeManagement) |
 | `GET /enroll?code=...` | The enrollment profile for a code (no API key; the code is the authorization). 404 for an unknown, expired, used-up or revoked code |
 | `POST /enroll/ade/{profile}` | What a device in Setup Assistant posts (its machine info, signed by its Apple-issued certificate); answers the MDM enrollment profile. Every refusal is 400. See "Apple Business" below |
 | `GET` or `POST /scep` | SCEP (`operation=GetCACaps`, `GetCACert`, `PKIOperation`): how a device gets its certificate |
@@ -218,6 +218,80 @@ Measured on the build VM (16 cores, release build, PostgreSQL on the same machin
 | SCEP enrollments (PKIOperation: open, decide, issue, record, reply) | about 530 per second on one instance (p50 117 ms, p99 202 ms at 64 in flight) |
 | The rest of the load test (Authenticate, TokenUpdate, Idle, Acknowledged) over two instances | about 930 and 1,020 requests per second |
 
+## Desired state: groups, blueprints, declarative management
+
+A blueprint is a named, versioned bundle of what devices should have (declarations, classic configuration profiles, an operating-system update, one-shot commands). It is assigned to groups and to single enrollments; fleetcore keeps every enrollment in scope true to it: it works out, per device, what applies (platform, OS version, supervision, kind of enrollment, Apple's schemas), stores that, and queues only what changed. The design, the reconciler's batching and the drift counts are in "Desired state" in `ARCHITECTURE.md`.
+
+```sh
+# A group, and members: one call adds and removes any number (up to 50,000 ids), in one transaction. A product that computes a
+# smart group pushes its membership through the same call (kind GROUP_KIND_COMPUTED, externalRef naming it in the product).
+call GroupService/Create '{"name":"Engineering"}'                       # -> {"id":"<group id>", ...}
+call GroupService/ChangeMembers '{"id":"<group id>","addEnrollmentIds":["<udid>","<udid>"],"removeEnrollmentIds":[]}'
+
+# A blueprint. A declaration's payload is Apple's JSON; a profile is a .mobileconfig (base64 in JSON); a command is any MDM command.
+call BlueprintService/Create '{"name":"Baseline","enabled":true,"items":[
+  {"id":"passcode","kind":"BLUEPRINT_ITEM_KIND_DECLARATION","declarationType":"com.apple.configuration.passcode.settings","payloadJson":"{\"MinimumLength\":8}"},
+  {"id":"update","kind":"BLUEPRINT_ITEM_KIND_OS_UPDATE","target":"latest-in-major","deadlineDays":7,"deadlineHour":17}]}'
+
+# Before assigning: how many enrollments would it touch? (upperBound is instant; exact is counted when it can be, within seconds.)
+call BlueprintService/DryRun '{"kind":"DRY_RUN_KIND_ASSIGN","blueprintId":"<id>","groupIds":["<group id>"]}'
+call BlueprintService/Assign '{"blueprintId":"<id>","groupIds":["<group id>"]}'      # -> {"reconcileJobId":"1", ...}
+
+# What the reconciler is doing: jobs (progress, how many looked at and changed), and what is waiting.
+call ReconcileService/GetJob '{"id":1}'
+call ReconcileService/Status '{}'
+
+# Drift. One enrollment, now (per blueprint and per item, with the reason an item does not apply or is not confirmed):
+call ComplianceService/GetEnrollment '{"enrollmentId":"<udid>"}'
+# Counts per blueprint and state, from the last complete roll-up (it says when; it never scans devices):
+call ComplianceService/GetCounts '{"blueprintId":"<id>"}'
+
+# What fleetcore cannot learn from a device is told to it (a product reads IsSupervised from DeviceInformation): it changes what applies.
+call ReconcileService/SetEnrollmentFacts '{"enrollmentId":"<udid>","hasSupervised":true,"supervised":true}'
+
+# Apple's schemas and releases, and what overrides what Apple cannot know:
+call CatalogService/GetSchemaStatus '{}'      # the commit in use, whether it is the one built in, the last check and its error
+call CatalogService/GetReleaseStatus '{}'
+call CatalogService/Refresh '{"schemas":true,"releases":true}'
+call CatalogService/PutOverride '{"rule":{"id":"slack","pattern":"com.tinyspeck.slackmacgap*","platforms":["macOS"]}}'
+```
+
+A device that is a member of a group with a blueprint gets a `DeclarativeManagement` command (and a wake-up); it asks for `tokens`, then `declaration-items`, then each declaration whose server token it lacks, and reports `status`: all served by the `/mdm` and `/checkin` endpoints from one indexed statement each. An edit of a blueprint changes the token of every device in scope, and the server token of only the declarations that changed. A User Enrollment is never sent what Apple does not allow on it (see "What each kind of enrollment may be sent").
+
+Catalogs are fetched on intervals (`catalog.schemas_refresh_hours` 24, `catalog.releases_refresh_hours` 6; 0 turns each off), never at start-up, and the server judges with the snapshot built into the binary until it has fetched or loaded a newer one.
+
+| Setting | Default | What |
+| --- | --- | --- |
+| `desired.reconcile_batch` | 2000 | Enrollments one reconcile transaction covers (a fixed number of statements however many; the rows it holds locked are about four times this) |
+| `desired.lease_seconds` | 60 | How long a reconcile job is held without a renewal; every batch renews it. A holder that stops is replaced after this |
+| `desired.poll_interval_ms` | 2000 | How long the reconcile workers sleep when idle (a change made on the same instance wakes them at once) |
+| `desired.compliance_interval_seconds` | 60 | How often the compliance counts are recomputed (a complete pass in batches) |
+| `desired.compliance_batch` | 2000 | Devices the roll-up reads per statement |
+| `desired.job_retention_seconds`, `desired.body_retention_seconds` | 7 days | How long finished jobs, and the declarations of deleted blueprints, are kept |
+| `catalog.schemas_refresh_hours`, `catalog.releases_refresh_hours` | 24, 6 | How often Apple's schemas and release catalogs are checked |
+| `catalog.schemas_ref` | `release` | The branch, tag or commit of `apple/device-management` the schemas follow |
+| `catalog.github_api_url`, `catalog.github_download_url`, `catalog.releases_feed_url`, `catalog.gdmf_url` | Apple's and GitHub's | Where each is fetched from; change them only to reach a test server |
+
+### What a change to a hundred thousand devices costs
+
+`cargo test -p fc-app --release --test desired_scale -- --ignored --nocapture` (`SCALE_DEVICES`, `SCALE_BATCH` change the size). Measured once on the build VM (release build, **PostgreSQL, the test process and its pool all on the one machine**, stock PostgreSQL configuration, the VM's shared disk; the devices are rows made in SQL, no HTTP, no APNs), one blueprint of three items (a declaration, a profile, a command) assigned to a group of 100,000 enrollments, batches of 2,000:
+
+| | Result |
+| --- | --- |
+| The change itself (`Assign`: the assignment, the job) | 3 ms, 7 statements, whatever the size of the group |
+| The reconcile: 100,000 devices looked at, rewritten, and told | **35.1 s** (2,846 devices a second), 50 batches |
+| Commands queued | 300,000 (`DeclarativeManagement`, `InstallProfile` and the command, for each device; two stored once each, the install per device shared) |
+| Statements | 564 for the whole job: **11.3 a batch** (the 11 of a batch, and the 14 of a job's start and end spread over 50 batches) |
+| Rows written by the largest batch (one transaction) | **12,009** (six for each of 2,000 devices: its state, three queue rows, a wake-up, an event); never a million, and the same at 10 million devices |
+| A second pass over the converged fleet | 8.8 s, 100,000 looked at, **0 rewritten, 0 commands**, 322 statements (6.4 a batch) |
+| `tokens` for a device | 0.12 ms, one statement, on a warm connection |
+| `device_state` | 208 MB for 100,000 devices (2.1 KB a device, with the manifest and the outcome of every item) |
+| The compliance roll-up over the fleet | 4.8 s, 51 batches (the counts after it: 100,000 pending, since no device reported) |
+
+Everything shares one machine, so these are what the VM did, not a deployment: the disk's flush is what a batch's commit waits for, and the reconciler's own CPU shared cores with PostgreSQL. Two instances do not make one job faster (a job is held by one instance), but do take different jobs and different dirty enrollments.
+
+Events a product reads: `group_changed`, `blueprint_changed`, `assignment_changed`, `desired_state_changed` (one for each device whose state was rewritten), `reconcile_finished`, `catalog_updated`, `ddm_status` (a device's report).
+
 ## Metrics
 
 `GET /metrics` serves Prometheus' text format on the main listener. It needs the API key, as a Bearer token or as the Basic password, like the management API:
@@ -259,6 +333,9 @@ Every instance has its own numbers; scrape each (the gauges of shared state agre
 | `ade_assignments_total{outcome}`, `ade_profile_defines_total{outcome}`, `ade_enrollments_total{outcome}` | Devices an assign call settled (`success`, `failed`, `not_accessible`, `throttled`, `removed`, `not_found`); attempts to define a profile with Apple (`defined`, `unknown`, `refused`, `failed`); requests of devices in Setup Assistant (`issued`, `unknown_serial`, `invalid`) |
 | `acme_orders_total{outcome}`, `acme_attestations_total{outcome}`, `acme_certificates_total{outcome}`, `acme_nonces_total{outcome}`, `acme_pruned_total{kind}` | ACME: orders (`opened`, `repeated`, `refused`); answers to `device-attest-01` (`verified`, `absent`, `refused_chain`, `refused_freshness`, `refused_malformed`, `refused_key`, `refused_mismatch`); certificates issued (`attested`, `unattested`); nonces (`issued`, `used`, `replayed`, `expired`, `invalid`); rows housekeeping deleted. No device, order or account is a label |
 | `account_grants_total{outcome}`, `account_enrollments_total{outcome}` | Account-driven enrollment: grants (`minted`, `redeemed`, `revoked`, `refused`); device requests (`challenged`, `issued`, `not_offered`) |
+| `reconcile_devices_total{outcome}`, `reconcile_commands_total{kind}`, `reconcile_batches_total{kind}`, `reconcile_batch_seconds` | What the reconciler did: devices rewritten, unchanged or superseded; commands queued; batches of jobs and of dirty enrollments; how long a batch took |
+| `reconcile_jobs_open{outcome}`, `reconcile_dirty` | Jobs queued and running, and enrollments waiting to be looked at again. Read from the database |
+| `ddm_requests_total{kind}`, `ddm_status_reports_total{outcome}`, `catalog_refreshes_total{outcome}` | Declarative management requests from devices; status reports; checks of Apple's catalogs |
 | `listener_connected`, `listener_reconnects_total` | The `LISTEN` connection (the certificate cache is used only while it is up) |
 | `auth_cache_hits_total`, `auth_cache_misses_total`, `auth_cache_entries` | The certificate authorization cache |
 | `settings_reloads_total` | Settings snapshot reloads |

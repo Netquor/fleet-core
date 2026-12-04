@@ -345,3 +345,23 @@ pub trait AcmeCrypto: Send + Sync {
     /// Apple's Enterprise Attestation Root CA.
     fn verify_attestation(&self, att_obj: &[u8], token: &str, roots_pem: &str, now: OffsetDateTime) -> Result<AttestedDevice, AttestFailure>;
 }
+
+/// Writes a property list as Apple's XML plist: the one thing the desired-state rules need from the plist format, to make
+/// a profile's bytes and a command's payload. The binary adapts `fc-apple`.
+pub trait PlistEncoder: Send + Sync {
+    fn encode(&self, v: &fc_domain::plist_value::Value) -> Result<Vec<u8>, String>;
+}
+
+/// Where Apple's catalogs come from. Each call is one fetch and nothing else: parsing the feeds is `fc-domain`'s, deciding
+/// what to do with them is the use case's. Tests inject a fake that answers from fixtures; no fetch ever happens at start-up.
+#[async_trait]
+pub trait CatalogSource: Send + Sync {
+    /// The commit `reference` (a branch, tag or commit of apple/device-management) points at now.
+    async fn schemas_commit(&self, api_url: &str, reference: &str) -> Result<String, String>;
+    /// Downloads and parses the repository at that commit into a schema set.
+    async fn fetch_schemas(&self, download_url: &str, commit: &str) -> Result<fc_domain::schema::SchemaSet, String>;
+    /// The body of Apple's releases RSS feed.
+    async fn release_feed(&self, url: &str) -> Result<String, String>;
+    /// The body of GDMF's answer.
+    async fn gdmf(&self, url: &str) -> Result<String, String>;
+}

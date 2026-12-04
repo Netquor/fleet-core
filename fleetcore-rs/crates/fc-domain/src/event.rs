@@ -65,6 +65,18 @@ pub enum EventKind {
     AccountGrantRevoked,
     /// A device with a valid access token was handed its enrollment profile (account-driven enrollment).
     AccountEnrollmentStarted,
+    /// A group was created, changed or deleted, or its members were added or removed (the payload counts them and says who).
+    GroupChanged,
+    /// A blueprint was created, changed, enabled, disabled or deleted. The payload names it and its revision.
+    BlueprintChanged,
+    /// A blueprint was assigned to, or taken from, groups or enrollments.
+    AssignmentChanged,
+    /// What an enrollment should have changed: the payload has its new declarations token and the blueprints in force.
+    DesiredStateChanged,
+    /// A reconcile job finished (or failed); no enrollment. The payload counts what it did.
+    ReconcileFinished,
+    /// Apple's schemas or the operating-system release catalog were replaced by a newer one.
+    CatalogUpdated,
 }
 
 impl EventKind {
@@ -101,6 +113,12 @@ impl EventKind {
             Self::AccountGrantMinted => "account_grant_minted",
             Self::AccountGrantRevoked => "account_grant_revoked",
             Self::AccountEnrollmentStarted => "account_enrollment_started",
+            Self::GroupChanged => "group_changed",
+            Self::BlueprintChanged => "blueprint_changed",
+            Self::AssignmentChanged => "assignment_changed",
+            Self::DesiredStateChanged => "desired_state_changed",
+            Self::ReconcileFinished => "reconcile_finished",
+            Self::CatalogUpdated => "catalog_updated",
         }
     }
 
@@ -137,6 +155,12 @@ impl EventKind {
             "account_grant_minted" => Self::AccountGrantMinted,
             "account_grant_revoked" => Self::AccountGrantRevoked,
             "account_enrollment_started" => Self::AccountEnrollmentStarted,
+            "group_changed" => Self::GroupChanged,
+            "blueprint_changed" => Self::BlueprintChanged,
+            "assignment_changed" => Self::AssignmentChanged,
+            "desired_state_changed" => Self::DesiredStateChanged,
+            "reconcile_finished" => Self::ReconcileFinished,
+            "catalog_updated" => Self::CatalogUpdated,
             _ => return None,
         })
     }
@@ -214,6 +238,12 @@ mod tests {
             EventKind::AccountGrantMinted,
             EventKind::AccountGrantRevoked,
             EventKind::AccountEnrollmentStarted,
+            EventKind::GroupChanged,
+            EventKind::BlueprintChanged,
+            EventKind::AssignmentChanged,
+            EventKind::DesiredStateChanged,
+            EventKind::ReconcileFinished,
+            EventKind::CatalogUpdated,
         ];
         for k in all {
             assert_eq!(EventKind::parse(k.as_str()), Some(k));

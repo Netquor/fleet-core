@@ -4,8 +4,10 @@
 pub mod acme;
 pub mod apple_business;
 pub mod authority;
+pub mod catalog;
 pub mod config;
 pub mod logging;
+pub mod plist;
 pub mod pusher;
 pub mod sealer;
 
@@ -128,6 +130,9 @@ pub struct Options {
     pub apple_business: Option<Arc<dyn fc_app::ports::AppleBusinessFactory>>,
     /// Replaces the ACME cryptography. Default: [`acme::PkiAcme`].
     pub acme: Option<Arc<dyn fc_app::ports::AcmeCrypto>>,
+    /// Where Apple's schemas and release catalogs are fetched from. Default: none, so an instance assembled without it
+    /// never makes such a request (`serve` passes [`catalog::HttpCatalogSource`]).
+    pub catalog: Option<Arc<dyn fc_app::ports::CatalogSource>>,
 }
 
 /// Builds the app, reads the settings, starts the background workers and builds the router.
@@ -170,6 +175,10 @@ pub async fn assemble(pool: PgPool, settings: &Settings, opts: Options) -> anyho
     app.set_authority_factory(opts.authority.unwrap_or_else(|| Arc::new(authority::PkiFactory)));
     app.set_apple_business(opts.apple_business.unwrap_or_else(|| Arc::new(apple_business::DepFactory::default())));
     app.set_acme_crypto(opts.acme.unwrap_or_else(|| Arc::new(acme::PkiAcme)));
+    app.set_plist_encoder(Arc::new(plist::XmlPlists));
+    if let Some(source) = opts.catalog {
+        app.set_catalog_source(source);
+    }
     app.ensure_authority().await.context("cannot create or load the certificate authority")?;
     app.set_build_info(build_info());
     let http = fc_http::build(app.clone(), http_cfg).context("cannot build the HTTP server")?;
@@ -181,7 +190,7 @@ pub async fn assemble(pool: PgPool, settings: &Settings, opts: Options) -> anyho
 pub async fn serve(settings: Settings, logging: &Logging) -> anyhow::Result<()> {
     let pool = connect(&settings.db).await?;
     migrate(&pool).await?;
-    let running = assemble(pool.clone(), &settings, Options::default()).await?;
+    let running = assemble(pool.clone(), &settings, Options { catalog: Some(Arc::new(catalog::HttpCatalogSource::new())), ..Default::default() }).await?;
     logging.apply(LogFormat::parse(running.app.settings().log_format()));
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await

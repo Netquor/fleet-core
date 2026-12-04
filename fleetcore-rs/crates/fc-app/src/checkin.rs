@@ -12,7 +12,10 @@ pub enum CheckInReply {
     Empty,
     /// The bootstrap token, opened. (No escrowed token is `Empty`, as in NanoMDM.)
     BootstrapToken(Vec<u8>),
-    /// DeclarativeManagement, GetToken and UserAuthenticate arrive in a later milestone; the edge answers 501.
+    /// The answer to a `DeclarativeManagement` request: a JSON document the device reads (tokens, declaration items or a
+    /// declaration). A status report is answered `Empty`.
+    Json(Vec<u8>),
+    /// GetToken and UserAuthenticate are not served; the edge answers 501 (410 for UserAuthenticate).
     NotImplemented,
 }
 
@@ -101,9 +104,8 @@ impl App {
                     }
                 }
             }
-            CheckIn::UserAuthenticate { .. } | CheckIn::DeclarativeManagement { .. } | CheckIn::GetToken { .. } => {
-                Ok(CheckInReply::NotImplemented)
-            }
+            CheckIn::DeclarativeManagement { endpoint, data } => self.declarative_management(id, &endpoint, &data, cert).await,
+            CheckIn::UserAuthenticate { .. } | CheckIn::GetToken { .. } => Ok(CheckInReply::NotImplemented),
         }
     }
 
@@ -145,6 +147,10 @@ impl App {
             }
         }
         enrollments::authenticate(&mut tx, who, info).await?;
+        if who.kind.is_device_channel() {
+            // What the model and OS version say about the device: desired state is judged by them.
+            self.note_facts(&mut tx, who.id.as_str(), info.model, info.os_version, None).await?;
+        }
         let mut payload = serde_json::json!({});
         if who.kind.is_device_channel() {
             cert_auth::replace(&mut tx, device, cert.sha256).await?;

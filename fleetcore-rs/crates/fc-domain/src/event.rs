@@ -1,0 +1,95 @@
+//! Events: what fleetcore tells the products built on it. Written to the outbox in the same transaction as the
+//! change they describe.
+
+use crate::EnrollmentId;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    /// A device began enrolling (Authenticate).
+    Authenticate,
+    /// A push token arrived. `first` in the payload says whether it completed an enrollment.
+    TokenUpdate,
+    /// The device left management.
+    Checkout,
+    /// A device answered a command (Acknowledged, Error, CommandFormatError or NotNow).
+    CommandResult,
+    /// A device came in with nothing to report.
+    Idle,
+    BootstrapToken,
+    /// A declarative status report.
+    DdmStatus,
+}
+
+impl EventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Authenticate => "authenticate",
+            Self::TokenUpdate => "token_update",
+            Self::Checkout => "checkout",
+            Self::CommandResult => "command_result",
+            Self::Idle => "idle",
+            Self::BootstrapToken => "bootstrap_token",
+            Self::DdmStatus => "ddm_status",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "authenticate" => Self::Authenticate,
+            "token_update" => Self::TokenUpdate,
+            "checkout" => Self::Checkout,
+            "command_result" => Self::CommandResult,
+            "idle" => Self::Idle,
+            "bootstrap_token" => Self::BootstrapToken,
+            "ddm_status" => Self::DdmStatus,
+            _ => return None,
+        })
+    }
+}
+
+/// An event before it is stored. The store gives it its sequence number and time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub kind: EventKind,
+    pub enrollment_id: EnrollmentId,
+    /// Small structured facts (`{"first": true}`, `{"command_uuid": "...", "status": "Acknowledged", "request_type": "..."}`).
+    pub payload: serde_json::Value,
+    /// The device's plist, whole, when there is one (check-in message or command report).
+    pub raw: Option<Vec<u8>>,
+}
+
+/// How many shards the event feed has. A consumer may read each shard on its own; order holds within a shard,
+/// and an enrollment always lands in the same shard.
+pub const EVENT_SHARDS: u16 = 64;
+
+/// The shard of an enrollment: a user channel shares its device's shard, so one device's events stay in order.
+/// FNV-1a, fixed here so every instance and every consumer agrees for good.
+pub fn shard_of(id: &EnrollmentId) -> u16 {
+    let device = id.as_str().split(':').next().unwrap_or_default();
+    let mut h: u32 = 0x811c9dc5;
+    for b in device.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    (h % EVENT_SHARDS as u32) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_user_channel_shares_its_devices_shard() {
+        let d = shard_of(&EnrollmentId("ABC-123".into()));
+        assert_eq!(d, shard_of(&EnrollmentId("ABC-123:USER".into())));
+        assert!(d < EVENT_SHARDS);
+    }
+
+    #[test]
+    fn the_hash_is_fixed() {
+        // FNV-1a of "a" is 0xe40c292c.
+        assert_eq!(shard_of(&EnrollmentId("a".into())), (0xe40c292cu32 % 64) as u16);
+    }
+}

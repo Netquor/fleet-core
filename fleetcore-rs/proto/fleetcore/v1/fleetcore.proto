@@ -1,0 +1,234 @@
+// The management contract of fleetcore: what a product (Fleet) builds on.
+// Served over Connect, so the same service answers gRPC, gRPC-Web and plain HTTP with JSON.
+syntax = "proto3";
+
+package fleetcore.v1;
+
+import "google/protobuf/timestamp.proto";
+
+service CommandService {
+  // Queues one command (Apple's plist, whole) for any number of enrollments and wakes them.
+  rpc Enqueue(EnqueueRequest) returns (EnqueueResponse);
+  // Wakes enrollments without queuing anything.
+  rpc Push(PushRequest) returns (PushResponse);
+  // One enrollment's commands, newest first.
+  rpc ListQueue(ListQueueRequest) returns (ListQueueResponse);
+  // Pending counts, without paging any queue.
+  rpc QueueSummary(QueueSummaryRequest) returns (QueueSummaryResponse);
+}
+
+service EnrollmentService {
+  rpc Get(GetEnrollmentRequest) returns (Enrollment);
+  rpc List(ListEnrollmentsRequest) returns (ListEnrollmentsResponse);
+  // Removes an enrollment and everything kept for it. Repeatable.
+  rpc Forget(ForgetEnrollmentRequest) returns (ForgetEnrollmentResponse);
+}
+
+service PushCertService {
+  rpc Put(PutPushCertRequest) returns (PushCert);
+  rpc Get(GetPushCertRequest) returns (PushCert);
+  rpc Delete(DeletePushCertRequest) returns (DeletePushCertResponse);
+}
+
+service EventService {
+  // Streams one shard of the event log from a cursor, in batches, and keeps the stream open for new events.
+  // Delivery is at least once: the consumer stores the cursor of the last batch it finished and resumes from it.
+  rpc Stream(StreamEventsRequest) returns (stream EventBatch);
+  // How many shards there are (fixed for the life of an instance).
+  rpc Describe(DescribeEventsRequest) returns (DescribeEventsResponse);
+}
+
+service SystemService {
+  rpc Version(VersionRequest) returns (VersionResponse);
+}
+
+message EnqueueRequest {
+  // The whole command plist, with CommandUUID and Command.RequestType.
+  bytes command = 1;
+  repeated string enrollment_ids = 2;
+  bool no_push = 3;
+  // A retry with the same key answers what the first call answered and queues nothing.
+  string idempotency_key = 4;
+}
+
+message EnqueueResponse {
+  string command_uuid = 1;
+  string request_type = 2;
+  // Enrollments it was queued for.
+  uint32 queued = 3;
+  // Ids that are not enrollments here. Nothing was queued for them.
+  repeated string unknown_ids = 4;
+}
+
+message PushRequest {
+  repeated string enrollment_ids = 1;
+}
+
+message PushResponse {
+  // Enrollments whose wake-up was accepted for sending.
+  uint32 accepted = 1;
+  repeated string unknown_ids = 2;
+}
+
+enum QueueState {
+  QUEUE_STATE_UNSPECIFIED = 0;
+  QUEUE_STATE_QUEUED = 1;
+  QUEUE_STATE_NOT_NOW = 2;
+  QUEUE_STATE_ACKNOWLEDGED = 3;
+  QUEUE_STATE_ERROR = 4;
+  QUEUE_STATE_FORMAT_ERROR = 5;
+}
+
+message QueuedCommand {
+  string command_uuid = 1;
+  string request_type = 2;
+  QueueState state = 3;
+  google.protobuf.Timestamp queued_at = 4;
+  google.protobuf.Timestamp sent_at = 5;
+  google.protobuf.Timestamp answered_at = 6;
+  // The device's report plist; only when asked for.
+  bytes result = 7;
+}
+
+message ListQueueRequest {
+  string enrollment_id = 1;
+  uint32 limit = 2;
+  bool include_results = 3;
+  string page_token = 4;
+}
+
+message ListQueueResponse {
+  repeated QueuedCommand commands = 1;
+  string next_page_token = 2;
+}
+
+message QueueSummaryRequest {
+  // Count as stale the pending commands queued longer ago than this many seconds. 0: no stale count.
+  uint32 stale_after_seconds = 1;
+  // Also list the enrollments that have a stale command, up to this many.
+  uint32 stale_enrollments_limit = 2;
+}
+
+message QueueSummaryResponse {
+  uint64 pending = 1;
+  uint64 stale = 2;
+  repeated string stale_enrollment_ids = 3;
+}
+
+enum EnrollmentKind {
+  ENROLLMENT_KIND_UNSPECIFIED = 0;
+  ENROLLMENT_KIND_DEVICE = 1;
+  ENROLLMENT_KIND_USER = 2;
+  ENROLLMENT_KIND_USER_ENROLLMENT_DEVICE = 3;
+  ENROLLMENT_KIND_USER_ENROLLMENT = 4;
+  ENROLLMENT_KIND_SHARED_IPAD = 5;
+}
+
+message Enrollment {
+  string id = 1;
+  EnrollmentKind kind = 2;
+  string parent_id = 3;
+  bool enabled = 4;
+  string serial_number = 5;
+  string model = 6;
+  string os_version = 7;
+  string device_name = 8;
+  string topic = 9;
+  bool push_invalid = 10;
+  google.protobuf.Timestamp authenticate_at = 11;
+  google.protobuf.Timestamp last_seen_at = 12;
+  google.protobuf.Timestamp created_at = 13;
+}
+
+message GetEnrollmentRequest {
+  string id = 1;
+}
+
+message ListEnrollmentsRequest {
+  uint32 limit = 1;
+  string page_token = 2;
+  // Only enrollments that are enabled (enrolled now).
+  bool enabled_only = 3;
+  // Only device channels.
+  bool devices_only = 4;
+}
+
+message ListEnrollmentsResponse {
+  repeated Enrollment enrollments = 1;
+  string next_page_token = 2;
+}
+
+message ForgetEnrollmentRequest {
+  string id = 1;
+}
+
+message ForgetEnrollmentResponse {
+  bool existed = 1;
+}
+
+message PutPushCertRequest {
+  string cert_pem = 1;
+  string key_pem = 2;
+}
+
+message PushCert {
+  string topic = 1;
+  string cert_pem = 2;
+  google.protobuf.Timestamp not_after = 3;
+}
+
+message GetPushCertRequest {
+  // Empty: the only certificate there is.
+  string topic = 1;
+}
+
+message DeletePushCertRequest {
+  string topic = 1;
+}
+
+message DeletePushCertResponse {}
+
+message EventCursor {
+  // Opaque to the consumer: store it and send it back.
+  uint64 txid = 1;
+  uint64 seq = 2;
+}
+
+message StreamEventsRequest {
+  uint32 shard = 1;
+  // Events after this cursor. Absent: from the oldest event kept.
+  EventCursor after = 2;
+  uint32 max_batch = 3;
+  // Only these kinds; empty: all.
+  repeated string kinds = 4;
+}
+
+message Event {
+  EventCursor cursor = 1;
+  // "authenticate", "token_update", "checkout", "command_result", "idle", "bootstrap_token", "ddm_status".
+  string kind = 2;
+  string enrollment_id = 3;
+  google.protobuf.Timestamp at = 4;
+  // Small structured facts, as JSON.
+  string payload_json = 5;
+  // The device's plist, whole, when there is one.
+  bytes raw = 6;
+}
+
+message EventBatch {
+  repeated Event events = 1;
+  // The cursor to resume from once this batch is handled (the last event's).
+  EventCursor cursor = 2;
+}
+
+message DescribeEventsRequest {}
+
+message DescribeEventsResponse {
+  uint32 shards = 1;
+}
+
+message VersionRequest {}
+
+message VersionResponse {
+  string version = 1;
+}

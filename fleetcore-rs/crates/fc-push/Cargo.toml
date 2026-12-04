@@ -1,0 +1,9 @@
+[package]
+name = "fc-push"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+fc-domain.workspace = true
+fc-app.workspace = true

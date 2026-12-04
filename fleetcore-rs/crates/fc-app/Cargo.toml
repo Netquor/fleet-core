@@ -1,0 +1,12 @@
+[package]
+name = "fc-app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+fc-domain.workspace = true
+fc-store.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+time.workspace = true

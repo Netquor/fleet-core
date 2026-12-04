@@ -1,5 +1,6 @@
 //! Enrollments: one row per device channel or user channel.
 
+use crate::notify::{device_of, invalidate_sql};
 use crate::{strs, Result, StoreError};
 use fc_domain::{EnrollmentId, EnrollmentKind, Resolved};
 use sqlx::{postgres::PgRow, PgConnection, Row};
@@ -83,10 +84,11 @@ fn parent_of(r: &Resolved) -> (Option<&str>, &'static str) {
 
 /// Authenticate, as NanoMDM does it: the enrollment is recorded and disabled, its push token, push magic, unlock
 /// token, bootstrap token and tally are cleared, its user channels are disabled the same way, and the pending
-/// commands of the device and its user channels are dropped (Apple starts a fresh enrollment).
+/// commands of the device and its user channels are dropped (Apple starts a fresh enrollment). Sends
+/// `fleetcore_invalidate` for the device. Recording the certificate is `cert_auth::replace`'s job.
 pub async fn authenticate(conn: &mut PgConnection, who: &Resolved, info: &AuthenticateInfo<'_>) -> Result<()> {
     let (parent, parent_kind) = parent_of(who);
-    sqlx::query(
+    sqlx::query(concat!(
         "WITH parent AS (
              INSERT INTO enrollments (id, kind) SELECT $2::text, $3::text WHERE $2::text IS NOT NULL
              ON CONFLICT (id) DO NOTHING
@@ -110,8 +112,9 @@ pub async fn authenticate(conn: &mut PgConnection, who: &Resolved, info: &Authen
              DELETE FROM command_queue
              WHERE enrollment_id IN (SELECT id FROM me UNION ALL SELECT id FROM kids) AND state IN ('queued', 'not_now')
          )
-         SELECT 1",
-    )
+         SELECT ",
+        invalidate_sql!("$10::text")
+    ))
     .bind(who.id.as_str())
     .bind(parent)
     .bind(parent_kind)
@@ -121,6 +124,7 @@ pub async fn authenticate(conn: &mut PgConnection, who: &Resolved, info: &Authen
     .bind(info.model)
     .bind(info.os_version)
     .bind(info.device_name)
+    .bind(device_of(&who.id))
     .execute(conn)
     .await?;
     Ok(())
@@ -160,19 +164,24 @@ pub async fn token_update(conn: &mut PgConnection, who: &Resolved, t: &TokenInfo
     Ok(tally)
 }
 
-/// CheckOut: disables the enrollment and its user channels and drops their pending commands.
-/// Returns whether the enrollment existed.
+/// CheckOut: disables the enrollment and its user channels, drops their pending commands and deletes the
+/// certificates on record for the device: it has left management, and speaks again only after a new Authenticate.
+/// Sends `fleetcore_invalidate`. Returns whether the enrollment existed.
 pub async fn checkout(conn: &mut PgConnection, id: &EnrollmentId) -> Result<bool> {
-    let existed: bool = sqlx::query_scalar(
+    let existed: bool = sqlx::query_scalar(concat!(
         "WITH t AS (
              UPDATE enrollments SET enabled = false, token_update_tally = 0, updated_at = now()
              WHERE id = $1 OR parent_id = $1 RETURNING id
          ), cleared AS (
              DELETE FROM command_queue WHERE enrollment_id IN (SELECT id FROM t) AND state IN ('queued', 'not_now')
+         ), certs AS (
+             DELETE FROM cert_auth WHERE enrollment_id IN (SELECT id FROM t)
          )
-         SELECT EXISTS (SELECT 1 FROM t WHERE id = $1)",
-    )
+         SELECT EXISTS (SELECT 1 FROM t WHERE id = $1), ",
+        invalidate_sql!("$2::text")
+    ))
     .bind(id.as_str())
+    .bind(device_of(id))
     .fetch_one(conn)
     .await?;
     Ok(existed)
@@ -208,17 +217,20 @@ pub async fn list(
     rows.iter().map(from_row).collect()
 }
 
-/// Deletes the enrollment, its user channels, certificate records, queue rows and wake-ups.
-/// Returns whether it existed.
+/// Deletes the enrollment, its user channels, certificate records and exceptions, queue rows and wake-ups, and
+/// sends `fleetcore_invalidate`. Returns whether it existed.
 pub async fn forget(conn: &mut PgConnection, id: &EnrollmentId) -> Result<bool> {
-    let n: i64 = sqlx::query_scalar(
+    let n: i64 = sqlx::query_scalar(concat!(
         "WITH ids AS (SELECT id FROM enrollments WHERE id = $1 OR parent_id = $1),
               q AS (DELETE FROM command_queue WHERE enrollment_id IN (SELECT id FROM ids)),
               p AS (DELETE FROM push_queue WHERE enrollment_id IN (SELECT id FROM ids)),
+              x AS (DELETE FROM cert_exceptions WHERE enrollment_id IN (SELECT id FROM ids)),
               e AS (DELETE FROM enrollments WHERE id = $1 RETURNING id)
-         SELECT count(*) FROM e",
-    )
+         SELECT (SELECT count(*) FROM e), ",
+        invalidate_sql!("$2::text")
+    ))
     .bind(id.as_str())
+    .bind(device_of(id))
     .fetch_one(conn)
     .await?;
     Ok(n > 0)

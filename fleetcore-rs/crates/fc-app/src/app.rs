@@ -1,12 +1,18 @@
+use crate::coherence::{Coherence, ListenerStatus};
 use crate::ports::{Clock, Pusher, Sealer};
-use crate::rules::{self, CertDecision};
+use crate::rules::{self, CertCase, CertPolicies, CertVerdict};
+use crate::settings::Settings;
 use crate::{AppError, Config, Result};
+use arc_swap::ArcSwap;
 use fc_domain::{EnrollmentId, Resolved};
-use fc_store::{cert_auth, enrollments, PgConnection, PgPool};
+use fc_store::cert_auth::{self, CertFacts};
+use fc_store::{enrollments, PgConnection, PgPool};
 use moka::future::Cache;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Notify};
 
 pub(crate) struct Inner {
     pub pool: PgPool,
@@ -14,12 +20,19 @@ pub(crate) struct Inner {
     pub clock: Arc<dyn Clock>,
     pub sealer: Arc<dyn Sealer>,
     pub cfg: Config,
-    /// Certificate hash to the device channel it is on record for. A certificate serves one device, so the hash
-    /// alone is the key and a lookup allocates nothing.
-    auth_cache: Cache<[u8; 32], Arc<str>>,
-    pub idle_seen: Cache<EnrollmentId, ()>,
+    /// The certificate cache and the state of the listener that keeps it honest.
+    pub co: Coherence,
+    pub settings: ArcSwap<Settings>,
+    pub settings_loaded: AtomicBool,
+    /// Counts snapshot changes; workers wait on it to notice a changed interval at once.
+    pub settings_version: watch::Sender<u64>,
+    /// When the last idle event of an enrollment was written by this instance.
+    pub idle_seen: Cache<EnrollmentId, Instant>,
     seen: Mutex<HashSet<EnrollmentId>>,
-    pub push_failures: Cache<EnrollmentId, u32>,
+    /// A refused request is written to `cert_exceptions` at most once a minute per device and certificate.
+    pub exception_throttle: Cache<Vec<u8>, ()>,
+    /// How many times this instance wrote a refused request to the database (a metric, and what tests count).
+    pub exception_writes: AtomicU64,
     pub push_wake: Notify,
 }
 
@@ -30,28 +43,30 @@ pub struct App {
 }
 
 impl App {
+    /// `cfg` holds what is per process, and the *initial defaults* of the settings that used to be `Config` fields
+    /// (a value stored in the database wins; see [`crate::settings`]). The settings snapshot starts as those
+    /// defaults: call [`App::reload_settings`] before serving, or start the listener ([`App::spawn_background`],
+    /// [`App::spawn_listener`]), which loads them.
     pub fn new(pool: PgPool, pusher: Arc<dyn Pusher>, clock: Arc<dyn Clock>, sealer: Arc<dyn Sealer>, cfg: Config) -> Self {
-        let auth_cache = Cache::builder()
-            .max_capacity(cfg.auth_cache_capacity)
-            .time_to_live(cfg.auth_cache_ttl)
-            .support_invalidation_closures()
-            .build();
-        let idle_seen = Cache::builder().max_capacity(cfg.idle_cache_capacity).time_to_live(cfg.idle_event_interval).build();
-        let push_failures = Cache::builder()
-            .max_capacity(100_000)
-            .time_to_live(std::time::Duration::from_secs(3600))
-            .build();
+        // Entries live at most a day: the interval itself is the `events.idle_interval_seconds` setting.
+        let idle_seen = Cache::builder().max_capacity(cfg.idle_cache_capacity).time_to_live(Duration::from_secs(86_400)).build();
+        let exception_throttle = Cache::builder().max_capacity(100_000).time_to_live(Duration::from_secs(60)).build();
+        let settings = ArcSwap::from_pointee(Settings::build(&cfg, &[]));
         Self {
             inner: Arc::new(Inner {
                 pool,
                 pusher,
                 clock,
                 sealer,
+                co: Coherence::new(cfg.auth_cache_capacity),
                 cfg,
-                auth_cache,
+                settings,
+                settings_loaded: AtomicBool::new(false),
+                settings_version: watch::channel(0).0,
                 idle_seen,
                 seen: Mutex::new(HashSet::new()),
-                push_failures,
+                exception_throttle,
+                exception_writes: AtomicU64::new(0),
                 push_wake: Notify::new(),
             }),
         }
@@ -63,6 +78,17 @@ impl App {
 
     pub fn config(&self) -> &Config {
         &self.inner.cfg
+    }
+
+    /// The state of the notification listener, for a readiness or metrics endpoint. While `connected` is false the
+    /// certificate cache is not used: every device request checks the database.
+    pub fn listener_status(&self) -> ListenerStatus {
+        self.inner.co.status()
+    }
+
+    /// How many refused requests this instance has written to `cert_exceptions` (for metrics).
+    pub fn cert_exception_writes(&self) -> u64 {
+        self.inner.exception_writes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Remembers that the enrollment was heard from; [`App::flush_last_seen`] writes it.
@@ -108,32 +134,45 @@ impl App {
         Ok(changed)
     }
 
+    pub(crate) fn policies(&self) -> CertPolicies {
+        let s = self.inner.settings.load();
+        CertPolicies { duplicate: s.duplicate_certificates, missing: s.missing_certificate }
+    }
+
     /// Whether the certificate may speak for this enrollment.
     ///
     /// `is_authenticate` is true for an Authenticate check-in on a device channel: the certificate is then
-    /// checked against the reuse rule (see [`rules::cert_on_authenticate`]) and recorded for the enrollment if it
-    /// exists. (`check_in` does the same inside its own transaction, which also creates the enrollment, so the
-    /// edge does not call this for check-ins; it is for other device endpoints.) Every other request needs a
-    /// certificate on record for the enrollment's device channel: a user channel is accepted with its device's
-    /// certificate.
+    /// checked against the duplicate rule (`auth.duplicate_certificates`, see [`rules::certificate_verdict`]) and
+    /// made the device's certificate if the enrollment exists. (`check_in` does the same inside its own
+    /// transaction, which also creates the enrollment, so the edge does not call this for check-ins; it is for
+    /// other device endpoints.) Every other request needs a certificate on record for the enrollment's device
+    /// channel, or an enrolled device with none on record that `auth.missing_certificate` lets through: a user
+    /// channel is accepted with its device's certificate.
     ///
-    /// Successful checks are cached in this process for `auth_cache_ttl` (60 s). An enrollment forgotten through
-    /// this instance stops being accepted here at once; through another instance it may still be accepted here for
-    /// up to that long. A re-Authenticate never revokes earlier certificates, so a stale entry cannot grant more
-    /// than the database did a moment ago.
+    /// Successful checks are cached in this process while the notification listener is connected, and only then.
+    /// Anything that revokes or changes a device's certificates (forgetting it, a check-out, a new Authenticate, a
+    /// decision on an exception) sends a notification that makes every instance drop its entries for the device at
+    /// once; the lifetime (`auth.cache_ttl_seconds`) only bounds memory. While the listener is down (at start, or
+    /// after an error) the cache is neither read nor written.
     pub async fn authorize(&self, who: &Resolved, cert_sha256: &[u8; 32], is_authenticate: bool) -> Result<()> {
         let device = who.parent.as_ref().unwrap_or(&who.id);
         if is_authenticate && who.kind.is_device_channel() {
+            self.ensure_settings().await?;
+            let policies = self.policies();
             let mut tx = self.inner.pool.begin().await?;
             lock_cert(&mut tx, cert_sha256).await?;
-            let owners = cert_auth::enrollments_for_hash(&mut tx, cert_sha256).await?;
-            match rules::cert_on_authenticate(&owners, device) {
-                CertDecision::Refuse => return Err(reuse_refused()),
-                CertDecision::AlreadyAssociated => {}
-                CertDecision::Associate => {
-                    if enrollments::get(&mut tx, device).await?.is_some() {
-                        cert_auth::associate(&mut tx, device, cert_sha256).await?;
+            let facts = cert_auth::facts(&mut tx, device, cert_sha256).await?;
+            let verdict = rules::certificate_verdict(&policies, &case(&facts, true));
+            match verdict {
+                CertVerdict::Accept => {}
+                CertVerdict::AcceptAndAssociate => {
+                    if facts.enrolled {
+                        cert_auth::replace(&mut tx, device, cert_sha256).await?;
                     }
+                }
+                refused => {
+                    let _ = tx.rollback().await;
+                    return Err(self.refusal(refused, device, cert_sha256, &facts).await);
                 }
             }
             tx.commit().await?;
@@ -142,10 +181,16 @@ impl App {
         self.authorize_known(device, cert_sha256).await
     }
 
-    /// The request path: cache, then one query.
+    /// The request path: the cache (while the listener is connected), then one query; only a certificate that is
+    /// not on record goes on to the rules.
     pub(crate) async fn authorize_known(&self, device: &EnrollmentId, cert: &[u8; 32]) -> Result<()> {
-        if let Some(d) = self.inner.auth_cache.get(cert).await {
-            if &*d == device.as_str() {
+        let co = &self.inner.co;
+        let use_cache = co.connected();
+        // Taken before the database is read: anything revoked after this makes the entry written below worthless.
+        let stamp = co.stamp(device.as_str());
+        if use_cache {
+            let ttl = self.inner.settings.load().auth_cache_ttl;
+            if co.hit(cert, device.as_str(), &stamp, ttl).await {
                 return Ok(());
             }
         }
@@ -153,41 +198,76 @@ impl App {
             let mut c = self.inner.pool.acquire().await?;
             cert_auth::is_associated(&mut c, device, cert).await?
         };
-        if on_record || (self.inner.cfg.allow_retroactive && self.associate_retroactively(device, cert).await?) {
-            self.remember(device, cert).await;
+        if on_record {
+            if use_cache {
+                co.insert(cert, device.as_str(), stamp).await;
+            }
             return Ok(());
         }
-        Err(AppError::Unauthorized("no such certificate is on record for this enrollment".into()))
+        self.authorize_unrecorded(device, cert).await
     }
 
-    /// Records the certificate for an existing enrollment that has none and whose certificate nobody else uses.
-    async fn associate_retroactively(&self, device: &EnrollmentId, cert: &[u8; 32]) -> Result<bool> {
-        let mut tx = self.inner.pool.begin().await?;
-        lock_cert(&mut tx, cert).await?;
-        if enrollments::get(&mut tx, device).await?.is_none()
-            || cert_auth::has_any(&mut tx, device).await?
-            || !cert_auth::enrollments_for_hash(&mut tx, cert).await?.is_empty()
-        {
-            return Ok(false);
+    /// A certificate that is not on record for the device: refused, unless the rules and a person's decision let it
+    /// in, in which case it is put on record.
+    async fn authorize_unrecorded(&self, device: &EnrollmentId, cert: &[u8; 32]) -> Result<()> {
+        self.ensure_settings().await?;
+        let policies = self.policies();
+        let facts = {
+            let mut c = self.inner.pool.acquire().await?;
+            cert_auth::facts(&mut c, device, cert).await?
+        };
+        match rules::certificate_verdict(&policies, &case(&facts, false)) {
+            // It was recorded between the two reads.
+            CertVerdict::Accept => Ok(()),
+            CertVerdict::AcceptAndAssociate => {
+                // Look again under the certificate's lock, so two devices cannot both be given it.
+                let mut tx = self.inner.pool.begin().await?;
+                lock_cert(&mut tx, cert).await?;
+                let facts = cert_auth::facts(&mut tx, device, cert).await?;
+                match rules::certificate_verdict(&policies, &case(&facts, false)) {
+                    CertVerdict::Accept => {}
+                    CertVerdict::AcceptAndAssociate => cert_auth::associate(&mut tx, device, cert).await?,
+                    refused => {
+                        let _ = tx.rollback().await;
+                        return Err(self.refusal(refused, device, cert, &facts).await);
+                    }
+                }
+                tx.commit().await?;
+                Ok(())
+            }
+            refused => Err(self.refusal(refused, device, cert, &facts).await),
         }
-        cert_auth::associate(&mut tx, device, cert).await?;
-        tx.commit().await?;
-        Ok(true)
     }
 
-    pub(crate) async fn remember(&self, device: &EnrollmentId, cert: &[u8; 32]) {
-        self.inner.auth_cache.insert(*cert, Arc::from(device.as_str())).await;
+    /// The error for a refused certificate. When the verdict says to record it, the request is written to
+    /// `cert_exceptions` on its own (the refusal rolls back the caller's transaction, and the record must survive).
+    pub(crate) async fn refusal(&self, verdict: CertVerdict, device: &EnrollmentId, cert: &[u8; 32], facts: &CertFacts) -> AppError {
+        let recorded = if let CertVerdict::RefuseAndRecord(reason) = verdict {
+            self.record_exception(device, cert, reason, &facts.others).await;
+            true
+        } else {
+            false
+        };
+        let in_use = !facts.others.is_empty();
+        let msg = match (in_use, recorded) {
+            (true, true) => "this certificate is already used by another device; the request is kept for review",
+            (true, false) => "this certificate is already used by another device",
+            (false, true) => "no certificate is on record for this enrollment; the request is kept for review",
+            (false, false) => "no such certificate is on record for this enrollment",
+        };
+        AppError::Unauthorized(msg.into())
     }
 
-    /// Stops accepting cached certificates of this device channel on this instance.
-    pub(crate) fn forget_cached(&self, device: &EnrollmentId) {
-        let d = device.as_str().to_owned();
-        let _ = self.inner.auth_cache.invalidate_entries_if(move |_, v| **v == *d);
+    /// Stops accepting what this instance cached for the device, at once. Other instances learn through the
+    /// notification the revoking transaction sent.
+    pub(crate) async fn forget_cached(&self, device: &str) {
+        self.inner.co.drop_device(device);
+        self.inner.idle_seen.invalidate(&EnrollmentId(device.to_owned())).await;
     }
 }
 
-pub(crate) fn reuse_refused() -> AppError {
-    AppError::Unauthorized("this certificate is already used by another device".into())
+pub(crate) fn case(f: &CertFacts, is_authenticate: bool) -> CertCase<'_> {
+    CertCase { is_authenticate, enrolled: f.enrolled, on_record: f.on_record, has_any: f.has_any, others: &f.others, decision: f.decision }
 }
 
 /// Serializes Authenticate check-ins that carry the same certificate, so two devices cannot both pass the reuse

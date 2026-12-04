@@ -1,39 +1,51 @@
 use std::time::Duration;
 
-/// Tunables of the use cases and workers. `Config::default()` is what production uses unless told otherwise.
+/// What is per process, plus the *initial defaults* of the settings that used to be fields here.
+/// `Config::default()` is what production uses unless told otherwise.
+///
+/// Tunables live in the database as settings (see [`crate::settings`]): a stored setting always wins over the
+/// field of the same meaning below, and the field wins over the setting's built-in default. So a field here is
+/// "what the setting is until someone changes it", it is what a reset goes back to, and unlike a setting it may hold
+/// a sub-second value (tests do). Each such field names its setting. Everything else is per process and stays here.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// How long a successful certificate check is remembered in this process. This is also the bound on how long
-    /// another instance may keep accepting an enrollment that was forgotten here. Default 60 s.
+    /// Initial default of `auth.cache_ttl_seconds`: how long a successful certificate check is remembered in this
+    /// process. It only bounds memory: revocations are delivered by notification. Default 60 s.
     pub auth_cache_ttl: Duration,
     /// Most certificates remembered at once (about 100 bytes each). Default 250 000.
     pub auth_cache_capacity: u64,
-    /// Allow a certificate to be recorded for an existing enrollment that has none (NanoMDM's `-retro`), for
-    /// enrollments migrated without their certificate hashes. Never replaces an existing record. Default false.
+    /// When true the initial default of `auth.missing_certificate` is `allow` (NanoMDM's `-retro`) instead of
+    /// `review`. Default false.
     pub allow_retroactive: bool,
-    /// An enrollment's `idle` event is written at most this often per instance. Default 5 minutes.
+    /// Initial default of `events.idle_interval_seconds`: an enrollment's `idle` event is written at most this often
+    /// per instance. Default 5 minutes.
     pub idle_event_interval: Duration,
     /// Most enrollments tracked by the idle throttle. Default 500 000.
     pub idle_cache_capacity: u64,
-    /// How often seen enrollments are written to `last_seen_at`. Default 5 s.
+    /// Initial default of `device.last_seen_interval_seconds`: how often seen enrollments are written to
+    /// `last_seen_at`. Default 5 s.
     pub last_seen_interval: Duration,
     /// Enrollments per `touch_last_seen` statement. Default 10 000.
     pub last_seen_chunk: usize,
-    /// Wake-ups claimed per round. Default 500.
+    /// Initial default of `push.batch`: wake-ups claimed per round. Default 500.
     pub push_batch: i64,
-    /// How long a claimed wake-up stays invisible to other workers; a failed push is retried after it. Default 60 s.
+    /// Initial default of `push.lease_seconds`: how long a claimed wake-up stays invisible to other workers, which
+    /// covers a worker that crashes (a failed push is rescheduled with backoff, not left to the lease). Default 60 s.
     pub push_lease: Duration,
-    /// Pushes that failed this many times in this process are dropped (and logged). Default 5.
+    /// Initial default of `push.max_attempts`: a wake-up claimed this many times (counted on its row, so across
+    /// instances) that still fails is dropped and logged. Default 5.
     pub push_max_attempts: u32,
-    /// Sleep between rounds when the queue is empty (jittered by plus or minus 20%). Default 1 s.
+    /// Initial default of `push.poll_interval_ms`: sleep between rounds when the queue is empty (jittered by plus or
+    /// minus 20%). Default 1 s.
     pub push_poll_interval: Duration,
-    /// Time between housekeeping rounds. Default 1 hour.
+    /// Initial default of `housekeeping.interval_seconds`. Default 1 hour.
     pub housekeeping_interval: Duration,
     /// How long the `housekeeping` lease lasts. Default 30 minutes.
     pub housekeeping_lease_ttl: Duration,
-    /// Day partitions of the event log older than this are dropped. Default 7 days.
+    /// Initial default of `events.retention_days`: day partitions of the event log older than this are dropped.
+    /// Default 7 days.
     pub event_retention: Duration,
-    /// Idempotency keys older than this are deleted. Default 7 days.
+    /// Initial default of `idempotency.retention_days`: idempotency keys older than this are deleted. Default 7 days.
     pub idempotency_retention: Duration,
     /// Day partitions created ahead of today. Default 2.
     pub partitions_ahead: u32,

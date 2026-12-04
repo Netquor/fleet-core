@@ -6,14 +6,17 @@
 //! costs one round trip per function.
 
 pub mod cert_auth;
+pub mod cert_exceptions;
 pub mod commands;
 mod error;
 pub mod enrollments;
 pub mod events;
 pub mod idempotency;
 pub mod leases;
+pub mod notify;
 pub mod push;
 pub mod push_certs;
+pub mod settings;
 
 pub use error::{Result, StoreError};
 pub use sqlx::{PgConnection, PgPool};

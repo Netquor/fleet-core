@@ -21,7 +21,14 @@ impl App {
 
         if report.status == ReportStatus::Idle {
             // At a million devices an event per Idle would be a write storm: at most one per interval per instance.
-            let fresh = self.inner.idle_seen.entry_by_ref(id).or_insert(()).await.is_fresh();
+            let interval = self.inner.settings.load().idle_event_interval;
+            let fresh = match self.inner.idle_seen.get(id).await {
+                Some(at) if at.elapsed() < interval => false,
+                _ => {
+                    self.inner.idle_seen.insert(id.clone(), std::time::Instant::now()).await;
+                    true
+                }
+            };
             if !fresh {
                 let mut c = self.inner.pool.acquire().await?;
                 return Ok(commands::next(&mut c, id, include).await?);

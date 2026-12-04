@@ -1,5 +1,5 @@
-use crate::app::{lock_cert, reuse_refused};
-use crate::rules::{self, CertDecision};
+use crate::app::{case, lock_cert};
+use crate::rules::{self, CertVerdict};
 use crate::{App, AppError, Result};
 use fc_domain::{CheckIn, EnrollmentId, Event, EventKind, Identity, Resolved};
 use fc_store::enrollments::{self, AuthenticateInfo, TokenInfo};
@@ -60,6 +60,8 @@ impl App {
                     events::append(&mut tx, &event(EventKind::Checkout, id, serde_json::json!({}), Some(raw))).await?;
                 }
                 tx.commit().await?;
+                // The device's certificates were deleted with the check-out.
+                self.forget_cached(fc_store::notify::device_of(id)).await;
                 Ok(CheckInReply::Empty)
             }
             CheckIn::SetBootstrapToken { token } => {
@@ -91,29 +93,40 @@ impl App {
         }
     }
 
-    /// Authenticate: the reuse rule, the new enrollment state, the certificate record and the event, atomically.
-    /// A refused certificate leaves nothing behind.
+    /// Authenticate: the certificate rules, the new enrollment state, the certificate record and the event,
+    /// atomically. A refused certificate leaves nothing behind in this transaction; a request that
+    /// `auth.duplicate_certificates` says to review is recorded on its own, outside it.
+    ///
+    /// The certificate becomes the device's only one: a new Authenticate starts the enrollment afresh, so
+    /// certificates the device authenticated with before stop being accepted (on every instance, at once).
     async fn authenticate(&self, who: &Resolved, info: &AuthenticateInfo<'_>, raw: &[u8], cert: &[u8; 32]) -> Result<()> {
         let device = who.parent.as_ref().unwrap_or(&who.id);
         if !who.kind.is_device_channel() {
             // A user channel never authenticates on its own: it rides on its device's certificate.
             self.authorize_known(device, cert).await?;
+        } else {
+            self.ensure_settings().await?;
         }
+        let policies = self.policies();
         let mut tx = self.inner.pool.begin().await?;
         if who.kind.is_device_channel() {
             lock_cert(&mut tx, cert).await?;
-            let owners = cert_auth::enrollments_for_hash(&mut tx, cert).await?;
-            if rules::cert_on_authenticate(&owners, device) == CertDecision::Refuse {
-                return Err(reuse_refused());
+            let facts = cert_auth::facts(&mut tx, device, cert).await?;
+            match rules::certificate_verdict(&policies, &case(&facts, true)) {
+                CertVerdict::Accept | CertVerdict::AcceptAndAssociate => {}
+                refused => {
+                    let _ = tx.rollback().await;
+                    return Err(self.refusal(refused, device, cert, &facts).await);
+                }
             }
         }
         enrollments::authenticate(&mut tx, who, info).await?;
         if who.kind.is_device_channel() {
-            cert_auth::associate(&mut tx, device, cert).await?;
+            cert_auth::replace(&mut tx, device, cert).await?;
         }
         events::append(&mut tx, &event(EventKind::Authenticate, &who.id, serde_json::json!({}), Some(raw))).await?;
         tx.commit().await?;
-        self.remember(device, cert).await;
+        self.forget_cached(device.as_str()).await;
         self.touch(&who.id);
         Ok(())
     }

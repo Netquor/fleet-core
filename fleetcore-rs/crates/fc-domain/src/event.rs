@@ -20,6 +20,12 @@ pub enum EventKind {
     BootstrapToken,
     /// A declarative status report.
     DdmStatus,
+    /// Settings were changed or reset. The payload names the keys and who did it; no enrollment.
+    SettingsChanged,
+    /// A request the certificate rules refused was recorded for review, or reviews were decided.
+    CertException,
+    /// An enrollment (and its user channels) was deleted by an operator.
+    EnrollmentForgotten,
 }
 
 impl EventKind {
@@ -32,6 +38,9 @@ impl EventKind {
             Self::Idle => "idle",
             Self::BootstrapToken => "bootstrap_token",
             Self::DdmStatus => "ddm_status",
+            Self::SettingsChanged => "settings_changed",
+            Self::CertException => "cert_exception",
+            Self::EnrollmentForgotten => "enrollment_forgotten",
         }
     }
 
@@ -44,6 +53,9 @@ impl EventKind {
             "idle" => Self::Idle,
             "bootstrap_token" => Self::BootstrapToken,
             "ddm_status" => Self::DdmStatus,
+            "settings_changed" => Self::SettingsChanged,
+            "cert_exception" => Self::CertException,
+            "enrollment_forgotten" => Self::EnrollmentForgotten,
             _ => return None,
         })
     }
@@ -85,6 +97,29 @@ mod tests {
         let d = shard_of(&EnrollmentId("ABC-123".into()));
         assert_eq!(d, shard_of(&EnrollmentId("ABC-123:USER".into())));
         assert!(d < EVENT_SHARDS);
+    }
+
+    #[test]
+    fn every_kind_round_trips_through_its_name() {
+        let all = [
+            EventKind::Authenticate,
+            EventKind::TokenUpdate,
+            EventKind::Checkout,
+            EventKind::CommandResult,
+            EventKind::Idle,
+            EventKind::BootstrapToken,
+            EventKind::DdmStatus,
+            EventKind::SettingsChanged,
+            EventKind::CertException,
+            EventKind::EnrollmentForgotten,
+        ];
+        for k in all {
+            assert_eq!(EventKind::parse(k.as_str()), Some(k));
+        }
+        assert_eq!(EventKind::SettingsChanged.as_str(), "settings_changed");
+        assert_eq!(EventKind::CertException.as_str(), "cert_exception");
+        assert_eq!(EventKind::EnrollmentForgotten.as_str(), "enrollment_forgotten");
+        assert_eq!(EventKind::parse("nope"), None);
     }
 
     #[test]

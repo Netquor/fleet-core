@@ -1,1 +1,35 @@
-//! Not written yet. See ARCHITECTURE.md.
+//! All of fleetcore's SQL, on PostgreSQL 16.
+//!
+//! Functions take and return `fc-domain` types and decide nothing. Those that write take a `&mut PgConnection`, so a
+//! caller can pass a transaction (`&mut *tx`) or a pooled connection (`&mut *pool.acquire().await?`) and compose
+//! several of them in one transaction. Statements are set-based (arrays through `unnest`) and a device request
+//! costs one round trip per function.
+
+pub mod cert_auth;
+pub mod commands;
+mod error;
+pub mod enrollments;
+pub mod events;
+pub mod idempotency;
+pub mod leases;
+pub mod push;
+pub mod push_certs;
+
+pub use error::{Result, StoreError};
+pub use sqlx::{PgConnection, PgPool};
+
+use std::time::Duration;
+
+/// Runs the embedded migrations. Several instances may start at once: sqlx serializes them with an advisory lock.
+pub async fn migrate(pool: &PgPool) -> Result<()> {
+    sqlx::migrate!("./migrations").run(pool).await?;
+    Ok(())
+}
+
+pub(crate) fn strs(ids: &[fc_domain::EnrollmentId]) -> Vec<&str> {
+    ids.iter().map(|i| i.as_str()).collect()
+}
+
+pub(crate) fn secs(d: Duration) -> f64 {
+    d.as_secs_f64()
+}

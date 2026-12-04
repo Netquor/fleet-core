@@ -1,0 +1,200 @@
+mod common;
+use common::*;
+use fc_domain::event::shard_of;
+use fc_domain::{Event, EventKind};
+use fc_store::events as ev;
+use fc_store::PgPool;
+use sqlx::postgres::PgListener;
+use std::time::Duration;
+use time::{Date, Month, OffsetDateTime};
+use tokio::sync::{Mutex, OnceCell};
+
+/// Dropping a partition needs a brief exclusive lock on `events`, which waits for open transactions that wrote to it.
+/// The test that holds one open on purpose therefore runs apart from the DDL tests (a second write on another
+/// connection queues behind the waiting DDL, which would deadlock the test until the lock timeout).
+static DDL: Mutex<()> = Mutex::const_new(());
+
+/// Today's partitions exist before any test writes, so no row lands in events_default.
+async fn ready() -> PgPool {
+    static ONCE: OnceCell<()> = OnceCell::const_new();
+    let pool = pool().await;
+    ONCE.get_or_init(|| async {
+        ev::ensure_partitions(&mut pool.acquire().await.unwrap(), OffsetDateTime::now_utc(), 2).await.unwrap();
+    })
+    .await;
+    pool
+}
+
+fn event(kind: EventKind, who: &str, n: i64) -> Event {
+    Event { kind, enrollment_id: id(who), payload: serde_json::json!({ "n": n }), raw: Some(vec![1, 2, 3]) }
+}
+
+/// Everything of one device in its shard that the reader will give, polling while unrelated transactions are open.
+async fn read_mine(pool: &PgPool, device: &str, after: Option<(u64, i64)>, want: usize) -> Vec<ev::StoredEvent> {
+    let shard = shard_of(&id(device));
+    for _ in 0..50 {
+        let all = ev::read(&mut pool.acquire().await.unwrap(), shard, after, 100_000, &[]).await.unwrap();
+        let mine: Vec<_> = all.into_iter().filter(|e| e.enrollment_id.as_str().split(':').next() == Some(device)).collect();
+        if mine.len() >= want {
+            return mine;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Vec::new()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn append_read_and_filter_by_kind() {
+    let pool = ready().await;
+    let mut c = pool.acquire().await.unwrap();
+    let d = uniq("evt");
+    let (t1, s1) = ev::append(&mut c, &event(EventKind::Authenticate, &d, 1)).await.unwrap();
+    let (t2, s2) = ev::append(&mut c, &event(EventKind::TokenUpdate, &format!("{d}:user"), 2)).await.unwrap();
+    assert!(s2 > s1 && t2 >= t1);
+
+    let got = read_mine(&pool, &d, None, 2).await;
+    assert_eq!(got.len(), 2);
+    assert_eq!((got[0].txid, got[0].seq, got[0].kind), (t1, s1, EventKind::Authenticate));
+    assert_eq!(got[0].payload, serde_json::json!({ "n": 1 }));
+    assert_eq!(got[0].raw.as_deref(), Some(&[1u8, 2, 3][..]));
+    assert_eq!(got[1].enrollment_id.as_str(), format!("{d}:user"));
+
+    let only_tu = ev::read(&mut c, shard_of(&id(&d)), Some((t1, s1)), 100_000, &[EventKind::TokenUpdate]).await.unwrap();
+    assert!(only_tu.iter().any(|e| e.seq == s2));
+    assert!(only_tu.iter().all(|e| e.kind == EventKind::TokenUpdate));
+    // After the last cursor, nothing of ours.
+    assert!(read_mine(&pool, &d, Some((t2, s2)), 1).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_commit_is_not_skipped() {
+    let _g = DDL.lock().await;
+    let pool = ready().await;
+    let d = uniq("late");
+    let (ua, ub) = (format!("{d}:a"), format!("{d}:b")); // same shard
+
+    // A: open transaction with an event, not committed.
+    let mut tx_a = pool.begin().await.unwrap();
+    let (ta, sa) = ev::append(&mut tx_a, &event(EventKind::Idle, &ua, 1)).await.unwrap();
+    // B: appended and committed on another connection, after A took its txid.
+    let (tb, sb) = ev::append(&mut pool.acquire().await.unwrap(), &event(EventKind::Idle, &ub, 2)).await.unwrap();
+    assert!(tb > ta);
+
+    // While A is open the reader must not hand out B (it would let a cursor pass A's rows).
+    let shard = shard_of(&id(&d));
+    let seen = ev::read(&mut pool.acquire().await.unwrap(), shard, None, 100_000, &[]).await.unwrap();
+    assert!(!seen.iter().any(|e| e.seq == sb || e.seq == sa), "unsafe row returned while an older transaction is open");
+
+    tx_a.commit().await.unwrap();
+    // Reading again from the same (earlier) cursor delivers both, in order.
+    let got = read_mine(&pool, &d, None, 2).await;
+    let order: Vec<_> = got.iter().map(|e| (e.txid, e.seq)).collect();
+    assert_eq!(order, [(ta, sa), (tb, sb)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn append_notifies_the_shard_on_commit() {
+    let pool = ready().await;
+    let mut l = PgListener::connect_with(&pool).await.unwrap();
+    l.listen(ev::NOTIFY_CHANNEL).await.unwrap();
+    let d = uniq("ntf");
+    ev::append(&mut pool.acquire().await.unwrap(), &event(EventKind::Idle, &d, 1)).await.unwrap();
+    let want = shard_of(&id(&d)).to_string();
+    // Other tests notify too; ours must be among them.
+    let found = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if l.recv().await.unwrap().payload() == want {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(found.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cursors_round_trip() {
+    let pool = pool().await;
+    let mut c = pool.acquire().await.unwrap();
+    let who = uniq("consumer");
+    assert_eq!(ev::get_cursor(&mut c, &who, 5).await.unwrap(), None);
+    ev::set_cursor(&mut c, &who, 5, (1_000_000_000_000, 42)).await.unwrap();
+    ev::set_cursor(&mut c, &who, 6, (7, 8)).await.unwrap();
+    assert_eq!(ev::get_cursor(&mut c, &who, 5).await.unwrap(), Some((1_000_000_000_000, 42)));
+    ev::set_cursor(&mut c, &who, 5, (u64::from(u32::MAX) + 9, 43)).await.unwrap();
+    assert_eq!(ev::get_cursor(&mut c, &who, 5).await.unwrap(), Some((u64::from(u32::MAX) + 9, 43)));
+    assert_eq!(ev::get_cursor(&mut c, &who, 6).await.unwrap(), Some((7, 8)));
+}
+
+fn at(y: i32, m: Month, d: u8) -> OffsetDateTime {
+    Date::from_calendar_date(y, m, d).unwrap().midnight().assume_utc() + time::Duration::hours(5)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partitions_are_created_once_even_when_racing() {
+    let _g = DDL.lock().await;
+    let pool = pool().await;
+    let start = at(2041, Month::March, 10);
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let pool = pool.clone();
+        tasks.push(tokio::spawn(async move { ev::ensure_partitions(&mut pool.acquire().await.unwrap(), start, 3).await.unwrap() }));
+    }
+    let mut created: Vec<String> = Vec::new();
+    for t in tasks {
+        created.extend(t.await.unwrap());
+    }
+    created.sort();
+    // Four days, each created by exactly one of the callers (or by an earlier run of this test).
+    assert!(created.len() <= 4);
+    let mut c = pool.acquire().await.unwrap();
+    assert!(ev::ensure_partitions(&mut c, start, 3).await.unwrap().is_empty());
+    for n in ["events_20410310", "events_20410311", "events_20410312", "events_20410313"] {
+        let there: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL").bind(n).fetch_one(&mut *c).await.unwrap();
+        assert!(there, "{n}");
+    }
+    // A row for that day now goes to its own partition.
+    sqlx::query("INSERT INTO events (shard, kind, enrollment_id, at) VALUES (0, 'idle', 'p', $1)").bind(start).execute(&mut *c).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM events_20410310").fetch_one(&mut *c).await.unwrap();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_day_with_rows_in_the_default_partition_is_skipped() {
+    let _g = DDL.lock().await;
+    let pool = pool().await;
+    let mut c = pool.acquire().await.unwrap();
+    let day = at(2042, Month::June, 1);
+    sqlx::query("DELETE FROM events_default WHERE at >= '2042-06-01' AND at < '2042-06-02'").execute(&mut *c).await.unwrap();
+    sqlx::query("INSERT INTO events (shard, kind, enrollment_id, at) VALUES (0, 'idle', 'p', $1)").bind(day).execute(&mut *c).await.unwrap();
+    let created = ev::ensure_partitions(&mut c, day, 1).await.unwrap();
+    assert_eq!(created, ["events_20420602"]); // June 1 skipped, June 2 made
+    let skipped: bool = sqlx::query_scalar("SELECT to_regclass('events_20420601') IS NULL").fetch_one(&mut *c).await.unwrap();
+    assert!(skipped);
+    // The connection is still usable afterwards, and the row is intact.
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM events_default WHERE at >= '2042-06-01' AND at < '2042-06-02'").fetch_one(&mut *c).await.unwrap();
+    assert_eq!(n, 1);
+    sqlx::query("DELETE FROM events_default WHERE at >= '2042-06-01' AND at < '2042-06-02'").execute(&mut *c).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_partitions_are_dropped() {
+    let _g = DDL.lock().await;
+    let pool = pool().await;
+    let mut c = pool.acquire().await.unwrap();
+    let start = at(2001, Month::January, 1);
+    ev::ensure_partitions(&mut c, start, 3).await.unwrap(); // Jan 1..4
+    // Jan 1 and 2 ended before Jan 3 00:00; Jan 3 ends after it.
+    let cutoff = Date::from_calendar_date(2001, Month::January, 3).unwrap().midnight().assume_utc();
+    let dropped = ev::drop_partitions_older_than(&mut c, cutoff).await.unwrap();
+    assert!(dropped.contains(&"events_20010101".to_string()) && dropped.contains(&"events_20010102".to_string()));
+    assert!(!dropped.contains(&"events_20010103".to_string()));
+    let gone: bool = sqlx::query_scalar("SELECT to_regclass('events_20010101') IS NULL").fetch_one(&mut *c).await.unwrap();
+    assert!(gone);
+    let kept: bool = sqlx::query_scalar("SELECT to_regclass('events_20010103') IS NOT NULL").fetch_one(&mut *c).await.unwrap();
+    assert!(kept);
+    // events_default is never touched.
+    assert!(!dropped.iter().any(|n| n == "events_default"));
+    let cleanup = Date::from_calendar_date(2001, Month::February, 1).unwrap().midnight().assume_utc();
+    ev::drop_partitions_older_than(&mut c, cleanup).await.unwrap();
+}

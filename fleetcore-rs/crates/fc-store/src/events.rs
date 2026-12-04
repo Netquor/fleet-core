@@ -1,0 +1,223 @@
+//! The event log (transactional outbox) and its readers. See ARCHITECTURE.md, "The event feed".
+
+use crate::{Result, StoreError};
+use fc_domain::event::shard_of;
+use fc_domain::{EnrollmentId, Event, EventKind};
+use sqlx::{Connection, PgConnection, Row};
+use time::{Date, Duration, OffsetDateTime, Time, UtcOffset};
+
+/// The channel `append` notifies; the payload is the shard number.
+pub const NOTIFY_CHANNEL: &str = "fleetcore_events";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEvent {
+    pub shard: u16,
+    /// Transaction id and sequence number: together the cursor.
+    pub txid: u64,
+    pub seq: i64,
+    pub kind: EventKind,
+    pub enrollment_id: EnrollmentId,
+    pub payload: serde_json::Value,
+    pub raw: Option<Vec<u8>>,
+    pub at: OffsetDateTime,
+}
+
+fn parse_txid(s: &str) -> Result<u64> {
+    s.parse().map_err(|_| StoreError::Corrupt(format!("txid {s:?}")))
+}
+
+/// Writes an event in the caller's transaction and notifies the readers when it commits.
+/// Returns `(txid, seq)`.
+pub async fn append(conn: &mut PgConnection, e: &Event) -> Result<(u64, i64)> {
+    let shard = shard_of(&e.enrollment_id) as i16;
+    let row = sqlx::query(
+        "WITH e AS (
+             INSERT INTO events (shard, kind, enrollment_id, payload, raw) VALUES ($1, $2, $3, $4, $5)
+             RETURNING txid::text AS txid, seq
+         ), n AS (SELECT pg_notify('fleetcore_events', $1::text))
+         SELECT e.txid, e.seq FROM e, n",
+    )
+    .bind(shard)
+    .bind(e.kind.as_str())
+    .bind(e.enrollment_id.as_str())
+    .bind(&e.payload)
+    .bind(e.raw.as_deref())
+    .fetch_one(conn)
+    .await?;
+    let txid: String = row.try_get("txid")?;
+    Ok((parse_txid(&txid)?, row.try_get("seq")?))
+}
+
+/// Events of one shard after the cursor, in `(txid, seq)` order, only from transactions that finished before the
+/// oldest one still running, so a transaction that commits late is never skipped. An empty `kinds` means all kinds.
+pub async fn read(
+    conn: &mut PgConnection,
+    shard: u16,
+    after: Option<(u64, i64)>,
+    limit: i64,
+    kinds: &[EventKind],
+) -> Result<Vec<StoredEvent>> {
+    let (txid, seq) = after.unwrap_or((0, i64::MIN));
+    let kinds: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
+    let rows = sqlx::query(
+        "SELECT seq, txid::text AS txid, kind, enrollment_id, payload, raw, at
+         FROM events
+         WHERE shard = $1
+           AND (txid, seq) > ($2::text::xid8, $3)
+           AND txid < pg_snapshot_xmin(pg_current_snapshot())
+           AND (cardinality($5::text[]) = 0 OR kind = ANY($5))
+         ORDER BY txid, seq
+         LIMIT $4",
+    )
+    .bind(shard as i16)
+    .bind(txid.to_string())
+    .bind(seq)
+    .bind(limit)
+    .bind(kinds)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let kind: String = r.try_get("kind")?;
+            let txid: String = r.try_get("txid")?;
+            Ok(StoredEvent {
+                shard,
+                txid: parse_txid(&txid)?,
+                seq: r.try_get("seq")?,
+                kind: EventKind::parse(&kind).ok_or_else(|| StoreError::Corrupt(format!("event kind {kind:?}")))?,
+                enrollment_id: EnrollmentId(r.try_get("enrollment_id")?),
+                payload: r.try_get("payload")?,
+                raw: r.try_get("raw")?,
+                at: r.try_get("at")?,
+            })
+        })
+        .collect()
+}
+
+pub async fn get_cursor(conn: &mut PgConnection, consumer: &str, shard: u16) -> Result<Option<(u64, i64)>> {
+    let row = sqlx::query("SELECT txid::text AS txid, seq FROM event_cursors WHERE consumer = $1 AND shard = $2")
+        .bind(consumer)
+        .bind(shard as i16)
+        .fetch_optional(conn)
+        .await?;
+    row.map(|r| {
+        let txid: String = r.try_get("txid")?;
+        Ok((parse_txid(&txid)?, r.try_get("seq")?))
+    })
+    .transpose()
+}
+
+pub async fn set_cursor(conn: &mut PgConnection, consumer: &str, shard: u16, cursor: (u64, i64)) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO event_cursors (consumer, shard, txid, seq) VALUES ($1, $2, $3::text::xid8, $4)
+         ON CONFLICT (consumer, shard) DO UPDATE SET txid = EXCLUDED.txid, seq = EXCLUDED.seq, updated_at = now()",
+    )
+    .bind(consumer)
+    .bind(shard as i16)
+    .bind(cursor.0.to_string())
+    .bind(cursor.1)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn run_all(tx: &mut PgConnection, statements: &[String]) -> std::result::Result<(), sqlx::Error> {
+    for s in statements {
+        sqlx::query(s).execute(&mut *tx).await?;
+    }
+    Ok(())
+}
+
+fn partition_name(d: Date) -> String {
+    format!("events_{:04}{:02}{:02}", d.year(), d.month() as u8, d.day())
+}
+
+fn partition_date(name: &str) -> Option<Date> {
+    let digits = name.strip_prefix("events_")?;
+    if digits.len() != 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (y, m, d) = (digits[..4].parse().ok()?, digits[4..6].parse::<u8>().ok()?, digits[6..].parse().ok()?);
+    Date::from_calendar_date(y, m.try_into().ok()?, d).ok()
+}
+
+fn midnight(d: Date) -> OffsetDateTime {
+    d.with_time(Time::MIDNIGHT).assume_utc()
+}
+
+fn is_check_violation(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("23514"))
+}
+
+/// Serializes partition DDL across instances (and across callers on one instance).
+async fn ddl_lock(tx: &mut PgConnection) -> Result<()> {
+    sqlx::query("SELECT set_config('lock_timeout', '5s', true)").execute(&mut *tx).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('fleetcore.events.partitions'))").execute(&mut *tx).await?;
+    Ok(())
+}
+
+/// Creates the day partitions (UTC days) for the day of `now` and `days_ahead` days after it, and returns the names
+/// it created. Safe when several instances race: DDL is serialized by an advisory lock and a partition that already
+/// exists is left alone. A day whose rows already sit in `events_default` cannot get a partition (Postgres refuses);
+/// it is skipped and logged, and startup goes on. it gives up after 5
+/// seconds rather than stall behind a long transaction. Attaching needs a lock on `events_default` only.
+pub async fn ensure_partitions(conn: &mut PgConnection, now: OffsetDateTime, days_ahead: u32) -> Result<Vec<String>> {
+    let today = now.to_offset(UtcOffset::UTC).date();
+    let mut created = Vec::new();
+    for i in 0..=days_ahead as i64 {
+        let day = today + Duration::days(i);
+        let name = partition_name(day);
+        let mut tx = conn.begin().await?;
+        ddl_lock(&mut tx).await?;
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL").bind(&name).fetch_one(&mut *tx).await?;
+        if exists {
+            tx.commit().await?;
+            continue;
+        }
+        // The partition is built apart and attached, which does not block writers to `events` the way
+        // CREATE TABLE ... PARTITION OF does. The CHECK lets ATTACH skip scanning the new table.
+        // Names and dates are built from integers here, never from input.
+        let (from, to) = (format!("{day} 00:00:00+00"), format!("{} 00:00:00+00", day + Duration::days(1)));
+        let ddl = [
+            format!("CREATE TABLE {name} (LIKE events INCLUDING DEFAULTS)"),
+            format!("ALTER TABLE {name} ADD CONSTRAINT {name}_bounds CHECK (at >= '{from}' AND at < '{to}')"),
+            format!("ALTER TABLE events ATTACH PARTITION {name} FOR VALUES FROM ('{from}') TO ('{to}')"),
+            format!("ALTER TABLE {name} DROP CONSTRAINT {name}_bounds"),
+        ];
+        match run_all(&mut tx, &ddl).await {
+            Ok(()) => {
+                tx.commit().await?;
+                created.push(name);
+            }
+            Err(e) if is_check_violation(&e) => {
+                tx.rollback().await?;
+                tracing::warn!(partition = %name, "events_default already holds rows for this day; partition not created");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(created)
+}
+
+/// Drops the day partitions whose whole day ended at or before `cutoff` and returns their names.
+pub async fn drop_partitions_older_than(conn: &mut PgConnection, cutoff: OffsetDateTime) -> Result<Vec<String>> {
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+         WHERE i.inhparent = 'events'::regclass ORDER BY c.relname",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut dropped = Vec::new();
+    for name in names {
+        let Some(day) = partition_date(&name) else { continue };
+        if midnight(day + Duration::days(1)) > cutoff {
+            continue;
+        }
+        let mut tx = conn.begin().await?;
+        ddl_lock(&mut tx).await?;
+        sqlx::query(&format!("DROP TABLE IF EXISTS {name}")).execute(&mut *tx).await?;
+        tx.commit().await?;
+        dropped.push(name);
+    }
+    Ok(dropped)
+}

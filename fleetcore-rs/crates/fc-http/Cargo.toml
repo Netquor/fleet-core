@@ -5,3 +5,25 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+fc-domain.workspace = true
+fc-store.workspace = true
+fc-app.workspace = true
+fc-apple.workspace = true
+fc-api.workspace = true
+# http2 lets one listener also serve gRPC clients; HTTP/1.1 keeps working.
+axum = { workspace = true, features = ["http2"] }
+base64.workspace = true
+bytes.workspace = true
+futures.workspace = true
+http-body-util = "0.1"
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tower = { version = "0.5", features = ["util"] }

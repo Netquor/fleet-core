@@ -1,0 +1,26 @@
+//! The management API: the five generated Connect services over [`fc_app::App`].
+
+mod auth;
+mod command;
+mod convert;
+mod enrollment;
+mod events;
+mod pushcert;
+mod system;
+
+pub(crate) use auth::require_key;
+
+use crate::Shared;
+use fc_api::connectrpc::Router;
+use std::sync::Arc;
+
+/// Every service, registered once. Each is its own type because a generated `add_service` picks the service
+/// from the type.
+pub(crate) fn connect_router(shared: Arc<Shared>) -> Router {
+    Router::new()
+        .add_service(Arc::new(command::Commands(shared.clone())))
+        .add_service(Arc::new(enrollment::Enrollments(shared.clone())))
+        .add_service(Arc::new(pushcert::PushCerts(shared.clone())))
+        .add_service(Arc::new(events::Events(shared.clone())))
+        .add_service(Arc::new(system::System))
+}

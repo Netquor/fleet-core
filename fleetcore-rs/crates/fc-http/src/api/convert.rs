@@ -1,0 +1,199 @@
+//! Generated messages to and from domain types. The only place that knows both.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use fc_api::connectrpc::error::ConnectError;
+use fc_api::buffa::{Inline, MessageField};
+use fc_api::buffa_types::google::protobuf::Timestamp;
+use fc_api::v1 as pb;
+use fc_app::{AppError, Enrollment, QueueEntry, StoredEvent};
+use fc_domain::{EnrollmentKind, QueueState};
+use time::OffsetDateTime;
+
+/// The Connect error for a failed use case. Nothing internal reaches the caller.
+pub(crate) fn connect_err(e: AppError) -> ConnectError {
+    match e {
+        AppError::NotFound(m) => ConnectError::not_found(m),
+        AppError::Invalid(m) => ConnectError::invalid_argument(m),
+        AppError::Unauthorized(m) => ConnectError::permission_denied(m),
+        AppError::Unavailable(m) => {
+            tracing::warn!(error = %m, "management call failed: unavailable");
+            ConnectError::unavailable("the database is not available right now; try again shortly")
+        }
+        AppError::Internal(m) => {
+            tracing::error!(error = %m, "management call failed: internal error");
+            ConnectError::internal("internal error")
+        }
+    }
+}
+
+pub(crate) fn ts(t: OffsetDateTime) -> Timestamp {
+    Timestamp::from_unix(t.unix_timestamp(), t.nanosecond() as i32)
+}
+
+fn ts_opt(t: Option<OffsetDateTime>) -> MessageField<Timestamp, Inline<Timestamp>> {
+    t.map(ts).into()
+}
+
+pub(crate) fn queue_state(s: QueueState) -> pb::QueueState {
+    match s {
+        QueueState::Queued => pb::QueueState::QUEUE_STATE_QUEUED,
+        QueueState::NotNow => pb::QueueState::QUEUE_STATE_NOT_NOW,
+        QueueState::Acknowledged => pb::QueueState::QUEUE_STATE_ACKNOWLEDGED,
+        QueueState::Error => pb::QueueState::QUEUE_STATE_ERROR,
+        QueueState::FormatError => pb::QueueState::QUEUE_STATE_FORMAT_ERROR,
+    }
+}
+
+pub(crate) fn enrollment_kind(k: EnrollmentKind) -> pb::EnrollmentKind {
+    match k {
+        EnrollmentKind::Device => pb::EnrollmentKind::ENROLLMENT_KIND_DEVICE,
+        EnrollmentKind::User => pb::EnrollmentKind::ENROLLMENT_KIND_USER,
+        EnrollmentKind::UserEnrollmentDevice => pb::EnrollmentKind::ENROLLMENT_KIND_USER_ENROLLMENT_DEVICE,
+        EnrollmentKind::UserEnrollment => pb::EnrollmentKind::ENROLLMENT_KIND_USER_ENROLLMENT,
+        EnrollmentKind::SharedIpad => pb::EnrollmentKind::ENROLLMENT_KIND_SHARED_IPAD,
+    }
+}
+
+pub(crate) fn enrollment(e: &Enrollment) -> pb::Enrollment {
+    pb::Enrollment {
+        id: e.id.0.clone(),
+        kind: enrollment_kind(e.kind).into(),
+        parent_id: e.parent.as_ref().map(|p| p.0.clone()).unwrap_or_default(),
+        enabled: e.enabled,
+        serial_number: e.serial_number.clone().unwrap_or_default(),
+        model: e.model.clone().unwrap_or_default(),
+        os_version: e.os_version.clone().unwrap_or_default(),
+        device_name: e.device_name.clone().unwrap_or_default(),
+        topic: e.topic.clone().unwrap_or_default(),
+        push_invalid: e.push_invalid,
+        authenticate_at: ts_opt(e.authenticate_at),
+        last_seen_at: ts_opt(e.last_seen_at),
+        created_at: ts_opt(Some(e.created_at)),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn queued_command(e: QueueEntry) -> pb::QueuedCommand {
+    pb::QueuedCommand {
+        command_uuid: e.command_uuid,
+        request_type: e.request_type,
+        state: queue_state(e.state).into(),
+        queued_at: ts_opt(Some(e.queued_at)),
+        sent_at: ts_opt(e.sent_at),
+        answered_at: ts_opt(e.answered_at),
+        result: e.result.unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn event(e: StoredEvent) -> pb::Event {
+    pb::Event {
+        cursor: cursor_of(&e).into(),
+        kind: e.kind.as_str().to_owned(),
+        enrollment_id: e.enrollment_id.0,
+        at: ts_opt(Some(e.at)),
+        payload_json: e.payload.to_string(),
+        raw: e.raw.unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn cursor_of(e: &StoredEvent) -> pb::EventCursor {
+    pb::EventCursor { txid: e.txid, seq: e.seq as u64, ..Default::default() }
+}
+
+/// Page sizes: 100 when the caller says nothing, never more than 1000.
+pub(crate) fn page_limit(requested: u32) -> i64 {
+    if requested == 0 {
+        100
+    } else {
+        i64::from(requested.min(1000))
+    }
+}
+
+/// A page token is opaque to callers: base64 of the keyset value.
+pub(crate) fn encode_token(keyset: &str) -> String {
+    URL_SAFE_NO_PAD.encode(keyset.as_bytes())
+}
+
+pub(crate) fn decode_token(token: &str) -> Result<Option<String>, ConnectError> {
+    if token.is_empty() {
+        return Ok(None);
+    }
+    URL_SAFE_NO_PAD
+        .decode(token)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(Some)
+        .ok_or_else(|| ConnectError::invalid_argument("page_token is not valid: use the next_page_token of the previous response"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fc_domain::EnrollmentId;
+
+    #[test]
+    fn tokens_round_trip() {
+        assert_eq!(decode_token("").unwrap(), None);
+        let t = encode_token("device:with/odd chars é");
+        assert_eq!(decode_token(&t).unwrap().as_deref(), Some("device:with/odd chars é"));
+        assert!(decode_token("***").is_err());
+    }
+
+    #[test]
+    fn limits() {
+        assert_eq!(page_limit(0), 100);
+        assert_eq!(page_limit(7), 7);
+        assert_eq!(page_limit(1_000_000), 1000);
+    }
+
+    #[test]
+    fn timestamps() {
+        let t = OffsetDateTime::from_unix_timestamp_nanos(1_700_000_000_123_456_789).unwrap();
+        let p = ts(t);
+        assert_eq!((p.seconds, p.nanos), (1_700_000_000, 123_456_789));
+    }
+
+    #[test]
+    fn errors_hide_internals() {
+        use fc_api::connectrpc::error::ErrorCode;
+        let e = connect_err(AppError::Internal("password=hunter2 in sql".into()));
+        assert_eq!(e.code, ErrorCode::Internal);
+        assert!(!format!("{e:?}").contains("hunter2"));
+        assert_eq!(connect_err(AppError::Unavailable("x".into())).code, ErrorCode::Unavailable);
+        assert_eq!(connect_err(AppError::NotFound("x".into())).code, ErrorCode::NotFound);
+        assert_eq!(connect_err(AppError::Invalid("x".into())).code, ErrorCode::InvalidArgument);
+        assert_eq!(connect_err(AppError::Unauthorized("x".into())).code, ErrorCode::PermissionDenied);
+    }
+
+    #[test]
+    fn kinds_and_states_map() {
+        assert_eq!(queue_state(QueueState::NotNow), pb::QueueState::QUEUE_STATE_NOT_NOW);
+        assert_eq!(enrollment_kind(EnrollmentKind::SharedIpad), pb::EnrollmentKind::ENROLLMENT_KIND_SHARED_IPAD);
+        let e = Enrollment {
+            id: EnrollmentId("U".into()),
+            kind: EnrollmentKind::Device,
+            parent: None,
+            enabled: true,
+            serial_number: None,
+            model: None,
+            os_version: None,
+            device_name: None,
+            topic: None,
+            push_token: None,
+            push_magic: None,
+            push_invalid: false,
+            token_update_tally: 0,
+            authenticate_at: None,
+            last_seen_at: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let m = enrollment(&e);
+        assert_eq!(m.id, "U");
+        assert!(m.authenticate_at.is_unset());
+        assert!(m.created_at.is_set());
+    }
+}

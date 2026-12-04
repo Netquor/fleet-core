@@ -141,6 +141,17 @@ pub fn generate_ca(common_name: &str, organization: &str, validity_years: u32, n
     generate(common_name, organization, validity_years, now, CA_KEY_BITS)
 }
 
+/// A one-time identity for a secret a device sends back encrypted (FileVault's new recovery key): a self-signed certificate
+/// the device encrypts to, and its key, which the server keeps sealed until the answer arrives and then drops. RSA 2048,
+/// valid for a year (it is only a vessel: it is never trusted for anything and signs nothing a device checks), so a rotation
+/// of many Macs does not wait for a 4096-bit key each. It is **not** an authority: nothing makes this the key of one.
+pub fn generate_escrow_identity(common_name: &str, now: OffsetDateTime) -> Result<CaIdentity, CaError> {
+    generate(common_name, "fleetcore", 1, now, ESCROW_KEY_BITS)
+}
+
+/// The size of a one-time escrow key: Apple's own default for the certificates a payload carries.
+pub const ESCROW_KEY_BITS: usize = 2048;
+
 /// [`generate_ca`] with a chosen modulus size (2048 to 8192): for tests, which cannot wait for a 4096-bit key. It
 /// exists only under the `test-util` feature, which no production build enables.
 #[cfg(feature = "test-util")]

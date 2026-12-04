@@ -17,12 +17,18 @@ pub mod enrollment;
 pub mod event;
 pub mod group;
 pub mod link;
+pub mod migrate;
 pub mod osrelease;
 pub mod platform;
 pub mod plist_value;
 pub mod push;
 pub mod restrict;
+pub mod result;
 pub mod schema;
+pub mod typed;
+pub mod vault;
+pub mod vpp;
+pub mod workflow;
 
 pub use checkin::{CheckIn, Identity, TokenUpdate};
 pub use command::{Command, CommandReport, QueueState, ReportStatus};

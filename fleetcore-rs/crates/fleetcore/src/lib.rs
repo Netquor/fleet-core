@@ -6,10 +6,13 @@ pub mod apple_business;
 pub mod authority;
 pub mod catalog;
 pub mod config;
+pub mod escrow;
 pub mod logging;
+pub mod migrate_from;
 pub mod plist;
 pub mod pusher;
 pub mod sealer;
+pub mod vpp;
 
 use anyhow::Context;
 use axum::Router;
@@ -133,6 +136,10 @@ pub struct Options {
     /// Where Apple's schemas and release catalogs are fetched from. Default: none, so an instance assembled without it
     /// never makes such a request (`serve` passes [`catalog::HttpCatalogSource`]).
     pub catalog: Option<Arc<dyn fc_app::ports::CatalogSource>>,
+    /// Replaces the Apps and Books client. Default: [`vpp::HttpVppFactory`] (tests inject a fake: no test makes a request).
+    pub apps_and_books: Option<Arc<dyn fc_app::ports::AppsAndBooksFactory>>,
+    /// Replaces the one-time-key cryptography of FileVault rotation. Default: [`escrow::PkiEscrow`].
+    pub escrow: Option<Arc<dyn fc_app::ports::EscrowCrypto>>,
 }
 
 /// Builds the app, reads the settings, starts the background workers and builds the router.
@@ -176,6 +183,8 @@ pub async fn assemble(pool: PgPool, settings: &Settings, opts: Options) -> anyho
     app.set_apple_business(opts.apple_business.unwrap_or_else(|| Arc::new(apple_business::DepFactory::default())));
     app.set_acme_crypto(opts.acme.unwrap_or_else(|| Arc::new(acme::PkiAcme)));
     app.set_plist_encoder(Arc::new(plist::XmlPlists));
+    app.set_escrow_crypto(opts.escrow.unwrap_or_else(|| Arc::new(escrow::PkiEscrow)));
+    app.set_apps_and_books(opts.apps_and_books.unwrap_or_else(|| Arc::new(vpp::HttpVppFactory::new())));
     if let Some(source) = opts.catalog {
         app.set_catalog_source(source);
     }

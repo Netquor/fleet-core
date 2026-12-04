@@ -75,6 +75,56 @@ impl CommandService for Commands {
         })
     }
 
+    async fn enqueue_typed(&self, _ctx: RequestContext, request: ServiceRequest<'_, EnqueueTypedRequest>) -> ServiceResult<EnqueueTypedResponse> {
+        let req = request.to_owned_message();
+        let command: fc_domain::typed::TypedCommand = serde_json::from_str(&req.command_json)
+            .map_err(|e| ConnectError::invalid_argument(format!("command_json is not a typed command: {e}. ListTypedCommands shows every type with an example")))?;
+        let target = match (req.enrollment_ids.is_empty(), req.group_id.is_empty()) {
+            (false, true) => fc_app::CommandTarget::Enrollments(ids(req.enrollment_ids)),
+            (true, false) => fc_app::CommandTarget::Group(req.group_id),
+            (true, true) => return Err(ConnectError::invalid_argument("name the enrollments (enrollment_ids) or a group (group_id)")),
+            (false, false) => return Err(ConnectError::invalid_argument("name the targets one way: enrollment_ids or group_id, not both")),
+        };
+        let key = Some(req.idempotency_key).filter(|k| !k.is_empty());
+        let out = self
+            .0
+            .app
+            .enqueue_typed(fc_app::TypedRequest { command, target, no_push: req.no_push, idempotency_key: key, actor: super::settings::actor(&_ctx) })
+            .await
+            .map_err(connect_err)?;
+        let n = |v: i64| u64::try_from(v).unwrap_or_default();
+        Response::ok(EnqueueTypedResponse {
+            command_uuid: out.command_uuid,
+            request_type: out.request_type,
+            targets: n(out.targets),
+            queued: n(out.queued),
+            unknown_ids: out.unknown,
+            unknown_total: n(out.unknown_total),
+            not_applicable_ids: out.not_applicable,
+            not_applicable_total: n(out.not_applicable_total),
+            ..Default::default()
+        })
+    }
+
+    async fn list_typed_commands(&self, _ctx: RequestContext, _request: ServiceRequest<'_, ListTypedCommandsRequest>) -> ServiceResult<ListTypedCommandsResponse> {
+        let commands = fc_domain::typed::examples()
+            .iter()
+            .map(|c| {
+                let r = c.requirements();
+                TypedCommandInfo {
+                    r#type: fc_domain::typed::type_name(c),
+                    request_type: c.request_type(),
+                    platforms: r.platform_names().into_iter().map(str::to_owned).collect(),
+                    supervised_on: r.supervised_names().into_iter().map(str::to_owned).collect(),
+                    answer_is_secret: c.answer_is_secret(),
+                    example_json: serde_json::to_string(c).unwrap_or_default(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        Response::ok(ListTypedCommandsResponse { commands, ..Default::default() })
+    }
+
     async fn queue_summary(&self, _ctx: RequestContext, request: ServiceRequest<'_, QueueSummaryRequest>) -> ServiceResult<QueueSummaryResponse> {
         let req = request.to_owned_message();
         let stale_after = (req.stale_after_seconds > 0).then(|| Duration::from_secs(u64::from(req.stale_after_seconds)));

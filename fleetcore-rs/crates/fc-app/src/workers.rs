@@ -56,6 +56,9 @@ pub struct HousekeepingReport {
     /// Finished reconcile jobs and the declaration bodies of deleted blueprints deleted.
     pub reconcile_jobs_pruned: u64,
     pub declaration_bodies_pruned: u64,
+    /// Finished workflows deleted, and license rows taken back more than a week ago.
+    pub workflows_pruned: u64,
+    pub licenses_pruned: u64,
 }
 
 /// ACME rows are deleted this many at a time, so a pass over a million dead orders is many short statements and never one
@@ -223,7 +226,26 @@ impl App {
                 break;
             }
         }
+        let mut workflows_pruned = 0;
+        for _ in 0..PRUNE_BATCHES {
+            let n = self.prune_workflows(&mut c, PRUNE_BATCH).await?;
+            workflows_pruned += n;
+            if (n as i64) < PRUNE_BATCH {
+                break;
+            }
+        }
+        // License rows that were taken back and are no longer wanted are kept a week for people to read, then forgotten.
+        let mut licenses_pruned = 0;
+        for _ in 0..PRUNE_BATCHES {
+            let n = fc_store::vpp::prune_revoked(&mut c, Duration::from_secs(7 * 86_400), PRUNE_BATCH).await?;
+            licenses_pruned += n;
+            if (n as i64) < PRUNE_BATCH {
+                break;
+            }
+        }
         Ok(Some(HousekeepingReport {
+            workflows_pruned,
+            licenses_pruned,
             partitions_created,
             partitions_dropped,
             idempotency_pruned,
@@ -307,6 +329,10 @@ impl App {
             tokio::spawn(crate::desired::reconcile_job_loop(app.clone(), rx.clone())),
             tokio::spawn(crate::desired::reconcile_dirty_loop(app.clone(), rx.clone())),
             tokio::spawn(crate::compliance::compliance_loop(app.clone(), rx.clone())),
+            tokio::spawn(crate::workflows::workflow_loop(app.clone(), rx.clone())),
+            tokio::spawn(crate::apps::apps_license_loop(app.clone(), rx.clone())),
+            tokio::spawn(crate::apps::apps_event_loop(app.clone(), rx.clone())),
+            tokio::spawn(crate::apps::apps_sync_loop(app.clone(), rx.clone())),
             tokio::spawn(repush_loop(app, rx)),
         ];
         Background { app: self.clone(), stop: tx, handles }

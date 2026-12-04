@@ -4,6 +4,22 @@ use fc_domain::command::include_not_now;
 use fc_domain::{Command, CommandReport, Event, EventKind, Identity, ReportStatus};
 use fc_store::commands;
 
+/// The type of a typed result as a metric label (a fixed set).
+fn result_label(t: &str) -> &'static str {
+    match t {
+        "device_information" => "device_information",
+        "installed_application_list" => "installed_application_list",
+        "managed_application_list" => "managed_application_list",
+        "profile_list" => "profile_list",
+        "certificate_list" => "certificate_list",
+        "security_info" => "security_info",
+        "device_location" => "device_location",
+        "available_os_updates" => "available_os_updates",
+        "os_update_status" => "os_update_status",
+        _ => "other",
+    }
+}
+
 /// Most hand-outs held for the next flush; past it `sent_at` is simply not recorded for the excess (it is informational).
 const MAX_UNFLUSHED_SENT: usize = 200_000;
 
@@ -55,7 +71,7 @@ impl App {
             };
             if !fresh {
                 let mut c = self.acquire().await?;
-                let next = commands::peek_next(&mut c, id, include).await?;
+                let next = commands::peek_next(&mut c, id, include).await?.map(|c| self.open_command(c)).transpose()?;
                 self.handed_out(id, &next);
                 return Ok(next);
             }
@@ -67,7 +83,7 @@ impl App {
                 self.append_event(&mut tx, &e).await?;
                 let next = commands::peek_next(&mut tx, id, include).await?;
                 tx.commit().await?;
-                Ok::<_, AppError>(next)
+                next.map(|c| self.open_command(c)).transpose()
             }
             .await;
             match &res {
@@ -80,29 +96,71 @@ impl App {
         let Some(uuid) = report.command_uuid.as_deref().filter(|u| !u.is_empty()) else {
             return Err(AppError::Invalid(format!("a {} report must carry a CommandUUID", status_str(report.status))));
         };
+        let status = report.status;
+        let mut raw = report.raw;
         let mut tx = self.begin().await?;
         let mut answered = None;
+        let mut workflow_waiting = false;
         if let Some((current, request_type)) = commands::state_for_update(&mut tx, id, uuid).await? {
-            if let Some(to) = current.after(report.status) {
+            if let Some(to) = current.after(status) {
                 answered = Some(request_type.clone());
-                commands::finish(&mut tx, id, uuid, to, &report.raw).await?;
-                let mut payload = serde_json::json!({ "command_uuid": uuid, "status": status_str(report.status), "request_type": request_type });
+                let mut payload = serde_json::json!({ "command_uuid": uuid, "status": status_str(status), "request_type": request_type });
+                // A workflow's command: the workflow is told, a secret in the answer goes to the vault, and the report that is stored
+                // and announced no longer holds it. Any other answer that carries a secret is stored without it too.
+                if uuid.starts_with(fc_domain::workflow::WORKFLOW_UUID_PREFIX) {
+                    workflow_waiting = self.workflow_answered(&mut tx, id, uuid, status, &request_type, &mut raw).await?;
+                } else {
+                    self.scrub_secrets(&request_type, &mut raw);
+                }
+                self.add_typed_result(&request_type, status, &raw, &mut payload);
+                commands::finish(&mut tx, id, uuid, to, &raw).await?;
                 crate::checkin::with_params(&mut payload, cert);
-                let e = Event { kind: EventKind::CommandResult, enrollment_id: id.clone(), payload, raw: Some(report.raw) };
+                let e = Event { kind: EventKind::CommandResult, enrollment_id: id.clone(), payload, raw: Some(raw) };
                 self.append_event(&mut tx, &e).await?;
                 // An answer to a profile or command the reconciler sent moves that item's state on.
                 if uuid.starts_with(fc_domain::desired::RECONCILE_UUID_PREFIX) {
-                    self.settle_classic(&mut tx, id.as_str(), uuid, report.status).await?;
+                    self.settle_classic(&mut tx, id.as_str(), uuid, status).await?;
+                }
+                // A command that held a PIN or a password does not keep it once nobody is waiting for it.
+                if fc_domain::command::payload_is_wiped_after_answer(&request_type) {
+                    commands::wipe_payload_if_unwaited(&mut tx, uuid).await?;
                 }
             }
         }
         let next = commands::peek_next(&mut tx, id, include).await?;
         tx.commit().await?;
         if let Some(request_type) = answered {
-            self.inner.metrics.command_answered(&request_type, status_str(report.status));
+            self.inner.metrics.command_answered(&request_type, status_str(status));
         }
+        if workflow_waiting {
+            self.inner.workflow_wake.notify_waiters();
+        }
+        let next = next.map(|c| self.open_command(c)).transpose()?;
         self.handed_out(id, &next);
         Ok(next)
+    }
+
+    /// The typed result of an acknowledged answer to one of the common commands, and the error text of a failed one, added to
+    /// the `command_result` event's payload. The raw report is in the event either way; a report that is not in the shape Apple
+    /// documents just has no typed result.
+    fn add_typed_result(&self, request_type: &str, status: ReportStatus, raw: &[u8], payload: &mut serde_json::Value) {
+        if !self.inner.settings.load().get_bool("commands.typed_results").unwrap_or(true) {
+            return;
+        }
+        let wants_result = status == ReportStatus::Acknowledged && fc_domain::result::is_typed(request_type);
+        let wants_error = matches!(status, ReportStatus::Error | ReportStatus::CommandFormatError);
+        if !(wants_result || wants_error) {
+            return;
+        }
+        let Some(tree) = self.inner.plist_encoder.get().and_then(|e| e.decode(raw).ok()) else { return };
+        if wants_result {
+            if let Some(r) = fc_domain::result::parse(request_type, &tree) {
+                self.inner.metrics.typed_result(r.get("type").and_then(|t| t.as_str()).map_or("other", result_label));
+                payload["result"] = r;
+            }
+        } else if let Some(e) = fc_domain::result::error_text(&tree) {
+            payload["error"] = serde_json::json!(e);
+        }
     }
 
     /// A command was handed to `id`: counted now, and its `sent_at` written with the next batch (see

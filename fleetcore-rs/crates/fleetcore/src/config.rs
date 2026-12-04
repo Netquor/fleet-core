@@ -143,6 +143,30 @@ impl Settings {
     }
 }
 
+/// What a command that touches the database and the sealed secrets but serves nobody needs (`migrate-from`): the database and the
+/// master key. The API key and the listen address are not asked for.
+pub fn db_and_master_key(env: &dyn Fn(&str) -> Option<String>) -> Result<(DbSettings, [u8; 32]), ConfigError> {
+    let mut errors = Vec::new();
+    let db = DbSettings::collect(env, &mut errors);
+    let key = match get(env, "FLEETCORE_MASTER_KEY") {
+        None => {
+            errors.push("FLEETCORE_MASTER_KEY is not set: the loaded tokens are sealed with it; use the key the server runs with".into());
+            None
+        }
+        Some(v) => match STANDARD.decode(v.as_bytes()).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) {
+            Some(k) => Some(k),
+            None => {
+                errors.push("FLEETCORE_MASTER_KEY must be base64 of exactly 32 bytes".into());
+                None
+            }
+        },
+    };
+    match (db, key) {
+        (Some(db), Some(key)) if errors.is_empty() => Ok((db, key)),
+        _ => Err(ConfigError(errors)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -151,6 +151,16 @@ fn item_to_pb(i: &Item) -> pb::BlueprintItem {
             out.request_type = request_type.clone();
             out.params_json = params.to_string();
         }
+        ItemSpec::App { adam_id, token, bundle_id, configuration, attributes, remove_on_unenroll, prevent_backup } => {
+            out.kind = pb::BlueprintItemKind::BLUEPRINT_ITEM_KIND_APP.into();
+            out.adam_id = adam_id.clone();
+            out.app_token = token.clone();
+            out.bundle_id = bundle_id.clone();
+            out.configuration_json = if configuration.is_null() { String::new() } else { configuration.to_string() };
+            out.attributes_json = if attributes.is_null() { String::new() } else { attributes.to_string() };
+            out.remove_on_unenroll = *remove_on_unenroll;
+            out.prevent_backup = *prevent_backup;
+        }
     }
     out
 }
@@ -184,6 +194,15 @@ fn item_from_pb(i: pb::BlueprintItem) -> Result<Item, ConnectError> {
             details_url: Some(i.details_url).filter(|u| !u.is_empty()),
         },
         Some(pb::BlueprintItemKind::BLUEPRINT_ITEM_KIND_COMMAND) => ItemSpec::Command { request_type: i.request_type, params: json_of(&i.params_json, "params_json", &i.id)? },
+        Some(pb::BlueprintItemKind::BLUEPRINT_ITEM_KIND_APP) => ItemSpec::App {
+            configuration: json_of(&i.configuration_json, "configuration_json", &i.id)?,
+            attributes: json_of(&i.attributes_json, "attributes_json", &i.id)?,
+            adam_id: i.adam_id,
+            token: i.app_token,
+            bundle_id: i.bundle_id,
+            remove_on_unenroll: i.remove_on_unenroll,
+            prevent_backup: i.prevent_backup,
+        },
         _ => return Err(ConnectError::invalid_argument(format!("item {}: kind is required", i.id))),
     };
     Ok(Item { id: i.id, name: i.name, spec })

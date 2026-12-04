@@ -33,7 +33,7 @@ pub use attest::{apple_attestation_roots, pem_certificates, verify_attestation, 
 pub use jws::{parse_jws, Jwk, Jws, JwsAlg, JwsError, MAX_JWS_BYTES};
 #[cfg(feature = "test-util")]
 pub use testauth::{freshness_for, p256_spki_of, DeviceFacts, TestAttestationAuthority};
-pub use ca::{generate_ca, CaIdentity, CertificateAuthority, CA_KEY_BITS};
+pub use ca::{generate_ca, generate_escrow_identity, CaIdentity, CertificateAuthority, CA_KEY_BITS, ESCROW_KEY_BITS};
 #[cfg(feature = "test-util")]
 pub use ca::generate_ca_with_bits;
 pub use cipher::ContentCipher;

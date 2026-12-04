@@ -2,6 +2,7 @@
 
 mod account_enrollment;
 mod apple_business;
+mod apps_books;
 mod auth;
 mod authority;
 mod cert_exceptions;
@@ -16,6 +17,8 @@ mod pushcert;
 mod measure;
 mod settings;
 mod system;
+mod vault;
+mod workflow;
 
 pub(crate) use auth::{key_ok, require_key};
 pub(crate) use authority::pem;
@@ -45,5 +48,8 @@ pub(crate) fn connect_router(shared: Arc<Shared>) -> Router {
         .add_service(Arc::new(desired::Reconcile(shared.clone())))
         .add_service(Arc::new(desired::Compliances(shared.clone())))
         .add_service(Arc::new(desired::Catalogs(shared.clone())))
+        .add_service(Arc::new(workflow::Workflows(shared.clone())))
+        .add_service(Arc::new(vault::Vault(shared.clone())))
+        .add_service(Arc::new(apps_books::AppsAndBooks(shared.clone())))
         .add_service(Arc::new(system::System(shared.clone())))
 }

@@ -21,12 +21,16 @@ pub mod enrollments;
 pub mod events;
 pub mod groups;
 pub mod idempotency;
+pub mod import;
 pub mod leases;
 pub mod links;
 pub mod notify;
 pub mod push;
 pub mod push_certs;
 pub mod settings;
+pub mod vault;
+pub mod vpp;
+pub mod workflows;
 
 pub use error::{Result, StoreError};
 pub use sqlx::{PgConnection, PgPool};

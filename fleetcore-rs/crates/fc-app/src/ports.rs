@@ -350,6 +350,101 @@ pub trait AcmeCrypto: Send + Sync {
 /// a profile's bytes and a command's payload. The binary adapts `fc-apple`.
 pub trait PlistEncoder: Send + Sync {
     fn encode(&self, v: &fc_domain::plist_value::Value) -> Result<Vec<u8>, String>;
+
+    /// Reads a property list (XML or binary) into a tree: what the use cases need to read a device's answer to the common
+    /// commands. An adapter that cannot read answers says so, and answers are then kept as the device sent them.
+    fn decode(&self, _bytes: &[u8]) -> Result<fc_domain::plist_value::Value, String> {
+        Err("this instance cannot read property lists".into())
+    }
+}
+
+/// The cryptography of secrets a device sends back encrypted: FileVault's new recovery key arrives as a CMS message
+/// encrypted to a certificate whose key only this server holds. CPU-bound and synchronous, like the authority's: the use cases
+/// call it on a blocking thread, except where one decryption is cheaper than the hop.
+pub trait EscrowCrypto: Send + Sync {
+    /// A one-time key pair for one answer: a self-signed certificate to put in the command, and the private key (PKCS#8 DER,
+    /// zeroized when dropped) to keep sealed until the answer arrives. RSA, because that is what the device encrypts to.
+    fn new_reply_key(&self, now: OffsetDateTime) -> Result<ReplyKey, String>;
+    /// Opens the CMS message the device sent with the key made by [`new_reply_key`](Self::new_reply_key).
+    fn open_reply(&self, cert_der: &[u8], key_der: &[u8], message: &[u8]) -> Result<Zeroizing<Vec<u8>>, String>;
+}
+
+pub struct ReplyKey {
+    pub cert_der: Vec<u8>,
+    pub key_der: Zeroizing<Vec<u8>>,
+}
+
+/// Why a call to Apps and Books did not give an answer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum VppError {
+    /// Apple refused the token (expired, revoked, not for this location).
+    #[error("Apple did not accept the token: {0}")]
+    Rejected(String),
+    /// Too many calls: try again after this many seconds.
+    #[error("Apple asked to wait {0} seconds")]
+    RateLimited(u64),
+    /// Apple could not be reached, or answered with a server error. Worth another try.
+    #[error("Apple's service is not available: {0}")]
+    Unavailable(String),
+    /// Apple answered no to this request, with its words for it.
+    #[error("{message} (error {number})")]
+    Refused { number: i64, message: String },
+    /// The answer was not what the service documents.
+    #[error("the answer of Apps and Books was not understood: {0}")]
+    Malformed(String),
+}
+
+/// What Apple says about the location a token belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VppLocation {
+    pub location_name: String,
+    pub country: String,
+    /// The most serial numbers one assignment call may name.
+    pub max_batch: i64,
+}
+
+/// A page of a list: what is on it, and where the next one starts (empty on the last).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VppPage<T> {
+    pub items: Vec<T>,
+    pub next: String,
+}
+
+/// An asynchronous request Apple accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VppEvent {
+    pub event_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VppEventStatus {
+    Processing,
+    Complete,
+    Failed,
+}
+
+/// One license held: an app and a device's serial number.
+pub type VppHeld = (String, String);
+
+/// One Apps and Books location (one service token), opened. Cheap to share.
+#[async_trait]
+pub trait AppsAndBooks: Send + Sync {
+    /// Checks the token and says which location it belongs to.
+    async fn location(&self) -> Result<VppLocation, VppError>;
+    /// The assets the organization owns, with their license counts.
+    async fn assets(&self, page: &str) -> Result<VppPage<fc_domain::vpp::Asset>, VppError>;
+    /// The licenses held by devices, as `(adam id, serial number)`.
+    async fn assignments(&self, page: &str) -> Result<VppPage<VppHeld>, VppError>;
+    /// Assigns the app's license to these devices (at most the location's batch size).
+    async fn associate(&self, adam_id: &str, pricing_param: &str, serials: &[String]) -> Result<VppEvent, VppError>;
+    async fn disassociate(&self, adam_id: &str, pricing_param: &str, serials: &[String]) -> Result<VppEvent, VppError>;
+    async fn event_status(&self, event_id: &str) -> Result<(VppEventStatus, String), VppError>;
+}
+
+/// Opens locations from the service token as downloaded. The HTTP client is in the binary.
+pub trait AppsAndBooksFactory: Send + Sync {
+    /// `base_url` is `apps.api_url`; `requests_per_second` is `apps.rate_limit_per_second`.
+    fn open(&self, service_token: &str, base_url: &str, requests_per_second: u32) -> Result<Arc<dyn AppsAndBooks>, VppError>;
 }
 
 /// Where Apple's catalogs come from. Each call is one fetch and nothing else: parsing the feeds is `fc-domain`'s, deciding

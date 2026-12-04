@@ -104,6 +104,27 @@ pub async fn mark_dirty_from_assignments(conn: &mut PgConnection, blueprint: &st
     .rows_affected())
 }
 
+/// Marks the device channels with these serial numbers to be looked at again, in one statement: what happens to a device when
+/// Apple has assigned or taken back one of its licenses. Only enrollments something manages are marked.
+pub async fn mark_dirty_by_serials(conn: &mut PgConnection, serials: &[String]) -> Result<u64> {
+    if serials.is_empty() {
+        return Ok(0);
+    }
+    Ok(sqlx::query(
+        "INSERT INTO reconcile_dirty (enrollment_id, epoch)
+         SELECT e.id, (SELECT nextval('desired_epoch')) FROM enrollments e
+         WHERE e.serial_number = ANY($1) AND e.parent_id IS NULL
+           AND (EXISTS (SELECT 1 FROM device_state s WHERE s.enrollment_id = e.id) OR EXISTS (SELECT 1 FROM group_members m WHERE m.enrollment_id = e.id)
+                OR EXISTS (SELECT 1 FROM assignments a WHERE a.target_kind = 'enrollment' AND a.target_id = e.id))
+         ORDER BY e.id
+         ON CONFLICT (enrollment_id) DO UPDATE SET epoch = EXCLUDED.epoch, queued_at = now(), claimed_until = NULL",
+    )
+    .bind(serials)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// Takes up to `limit` unclaimed (or expired) dirty rows for `lease`. Instances never take the same row.
 pub async fn claim_dirty(conn: &mut PgConnection, limit: i64, lease: Duration) -> Result<Vec<(String, i64)>> {
     let rows = sqlx::query(
@@ -378,20 +399,69 @@ pub struct DeviceInput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inputs {
     pub devices: Vec<DeviceInput>,
-    /// The oldest transaction id still running when the inputs were read. Every change made by a transaction below it is
-    /// in `devices`; one at or above it may not be. Written with the result, it orders concurrent reconciles: see
-    /// [`write_states`].
+    /// The oldest transaction id still running when the inputs were read. Written with the result as a second line of
+    /// defense (see [`write_states`]); it is **not** what orders two batches that touch one device. A long-running
+    /// transaction (a `pg_dump`) holds this value still, so two batches that read minutes apart carry the same one. What
+    /// orders them is [`lock_devices`].
     pub label: i64,
+}
+
+/// How many locks a reconcile batch can take at most. Devices are mapped to stripes by a hash of their id, and a batch
+/// locks the stripes of its devices: two batches that share a device always share its stripe, so they exclude each other
+/// exactly where it matters, and a batch takes at most this many locks whatever its size (the shared lock table of
+/// PostgreSQL is sized by `max_locks_per_transaction` and an advisory lock costs one entry: a lock per device would need
+/// 2,000 entries for a batch of 2,000). Changing it while instances run would break the exclusion between them, so it is a
+/// constant and not a setting.
+pub const LOCK_STRIPES: i64 = 512;
+
+/// Namespace of the advisory locks below (`FCRC`), the first of the two integers of the lock key, so they cannot meet
+/// the single-key advisory locks other code takes.
+const LOCK_NAMESPACE: i32 = 0x4643_5243;
+
+/// Takes, for the rest of the transaction, an advisory lock on every stripe the devices fall in, in stripe order, and
+/// returns how many it took.
+///
+/// **Why.** A reconcile batch reads a device's inputs, computes its state and writes it. Two batches that overlap on a
+/// device (a job batch and a dirty batch, or two jobs) must not interleave those three steps: if the batch that read the
+/// older inputs writes last, it undoes the newer result, and nothing queues another reconcile (the change that made it
+/// stale was already consumed by the batch it overwrote). Ordering the writes by `pg_snapshot_xmin` does not hold when a
+/// long transaction freezes that value; a lock does, because the second batch cannot *read* until the first has
+/// committed, so it always reads inputs at least as new as the result it finds. Call it before [`inputs`], in the
+/// transaction that will write.
+///
+/// **What it does not lock.** No `enrollments` row and nothing the device request path touches: a request never takes an
+/// advisory lock and never waits for one, so a device is not held up by a batch.
+///
+/// **Deadlocks.** Stripes are taken in ascending order by every batch, so batches wait for each other in one direction
+/// only; a batch takes these locks before any other lock of its own transaction, and the request path takes none of
+/// them.
+pub async fn lock_devices(conn: &mut PgConnection, ids: &[String]) -> Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let rows = sqlx::query(
+        "SELECT pg_advisory_xact_lock($1, s::int4) FROM (SELECT DISTINCT hashtextextended(id, 0) & ($3 - 1) AS s FROM unnest($2::text[]) AS id ORDER BY 1) x",
+    )
+    .bind(LOCK_NAMESPACE)
+    .bind(ids)
+    .bind(LOCK_STRIPES)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.len())
 }
 
 /// Reads the inputs of these device channels in one statement. Ids that are not device channels are left out.
 pub async fn inputs(conn: &mut PgConnection, ids: &[String]) -> Result<Inputs> {
     let rows = sqlx::query(
-        "SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint AS label, e.id, e.kind, e.platform, e.os_version, e.model, e.supervised,
-                COALESCE(a.refs, '{}') AS refs,
+        "SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint AS label, e.id, e.kind, e.platform, e.os_version, e.model, e.supervised, e.serial_number,
+                COALESCE(a.refs, '{}') AS refs, COALESCE(l.adams, '{}') AS licensed,
                 s.token, s.manifest, s.items, s.applied, s.blueprints, s.epoch
          FROM enrollments e
          LEFT JOIN device_state s ON s.enrollment_id = e.id
+         LEFT JOIN LATERAL (
+             SELECT array_agg(DISTINCT v.adam_id) AS adams FROM vpp_assignments v
+             WHERE v.serial_number = upper(e.serial_number) AND v.state = 'assigned' AND v.desired = 'assigned'
+         ) l ON e.serial_number IS NOT NULL
          LEFT JOIN LATERAL (
              SELECT array_agg(b.id || '@' || b.revision::text ORDER BY b.id) AS refs
              FROM blueprints b
@@ -414,6 +484,7 @@ pub async fn inputs(conn: &mut PgConnection, ids: &[String]) -> Result<Inputs> {
             let kind: String = r.try_get("kind")?;
             let platform: Option<String> = r.try_get("platform")?;
             let refs: Vec<String> = r.try_get("refs")?;
+            let licensed: Vec<String> = r.try_get("licensed")?;
             let token: Option<String> = r.try_get("token")?;
             Ok(DeviceInput {
                 facts: DeviceFacts {
@@ -423,6 +494,8 @@ pub async fn inputs(conn: &mut PgConnection, ids: &[String]) -> Result<Inputs> {
                     os_version: r.try_get("os_version")?,
                     model: r.try_get("model")?,
                     supervised: r.try_get("supervised")?,
+                    serial_number: r.try_get("serial_number")?,
+                    licensed: licensed.into_iter().collect(),
                 },
                 blueprints: refs
                     .iter()
@@ -450,9 +523,11 @@ pub struct StateWrite {
 }
 
 /// Writes states in one statement, in id order, only where the stored label is not newer than `label` (the one
-/// [`inputs`] returned). A reconcile that read its inputs before another one did can therefore never overwrite what the
-/// other computed from newer inputs, however the two interleave. Returns the ids written (the others were left alone).
-/// `token_at` moves only when the token does.
+/// [`inputs`] returned). Returns the ids written (the others were left alone). `token_at` moves only when the token does.
+///
+/// The label is a safety net, not the ordering: it is the oldest running transaction id, which stays the same for every
+/// batch while a long transaction is open, so equal labels (the `<=`) let the later writer win. Two batches that overlap
+/// on a device are kept apart by [`lock_devices`], taken before [`inputs`] in the same transaction.
 pub async fn write_states(conn: &mut PgConnection, rows: &[StateWrite], label: i64) -> Result<Vec<String>> {
     if rows.is_empty() {
         return Ok(Vec::new());

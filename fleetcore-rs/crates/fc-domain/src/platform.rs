@@ -110,6 +110,10 @@ pub struct DeviceFacts {
     pub model: Option<String>,
     /// Learned from the device (`IsSupervised`) or told by the product; `None` until known.
     pub supervised: Option<bool>,
+    /// What Authenticate stored; a User Enrollment has none. Apps and Books licenses are assigned by it.
+    pub serial_number: Option<String>,
+    /// The App Store ids of the apps this device holds a device license for (Apps and Books says so, not the device).
+    pub licensed: std::collections::BTreeSet<String>,
 }
 
 impl DeviceFacts {
@@ -219,7 +223,7 @@ mod tests {
 
     #[test]
     fn enrollment_kind_words_follow_apples_schemas() {
-        let f = |kind, supervised| DeviceFacts { id: "x".into(), kind, platform: None, os_version: None, model: None, supervised };
+        let f = |kind, supervised| DeviceFacts { id: "x".into(), kind, platform: None, os_version: None, model: None, supervised, serial_number: None, licensed: Default::default() };
         assert_eq!(f(EnrollmentKind::Device, None).enroll_kind(), "device");
         assert_eq!(f(EnrollmentKind::Device, Some(false)).enroll_kind(), "device");
         assert_eq!(f(EnrollmentKind::Device, Some(true)).enroll_kind(), "supervised");

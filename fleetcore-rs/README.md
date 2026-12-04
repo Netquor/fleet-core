@@ -1,6 +1,6 @@
 # fleetcore (Rust)
 
-Status: milestone 1 of a rewrite, plus enrollment (certificate authority, SCEP, enrollment codes and profiles, Apple Business; milestone 2a) and ACME with Apple's device attestation, account-driven enrollment and the restricted command set of a User Enrollment (milestone 2b). It has not been run against real Apple devices. The Go code in the parent directory is still the reference for behavior until each piece here replaces it.
+Status: milestone 1 of a rewrite, plus operations (typed commands with bulk enqueue, workflows, the vault, Apps and Books, `migrate-from`; milestone 4), desired state (groups, blueprints, declarative management; milestone 3), enrollment (certificate authority, SCEP, enrollment codes and profiles, Apple Business; milestone 2a) and ACME with Apple's device attestation, account-driven enrollment and the restricted command set of a User Enrollment (milestone 2b). It has not been run against real Apple devices. The Go code in the parent directory is still the reference for behavior until each piece here replaces it.
 
 fleetcore is an Apple MDM server in one binary, on one PostgreSQL database. One instance is one organization. Every instance is the same and holds no state of its own, so one process or many behind a load balancer work the same way. See `ARCHITECTURE.md` for the design and the rules that keep it that way.
 
@@ -10,7 +10,7 @@ fleetcore is an Apple MDM server in one binary, on one PostgreSQL database. One 
 | --- | --- |
 | `fc-domain` | Entities and rules as pure functions; no I/O |
 | `fc-store` | SQL on PostgreSQL (sqlx, runtime queries) |
-| `fc-app` | Use cases and ports (`Pusher`, `Clock`, `Sealer`, `Authority`, `AcmeCrypto`, `AppleBusiness`) |
+| `fc-app` | Use cases and ports (`Pusher`, `Clock`, `Sealer`, `Authority`, `AcmeCrypto`, `AppleBusiness`, `EscrowCrypto`, `AppsAndBooks`) |
 | `fc-apple` | Apple wire formats: plists, `Mdm-Signature`, certificates |
 | `fc-pki` | The certificate authority's cryptography: CA, issuing (RSA, P-256 and P-384 subject keys), SCEP, CMS, ACME's JWS and Apple's device attestation (pure functions); `ACME-NOTES.md` has the sources and what is unconfirmed |
 | `fc-push` | APNs client, implements `fc-app::ports::Pusher` |
@@ -274,6 +274,8 @@ Catalogs are fetched on intervals (`catalog.schemas_refresh_hours` 24, `catalog.
 
 ### What a change to a hundred thousand devices costs
 
+(Measured before milestone 4 added a lock per batch to keep two overlapping batches in order; the same run afterwards: reconcile 31.1 s, 614 statements, 12.3 a batch, same rows written.)
+
 `cargo test -p fc-app --release --test desired_scale -- --ignored --nocapture` (`SCALE_DEVICES`, `SCALE_BATCH` change the size). Measured once on the build VM (release build, **PostgreSQL, the test process and its pool all on the one machine**, stock PostgreSQL configuration, the VM's shared disk; the devices are rows made in SQL, no HTTP, no APNs), one blueprint of three items (a declaration, a profile, a command) assigned to a group of 100,000 enrollments, batches of 2,000:
 
 | | Result |
@@ -291,6 +293,96 @@ Catalogs are fetched on intervals (`catalog.schemas_refresh_hours` 24, `catalog.
 Everything shares one machine, so these are what the VM did, not a deployment: the disk's flush is what a batch's commit waits for, and the reconciler's own CPU shared cores with PostgreSQL. Two instances do not make one job faster (a job is held by one instance), but do take different jobs and different dirty enrollments.
 
 Events a product reads: `group_changed`, `blueprint_changed`, `assignment_changed`, `desired_state_changed` (one for each device whose state was rewritten), `reconcile_finished`, `catalog_updated`, `ddm_status` (a device's report).
+
+## Operations: typed commands, workflows, the vault, Apps and Books, migration
+
+```sh
+call() { curl -sS -X POST "http://127.0.0.1:9000/fleetcore.v1.$1" -H "Authorization: Bearer $FLEETCORE_API_KEY" -H "Content-Type: application/json" -H "X-Actor: alice" -d "$2"; }
+
+# The typed commands: names, where each may go, whether its answer is a secret, and an example of each.
+call CommandService/ListTypedCommands '{}'
+
+# One command for enrollments, or for every member of a group, in one statement however many (commands.bulk_max bounds it).
+# The call says who it left out: ids that are no enrollments, and enrollments the command may not go to (Lost Mode needs a
+# supervised iPhone, Apple's table; what is not known is not held against a device).
+call CommandService/EnqueueTyped '{"commandJson":"{\"type\":\"device_information\",\"queries\":[\"OSVersion\",\"IsSupervised\"]}","groupId":"<group id>"}'
+call CommandService/EnqueueTyped '{"commandJson":"{\"type\":\"device_lock\",\"pin\":\"123456\",\"message\":\"Call the help desk\"}","enrollmentIds":["<udid>"],"idempotencyKey":"lock-17"}'
+```
+
+A command with a PIN or a password is stored sealed and emptied once answered; one whose *answer* is a secret (`rotate_file_vault_key`, `activation_lock_bypass_code`) is refused here and sent by a workflow. The answers to the common commands appear in the `command_result` event as `result` (`device_information`, `installed_application_list`, `profile_list`, `certificate_list`, `security_info`, `device_location`, `available_os_updates`, `os_update_status`) or `error`; `commands.typed_results` turns that off.
+
+**Workflows** run steps in order, one command after the answer to the one before, each with a time limit; many devices or a group at once:
+
+```sh
+call WorkflowService/Start '{"kind":"lost_mode","message":"Call 555 0100","enrollmentIds":["<udid>"]}'          # enable, then locate
+call WorkflowService/Start '{"kind":"inventory","groupId":"<group id>"}'                                           # four queries, none stops the rest
+call WorkflowService/Start '{"kind":"custom","name":"survey","stepsJson":"[{\"name\":\"facts\",\"command\":{\"type\":\"device_information\",\"queries\":[\"OSVersion\"]},\"timeout_secs\":600},{\"name\":\"apps\",\"command\":{\"type\":\"installed_application_list\"},\"on_failure\":\"continue\"}]","enrollmentIds":["<udid>"]}'
+call WorkflowService/List '{"enrollmentId":"<udid>","state":"running"}'
+call WorkflowService/Cancel '{"id":"<workflow id>"}'
+```
+
+Kinds: `inventory`, `lost_mode`, `filevault_rotate`, `recovery_lock`, `firmware_password`, `activation_lock_bypass`, `device_lock`, `custom`. Each workflow's steps, outcomes (result, error, typed result) and state are in `WorkflowService/Get`. A step that gets no answer in its time limit is `timed_out`; `on_failure` says whether that, or an error answer, ends the workflow (`abort`, the default) or passes over the step (`continue`).
+
+**The vault** files what a device sends back, sealed, with its history, and shows it only to a named person who says why. `X-Actor` is required; the reason is at least 8 characters; the audit row is written in the statement that reads the value:
+
+```sh
+call VaultService/Rotate '{"device":"<udid>","kind":"filevault_recovery_key"}'      # the unlock password: the key in the vault, or "password":"..."
+call VaultService/Rotate '{"device":"<udid>","kind":"recovery_lock_password"}'      # the server makes the password ("newPassword" to choose, "clear":true to remove)
+call VaultService/List '{"device":"<udid>"}'                                          # kinds, versions, who and when: never a value
+call VaultService/Reveal '{"device":"<udid>","kind":"filevault_recovery_key","reason":"ticket 4411: the owner forgot their password"}'
+call VaultService/Reveal '{"device":"<udid>","kind":"filevault_recovery_key","version":1,"reason":"ticket 4411: the one before the rotation"}'
+call VaultService/Audit '{"device":"<udid>"}'                                         # who revealed what, and why
+```
+
+A value the server gave a device that never answered is kept as `unconfirmed`, never as the current one.
+
+**Apps and Books** (`AppsAndBooksService`): the service token is the file Apps and Books issues, checked with Apple and sealed. An app in a blueprint (`BLUEPRINT_ITEM_KIND_APP`: `adamId`, `appToken`, `bundleId`, `configurationJson`, `attributesJson`) gets its license assigned to each device by serial number and then `InstallApplication`; when the item goes the app is removed and the license taken back.
+
+```sh
+call AppsAndBooksService/PutToken '{"name":"main","serviceToken":"<the file, unchanged>"}'
+call AppsAndBooksService/ListAssets '{"token":"main"}'                                  # the apps owned and the licenses left
+call AppsAndBooksService/RequestLicenses '{"adamIds":["361309726"],"serialNumbers":["C02XYZ"],"want":"assigned"}'   # or enrollmentIds, or groupId
+call AppsAndBooksService/ListLicenses '{"token":"main","state":"failed"}'
+call AppsAndBooksService/SyncNow '{"token":"main"}'
+```
+
+Settings: `commands.bulk_max` (most targets of one call, default 1,000,000), `commands.typed_results`, `workflows.batch` (500), `workflows.lease_seconds`, `workflows.poll_interval_ms`, `workflows.retention_seconds`, `apps.sync_interval_seconds` (an hour), `apps.api_url`, `apps.rate_limit_per_second`, `apps.license_batch`, `apps.poll_interval_ms`, `apps.event_poll_seconds`, `apps.sync_assignments`. No environment variable was added.
+
+### What operations cost
+
+`cargo test -p fc-app --release --test operations_scale -- --ignored --nocapture` (`SCALE_ENROLLMENTS`, `SCALE_WORKFLOWS`). Measured once on the build VM (release build; **PostgreSQL, the test process and its pool all on the one machine**, stock PostgreSQL configuration, the VM's shared disk; two `App` instances in one process for the workflows):
+
+| | Result |
+| --- | --- |
+| One command to 100,000 enrollments, as a list of ids | **2.65 s** (37,700 a second), **4 statements**, 100,000 queue rows and wake-ups, the command stored once |
+| The same, as a group of 100,000 (no list crosses the wire) | **5.77 s** (17,300 a second), 5 statements |
+| 10,000 workflows started (one statement) | 0.59 s |
+| 10,000 workflows advanced one step by two instances (500 a round) | **4.6 to 5.5 s** (1,800 to 2,200 a second), 20 rounds, **5 to 7 statements a round** |
+| The devices' answers to those commands, through the device path | 10,000 in 1.3 to 2.5 s (4,000 to 7,700 a second, 48 at once) |
+| 10,000 workflows through three steps and to their end | 10,000 of 10,000 succeeded; 20.0 s of worker time, 81 rounds, about 2,000 workflow-steps a second |
+
+The numbers are what one shared machine did, not a deployment. The group call is slower than the list because the statement joins the members to the enrollments to read their facts; the cost that matters is that neither grows in statements with the number of targets.
+
+### Migrating from the Go fleetcore
+
+`fleetcore migrate-from <file>` loads an export so that enrolled devices keep working without enrolling again. Nothing in Rust connects to the other system's database: its exporter writes a **JSON Lines** file (UTF-8, one object per line, in the order header, enrollments, certificates, commands, queue rows, trailer; the format is `crates/fc-domain/src/migrate.rs` and `ARCHITECTURE.md`, "Migration from the Go fleetcore"):
+
+```
+{"type":"header","format":"fleetcore-migration/1","source":"fleetcore-go","exported_at":"2026-12-04T10:00:00Z"}
+{"type":"enrollment","id":"<udid>","kind":"device","serial_number":"C02...","model":"Mac14,3","os_version":"15.1","topic":"com.apple.mgmt.External.<uuid>","push_token":"<base64>","push_magic":"<uuid>","unlock_token":"<base64>","bootstrap_token":"<base64>","enabled":true}
+{"type":"certificate","enrollment_id":"<udid>","sha256":"<64 hex: the hash of the certificate's DER>"}
+{"type":"command","uuid":"<uuid>","request_type":"InstallProfile","payload":"<base64 of the command plist>"}
+{"type":"queue","enrollment_id":"<udid>","command_uuid":"<uuid>","state":"queued"}
+{"type":"trailer","counts":{"enrollment":1,"certificate":1,"command":1,"queue":1}}
+```
+
+```sh
+export DATABASE_URL=... FLEETCORE_MASTER_KEY=...        # the key the server runs with: the tokens are sealed with it
+fleetcore migrate-from export.jsonl --dry-run           # checks every line, the order and the trailer; writes nothing
+fleetcore migrate-from export.jsonl                     # loads it: a batch a transaction; loading again adds nothing
+```
+
+Then upload **the same push certificate** (`PushCertService/Put`; the device tokens belong to its topic), set `server.public_url`, and start the server. A device is accepted with the certificate whose hash is on record, is woken with its imported token, and is handed what was pending. **What cannot be migrated** (see `ARCHITECTURE.md` for the reasons): the push certificate itself, the old certificate authority and its issuing (devices keep their certificates until they expire and then enroll again; with `auth.require_own_certificates` on, only an Authenticate is judged, so devices already enrolled are not), Apple Business and Apps and Books tokens, the vault's contents, blueprints and profiles, finished commands and the event history. Tokens in the file are secrets in plain base64: treat the file like a key and delete it.
 
 ## Metrics
 
@@ -336,6 +428,12 @@ Every instance has its own numbers; scrape each (the gauges of shared state agre
 | `reconcile_devices_total{outcome}`, `reconcile_commands_total{kind}`, `reconcile_batches_total{kind}`, `reconcile_batch_seconds` | What the reconciler did: devices rewritten, unchanged or superseded; commands queued; batches of jobs and of dirty enrollments; how long a batch took |
 | `reconcile_jobs_open{outcome}`, `reconcile_dirty` | Jobs queued and running, and enrollments waiting to be looked at again. Read from the database |
 | `ddm_requests_total{kind}`, `ddm_status_reports_total{outcome}`, `catalog_refreshes_total{outcome}` | Declarative management requests from devices; status reports; checks of Apple's catalogs |
+| `typed_commands_total{outcome}`, `typed_results_total{kind}` | Typed commands queued or refused; answers read into a typed result (`kind` is the result's type) |
+| `workflows_started_total{kind}`, `workflow_steps_total{outcome}`, `workflows_finished_total{outcome}` | Workflows started (a built-in's name, or `custom`); steps ended (`ok`, `failed`, `timed_out`); workflows ended (`succeeded`, `failed`, `timed_out`, `canceled`) |
+| `workflows_running`, `workflows_due`, `workflow_oldest_due_age_seconds` | Workflows running, those a worker should look at now, and how long the longest-waiting has been due. Read from the database: **alert on the age** |
+| `vault_secrets_stored_total{kind}`, `vault_reveals_total{outcome}`, `vault_secrets_total`, `vault_secrets_unconfirmed` | Secrets filed by kind; reveals (`revealed`, `refused`, `not_found`); the vault's size, and the values a device may or may not have taken |
+| `apps_tokens`, `apps_syncs_total{outcome}`, `apps_api_calls_total{call,outcome}` | Apps and Books tokens; syncs (`ok`, `busy`, `token_rejected`, `unavailable`, `error`); calls to Apple by call and outcome (`ok`, `rate_limited`, `rejected`, `unavailable`, `failed`) |
+| `apps_licenses_total{outcome}`, `apps_license_rows{outcome}` | License rows the workers settled (`assigned`, `revoked`, `failed`); license rows by state (read from the database) |
 | `listener_connected`, `listener_reconnects_total` | The `LISTEN` connection (the certificate cache is used only while it is up) |
 | `auth_cache_hits_total`, `auth_cache_misses_total`, `auth_cache_entries` | The certificate authorization cache |
 | `settings_reloads_total` | Settings snapshot reloads |

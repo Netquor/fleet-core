@@ -30,6 +30,7 @@ fc-domain.workspace = true
 async-trait.workspace = true
 flate2 = "1"
 reqwest = "0.13"
+serde.workspace = true
 serde_json.workspace = true
 serde_yaml = "0.9"
 tar = "0.4"

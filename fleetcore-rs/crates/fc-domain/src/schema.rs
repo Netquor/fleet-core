@@ -259,7 +259,7 @@ mod tests {
     use crate::EnrollmentKind;
 
     fn facts(platform: Platform, version: &str, kind: EnrollmentKind, supervised: Option<bool>) -> DeviceFacts {
-        DeviceFacts { id: "d".into(), kind, platform: Some(platform), os_version: Some(version.into()), model: None, supervised }
+        DeviceFacts { id: "d".into(), kind, platform: Some(platform), os_version: Some(version.into()), model: None, supervised, serial_number: None, licensed: Default::default() }
     }
 
     fn small() -> SchemaSet {

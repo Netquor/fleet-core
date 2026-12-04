@@ -15,6 +15,10 @@ service CommandService {
   rpc ListQueue(ListQueueRequest) returns (ListQueueResponse);
   // Pending counts, without paging any queue.
   rpc QueueSummary(QueueSummaryRequest) returns (QueueSummaryResponse);
+  // Queues a typed command (see ListTypedCommands) for enrollments or a group, in one statement however many.
+  rpc EnqueueTyped(EnqueueTypedRequest) returns (EnqueueTypedResponse);
+  // The typed commands: their names, where each may go, and an example of each.
+  rpc ListTypedCommands(ListTypedCommandsRequest) returns (ListTypedCommandsResponse);
 }
 
 service EnrollmentService {
@@ -1185,6 +1189,9 @@ enum BlueprintItemKind {
   BLUEPRINT_ITEM_KIND_OS_UPDATE = 4;
   // Any MDM command, sent once for each change of the item (request_type, params_json).
   BLUEPRINT_ITEM_KIND_COMMAND = 5;
+  // An app from Apps and Books: its license is assigned to the device by serial number, then InstallApplication is sent
+  // (adam_id, app_token, bundle_id, configuration_json, attributes_json, remove_on_unenroll, prevent_backup).
+  BLUEPRINT_ITEM_KIND_APP = 6;
 }
 
 message BlueprintItem {
@@ -1209,6 +1216,16 @@ message BlueprintItem {
   string details_url = 15;
   // The item's content hash (output only).
   string hash = 16;
+  // App items: the App Store id, the Apps and Books token's name (empty: the only token), and the bundle identifier (what
+  // removing the app needs; without it the app is not removed when the item goes).
+  string adam_id = 17;
+  string app_token = 18;
+  string bundle_id = 19;
+  // InstallApplication's Configuration and Attributes, as JSON objects.
+  string configuration_json = 20;
+  string attributes_json = 21;
+  bool remove_on_unenroll = 22;
+  bool prevent_backup = 23;
 }
 
 message Blueprint {
@@ -1605,3 +1622,390 @@ message DeleteOverrideRequest {
 }
 
 message DeleteOverrideResponse {}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Typed commands
+// ---------------------------------------------------------------------------------------------------------------------
+
+message EnqueueTypedRequest {
+  // The command as JSON: an object whose "type" names it (device_information, install_application, device_lock, ...) and
+  // whose other keys are its parameters, in the names ListTypedCommands shows in its examples. Checked before anything is
+  // queued; a problem is answered with its path and what is wrong.
+  string command_json = 1;
+  // Name the targets one way: the enrollments, or a group (every member).
+  repeated string enrollment_ids = 2;
+  string group_id = 3;
+  bool no_push = 4;
+  // A retry with the same key answers what the first call answered and queues nothing.
+  string idempotency_key = 5;
+}
+
+message EnqueueTypedResponse {
+  // One for the whole call (empty for a command made for each device, such as ClearPasscode).
+  string command_uuid = 1;
+  string request_type = 2;
+  // Enrollments that exist among the targets.
+  uint64 targets = 3;
+  // Queue rows added: an enrollment that already had the command adds none.
+  uint64 queued = 4;
+  // Ids that are not enrollments (a sample) and how many.
+  repeated string unknown_ids = 5;
+  uint64 unknown_total = 6;
+  // Enrollments the command may not go to: a platform it does not exist on, a device that must be supervised and is
+  // not, a device with no unlock token (a sample) and how many. A fact that is not known never excludes an enrollment.
+  repeated string not_applicable_ids = 7;
+  uint64 not_applicable_total = 8;
+}
+
+message ListTypedCommandsRequest {}
+
+message TypedCommandInfo {
+  // The "type" of the command's JSON.
+  string type = 1;
+  // Apple's RequestType.
+  string request_type = 2;
+  // Where it may go (empty: any platform); and the platforms where the device must also be supervised.
+  repeated string platforms = 3;
+  repeated string supervised_on = 4;
+  // Its answer holds a secret: it is sent by a workflow that files the answer in the vault, not by EnqueueTyped.
+  bool answer_is_secret = 5;
+  string example_json = 6;
+}
+
+message ListTypedCommandsResponse {
+  repeated TypedCommandInfo commands = 1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Workflows
+// ---------------------------------------------------------------------------------------------------------------------
+
+service WorkflowService {
+  // Starts a workflow for enrollments or a group, in one statement however many.
+  rpc Start(StartWorkflowRequest) returns (StartWorkflowResponse);
+  rpc Get(GetWorkflowRequest) returns (Workflow);
+  rpc List(ListWorkflowsRequest) returns (ListWorkflowsResponse);
+  // Ends a running workflow; a command it has out that the device has not taken is taken back.
+  rpc Cancel(CancelWorkflowRequest) returns (Workflow);
+}
+
+message StartWorkflowRequest {
+  // inventory, lost_mode, filevault_rotate, recovery_lock, firmware_password, activation_lock_bypass, device_lock, or
+  // custom (with name and steps_json).
+  string kind = 1;
+  // custom: what it is called (letters, digits, '-', '_').
+  string name = 2;
+  // custom: a JSON array of steps: {"name": "...", "command": {"type": ..., ...}, "timeout_secs": 3600,
+  // "on_failure": "abort" | "continue"}. A PIN or password in a command is sealed at once and kept out of the stored steps.
+  string steps_json = 3;
+  // lost_mode, device_lock: what the person who finds the device reads.
+  string message = 4;
+  string phone_number = 5;
+  string footnote = 6;
+  // filevault_rotate: a password that unlocks FileVault; without one the recovery key in the vault is used.
+  string password = 7;
+  // recovery_lock, firmware_password: the new password (the server makes one when empty), or clear to remove it.
+  string new_password = 8;
+  bool clear = 9;
+  // The targets, named one way.
+  repeated string enrollment_ids = 10;
+  string group_id = 11;
+}
+
+message StartWorkflowResponse {
+  uint64 started = 1;
+  // The first few: workflow id and enrollment id.
+  repeated WorkflowRef sample = 2;
+  // Enrollments that already have a workflow of this kind running (a sample, and how many).
+  repeated string already_running_ids = 3;
+  uint64 already_running_total = 4;
+  // Ids that are not device enrollments.
+  repeated string unknown_ids = 5;
+  uint64 unknown_total = 6;
+  // Left out because a secret the workflow needs is not held.
+  repeated string missing_secret_ids = 7;
+  uint64 missing_secret_total = 8;
+}
+
+message WorkflowRef {
+  string id = 1;
+  string enrollment_id = 2;
+}
+
+message Workflow {
+  string id = 1;
+  string kind = 2;
+  string enrollment_id = 3;
+  // running, succeeded, failed, timed_out or canceled.
+  string state = 4;
+  // The step it is at (the number of steps once it has ended) and where that step stands: ready, sent or answered.
+  uint32 step = 5;
+  string phase = 6;
+  // The steps, as JSON. No secret is in it, only placeholders.
+  string steps_json = 7;
+  // What each ended step came to: result, error text, and the typed result of its answer.
+  string outcomes_json = 8;
+  string step_command_uuid = 9;
+  google.protobuf.Timestamp deadline_at = 10;
+  string requested_by = 11;
+  string error = 12;
+  google.protobuf.Timestamp created_at = 13;
+  google.protobuf.Timestamp updated_at = 14;
+  google.protobuf.Timestamp finished_at = 15;
+}
+
+message GetWorkflowRequest {
+  string id = 1;
+}
+
+message ListWorkflowsRequest {
+  // Narrow by enrollment, state or kind.
+  string enrollment_id = 1;
+  string state = 2;
+  string kind = 3;
+  uint32 limit = 4;
+  string page_token = 5;
+}
+
+message ListWorkflowsResponse {
+  repeated Workflow workflows = 1;
+  string next_page_token = 2;
+}
+
+message CancelWorkflowRequest {
+  string id = 1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The vault
+// ---------------------------------------------------------------------------------------------------------------------
+
+service VaultService {
+  // What is stored for a device: kinds, versions, who and when. Never a value.
+  rpc List(ListVaultRequest) returns (ListVaultResponse);
+  // Files a secret (the next version of its kind).
+  rpc Store(StoreSecretRequest) returns (StoreSecretResponse);
+  // Reveals a secret to the caller (X-Actor) for the stated reason. The access is recorded before the value is read.
+  rpc Reveal(RevealSecretRequest) returns (RevealSecretResponse);
+  // Starts the workflow that makes a new secret on the device, where Apple has a command for it.
+  rpc Rotate(RotateSecretRequest) returns (RotateSecretResponse);
+  // Who looked at what, and why.
+  rpc Audit(VaultAuditRequest) returns (VaultAuditResponse);
+}
+
+message VaultSecret {
+  string device = 1;
+  // filevault_recovery_key, bootstrap_token, activation_lock_bypass_code, device_lock_pin, recovery_lock_password or
+  // firmware_password.
+  string kind = 2;
+  uint32 version = 3;
+  // current, superseded, or unconfirmed (the device may or may not have taken it).
+  string state = 4;
+  google.protobuf.Timestamp created_at = 5;
+  string created_by = 6;
+  // The workflow that filed it, or api.
+  string source = 7;
+}
+
+message ListVaultRequest {
+  string device = 1;
+}
+
+message ListVaultResponse {
+  repeated VaultSecret secrets = 1;
+  // The enrollment holds a bootstrap token (revealed with kind bootstrap_token).
+  bool bootstrap_token = 2;
+}
+
+message StoreSecretRequest {
+  string device = 1;
+  string kind = 2;
+  string value = 3;
+}
+
+message StoreSecretResponse {
+  uint32 version = 1;
+}
+
+message RevealSecretRequest {
+  string device = 1;
+  string kind = 2;
+  // 0: the current version.
+  uint32 version = 3;
+  // At least 8 characters; recorded with who asked.
+  string reason = 4;
+}
+
+message RevealSecretResponse {
+  string kind = 1;
+  uint32 version = 2;
+  string state = 3;
+  google.protobuf.Timestamp created_at = 4;
+  string created_by = 5;
+  string value = 6;
+}
+
+message RotateSecretRequest {
+  string device = 1;
+  string kind = 2;
+  // filevault_recovery_key: a password that unlocks FileVault when the vault has no key. recovery_lock_password and
+  // firmware_password: the new password (made by the server when empty), or clear.
+  string password = 3;
+  string new_password = 4;
+  bool clear = 5;
+}
+
+message RotateSecretResponse {
+  string workflow_id = 1;
+}
+
+message VaultAuditRequest {
+  string device = 1;
+  string who = 2;
+  uint32 limit = 3;
+  string page_token = 4;
+}
+
+message VaultAccess {
+  uint64 seq = 1;
+  string device = 2;
+  string kind = 3;
+  uint32 version = 4;
+  // stored, revealed or not_found.
+  string action = 5;
+  string who = 6;
+  string reason = 7;
+  google.protobuf.Timestamp at = 8;
+}
+
+message VaultAuditResponse {
+  repeated VaultAccess entries = 1;
+  string next_page_token = 2;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Apps and Books
+// ---------------------------------------------------------------------------------------------------------------------
+
+service AppsAndBooksService {
+  // Stores a service token (as downloaded from Apps and Books) after Apple has accepted it. It is sealed; no call returns it.
+  rpc PutToken(PutAppsTokenRequest) returns (AppsToken);
+  rpc GetToken(GetAppsTokenRequest) returns (AppsToken);
+  rpc ListTokens(ListAppsTokensRequest) returns (ListAppsTokensResponse);
+  rpc DeleteToken(DeleteAppsTokenRequest) returns (DeleteAppsTokenResponse);
+  // Asks for a sync (assets and assignments) as soon as a worker looks.
+  rpc SyncNow(SyncAppsRequest) returns (AppsToken);
+  rpc ListAssets(ListAppsAssetsRequest) returns (ListAppsAssetsResponse);
+  // Assigns or takes back licenses by serial number, enrollment or group. The license worker asks Apple.
+  rpc RequestLicenses(RequestLicensesRequest) returns (RequestLicensesResponse);
+  rpc ListLicenses(ListLicensesRequest) returns (ListLicensesResponse);
+}
+
+message AppsToken {
+  string id = 1;
+  string name = 2;
+  string organization = 3;
+  string location = 4;
+  string country = 5;
+  google.protobuf.Timestamp expires_at = 6;
+  uint32 max_batch = 7;
+  // never, ok, token_rejected, unavailable or error.
+  string sync_state = 8;
+  string sync_message = 9;
+  google.protobuf.Timestamp synced_at = 10;
+  google.protobuf.Timestamp created_at = 11;
+}
+
+message PutAppsTokenRequest {
+  string name = 1;
+  // The file Apps and Books issues, unchanged (base64 of a JSON document).
+  string service_token = 2;
+}
+
+message GetAppsTokenRequest {
+  string token = 1;
+}
+
+message ListAppsTokensRequest {}
+
+message ListAppsTokensResponse {
+  repeated AppsToken tokens = 1;
+}
+
+message DeleteAppsTokenRequest {
+  string token = 1;
+}
+
+message DeleteAppsTokenResponse {}
+
+message SyncAppsRequest {
+  string token = 1;
+}
+
+message AppsAsset {
+  string adam_id = 1;
+  string product_type = 2;
+  bool device_assignable = 3;
+  bool revocable = 4;
+  repeated string supported_platforms = 5;
+  int64 total = 6;
+  int64 assigned = 7;
+  int64 retired = 8;
+  int64 available = 9;
+}
+
+message ListAppsAssetsRequest {
+  string token = 1;
+  uint32 limit = 2;
+  string page_token = 3;
+}
+
+message ListAppsAssetsResponse {
+  repeated AppsAsset assets = 1;
+  string next_page_token = 2;
+}
+
+message RequestLicensesRequest {
+  // The token's name or id; empty when there is only one.
+  string token = 1;
+  // App Store ids.
+  repeated string adam_ids = 2;
+  // The devices, named one way.
+  repeated string serial_numbers = 3;
+  repeated string enrollment_ids = 4;
+  string group_id = 5;
+  // assigned (the default) or revoked.
+  string want = 6;
+}
+
+message RequestLicensesResponse {
+  // License rows written; one already wanted this way is left alone.
+  uint64 written = 1;
+  // Enrollments that gave no serial number to license (a sample).
+  repeated string no_serial_ids = 2;
+}
+
+message ListLicensesRequest {
+  string token = 1;
+  string adam_id = 2;
+  string serial_number = 3;
+  // requested, pending, assigned, revoked or failed.
+  string state = 4;
+  uint32 limit = 5;
+  string page_token = 6;
+}
+
+message AppsLicense {
+  string adam_id = 1;
+  string serial_number = 2;
+  string desired = 3;
+  string state = 4;
+  string error = 5;
+  uint32 attempts = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+
+message ListLicensesResponse {
+  repeated AppsLicense licenses = 1;
+  string next_page_token = 2;
+}

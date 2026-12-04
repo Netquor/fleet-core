@@ -77,6 +77,26 @@ pub enum EventKind {
     ReconcileFinished,
     /// Apple's schemas or the operating-system release catalog were replaced by a newer one.
     CatalogUpdated,
+    /// One command was queued for many enrollments in one call (the payload says which, how many, and by whom). No enrollment.
+    CommandsQueued,
+    /// A workflow was started for an enrollment. The payload names it, its kind and its steps; never a secret.
+    WorkflowStarted,
+    /// A step of a workflow ended (acknowledged, failed or timed out). The payload has its typed result, never a secret.
+    WorkflowStepFinished,
+    /// A workflow ended: succeeded, failed, timed out or canceled.
+    WorkflowFinished,
+    /// A secret was filed in the vault. The payload names the kind and version, never the value.
+    VaultSecretStored,
+    /// A person revealed a secret: who, why and which version, never the value.
+    VaultSecretRevealed,
+    /// An Apps and Books service token was stored, replaced or deleted. The payload never holds the token.
+    AppsTokenChanged,
+    /// The state of an Apps and Books sync changed (for example from `ok` to `token_rejected`).
+    AppsSyncState,
+    /// Licenses were assigned or taken back (the payload counts them by app and result; no enrollment).
+    AppsLicensesChanged,
+    /// `fleetcore migrate-from` loaded a file (the payload has the counts; no enrollment).
+    MigrationImported,
 }
 
 impl EventKind {
@@ -119,6 +139,16 @@ impl EventKind {
             Self::DesiredStateChanged => "desired_state_changed",
             Self::ReconcileFinished => "reconcile_finished",
             Self::CatalogUpdated => "catalog_updated",
+            Self::CommandsQueued => "commands_queued",
+            Self::WorkflowStarted => "workflow_started",
+            Self::WorkflowStepFinished => "workflow_step_finished",
+            Self::WorkflowFinished => "workflow_finished",
+            Self::VaultSecretStored => "vault_secret_stored",
+            Self::VaultSecretRevealed => "vault_secret_revealed",
+            Self::AppsTokenChanged => "apps_token_changed",
+            Self::AppsSyncState => "apps_sync_state",
+            Self::AppsLicensesChanged => "apps_licenses_changed",
+            Self::MigrationImported => "migration_imported",
         }
     }
 
@@ -161,6 +191,16 @@ impl EventKind {
             "desired_state_changed" => Self::DesiredStateChanged,
             "reconcile_finished" => Self::ReconcileFinished,
             "catalog_updated" => Self::CatalogUpdated,
+            "commands_queued" => Self::CommandsQueued,
+            "workflow_started" => Self::WorkflowStarted,
+            "workflow_step_finished" => Self::WorkflowStepFinished,
+            "workflow_finished" => Self::WorkflowFinished,
+            "vault_secret_stored" => Self::VaultSecretStored,
+            "vault_secret_revealed" => Self::VaultSecretRevealed,
+            "apps_token_changed" => Self::AppsTokenChanged,
+            "apps_sync_state" => Self::AppsSyncState,
+            "apps_licenses_changed" => Self::AppsLicensesChanged,
+            "migration_imported" => Self::MigrationImported,
             _ => return None,
         })
     }
@@ -244,6 +284,16 @@ mod tests {
             EventKind::DesiredStateChanged,
             EventKind::ReconcileFinished,
             EventKind::CatalogUpdated,
+            EventKind::CommandsQueued,
+            EventKind::WorkflowStarted,
+            EventKind::WorkflowStepFinished,
+            EventKind::WorkflowFinished,
+            EventKind::VaultSecretStored,
+            EventKind::VaultSecretRevealed,
+            EventKind::AppsTokenChanged,
+            EventKind::AppsSyncState,
+            EventKind::AppsLicensesChanged,
+            EventKind::MigrationImported,
         ];
         for k in all {
             assert_eq!(EventKind::parse(k.as_str()), Some(k));

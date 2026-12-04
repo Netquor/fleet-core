@@ -108,11 +108,29 @@ pub struct CommandWant {
     pub hash: String,
 }
 
+/// An app a device should have, from an app item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppWant {
+    pub blueprint: String,
+    pub item: String,
+    pub adam_id: String,
+    /// The Apps and Books token's name; empty is the only one.
+    pub token: String,
+    pub bundle_id: String,
+    pub hash: String,
+    pub keep: bool,
+    /// The `InstallApplication` to send once the license is held.
+    pub command: crate::typed::TypedCommand,
+    /// The device holds the license.
+    pub ready: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Computed {
     pub declarations: Vec<Declaration>,
     pub profiles: Vec<ProfileWant>,
     pub commands: Vec<CommandWant>,
+    pub apps: Vec<AppWant>,
     pub outcomes: Vec<ItemOutcome>,
 }
 
@@ -237,6 +255,38 @@ pub fn compute(f: &DeviceFacts, blueprints: &[&Blueprint], env: &Env<'_>) -> Com
                     o.declaration = command_key(&bp.id, &it.id);
                     c.outcomes.push(o);
                     c.commands.push(CommandWant { blueprint: bp.id.clone(), item: it.id.clone(), request_type: request_type.clone(), params: params.clone(), hash });
+                }
+                ItemSpec::App { adam_id, token, bundle_id, configuration, attributes, remove_on_unenroll, prevent_backup } => {
+                    // Apps and Books licenses go to a device by its serial number, which a User Enrollment does not give.
+                    if f.user_enrollment() {
+                        c.outcomes.push(outcome(bp, it, OutcomeState::NotApplicable, "a User Enrollment has no serial number to license an app to", &hash));
+                        continue;
+                    }
+                    if f.platform.is_none() {
+                        c.outcomes.push(outcome(bp, it, OutcomeState::NotApplicable, no_platform, &hash));
+                        continue;
+                    }
+                    if f.serial_number.as_deref().is_none_or(str::is_empty) {
+                        c.outcomes.push(outcome(bp, it, OutcomeState::NotApplicable, "the device has no serial number to license the app to", &hash));
+                        continue;
+                    }
+                    let ready = f.licensed.contains(adam_id);
+                    let mut o = outcome(bp, it, OutcomeState::Applies, if ready { "" } else { "waiting for Apple to assign the license" }, &hash);
+                    o.declaration = app_key(&bp.id, &it.id);
+                    c.outcomes.push(o);
+                    let command = crate::typed::TypedCommand::InstallApplication {
+                        itunes_store_id: adam_id.parse().ok(),
+                        identifier: String::new(),
+                        manifest_url: String::new(),
+                        purchase_method: Some(1),
+                        remove_on_unenroll: *remove_on_unenroll,
+                        prevent_backup: *prevent_backup,
+                        configuration: Some(configuration.clone()).filter(|v| v.is_object()),
+                        attributes: Some(attributes.clone()).filter(|v| v.is_object()),
+                        take_over_unmanaged: false,
+                        install_as_managed: None,
+                    };
+                    c.apps.push(AppWant { blueprint: bp.id.clone(), item: it.id.clone(), adam_id: adam_id.clone(), token: token.clone(), bundle_id: bundle_id.clone(), hash, keep: bp.keep_on_leave, command, ready });
                 }
                 ItemSpec::Declaration { .. } | ItemSpec::Asset { .. } | ItemSpec::OsUpdate { .. } => {
                     let Some(platform) = f.platform else {
@@ -389,6 +439,9 @@ pub struct AppliedEntry {
     pub identifier: String,
     #[serde(rename = "e", default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// For an app: `<token name>|<adam id>`, what takes its license back when the app is removed.
+    #[serde(rename = "l", default, skip_serializing_if = "String::is_empty")]
+    pub license: String,
 }
 
 /// What has been sent to a device for classic items, keyed `p:<identifier>` for a profile and `c:<blueprint>/<item>`
@@ -420,12 +473,33 @@ pub struct CommandSend {
     pub uuid: String,
 }
 
+/// An `InstallApplication` to send now: the license is held and the item is new or changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppSend {
+    pub key: String,
+    pub uuid: String,
+    pub adam_id: String,
+    pub command: crate::typed::TypedCommand,
+}
+
+/// An app no blueprint wants any more: `RemoveApplication` goes out and the license is taken back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppRemoval {
+    pub key: String,
+    pub uuid: String,
+    pub bundle_id: String,
+    pub token: String,
+    pub adam_id: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
     pub next: Applied,
     pub installs: Vec<Install>,
     pub removals: Vec<Removal>,
     pub commands: Vec<CommandSend>,
+    pub app_installs: Vec<AppSend>,
+    pub app_removals: Vec<AppRemoval>,
 }
 
 /// The first group of every command UUID the reconciler makes. A device's answer to a command is matched to the item it
@@ -452,6 +526,75 @@ pub fn command_key(blueprint: &str, item: &str) -> String {
     format!("c:{blueprint}/{item}")
 }
 
+pub fn app_key(blueprint: &str, item: &str) -> String {
+    format!("a:{blueprint}/{item}")
+}
+
+/// What the license of an app is called in an [`AppliedEntry`]: `<token name>|<adam id>`.
+pub fn license_ref(token: &str, adam_id: &str) -> String {
+    format!("{token}|{adam_id}")
+}
+
+pub fn split_license_ref(s: &str) -> Option<(&str, &str)> {
+    s.rsplit_once('|').filter(|(_, adam)| !adam.is_empty())
+}
+
+/// Adds to `plan` what the apps need: `InstallApplication` for an app whose license is held and whose item is new or changed,
+/// nothing for one still waiting for its license (it is looked at again when Apple has assigned it), and `RemoveApplication`
+/// for an app no item wants any more, unless another item wants the same app or the blueprint keeps what it installed.
+pub fn plan_apps(apps: &[AppWant], have: &Applied, retry_failed: bool, now: i64, epoch: i64, plan: &mut Plan) {
+    let wanted: BTreeSet<&str> = apps.iter().map(|a| a.adam_id.as_str()).collect();
+    for w in apps {
+        let key = app_key(&w.blueprint, &w.item);
+        let license = license_ref(&w.token, &w.adam_id);
+        let prior = have.get(&key);
+        match prior {
+            Some(e) if e.hash == w.hash && matches!(e.state, AppliedState::Applied | AppliedState::Pending) => {
+                plan.next.insert(key, AppliedEntry { keep: w.keep, identifier: w.bundle_id.clone(), license, ..e.clone() });
+                continue;
+            }
+            Some(e) if e.hash == w.hash && e.state == AppliedState::Failed && !retry_failed => {
+                plan.next.insert(key, AppliedEntry { keep: w.keep, identifier: w.bundle_id.clone(), license, ..e.clone() });
+                continue;
+            }
+            _ => {}
+        }
+        if !w.ready {
+            // Nothing is sent before Apple has assigned the license; an app that was installed under an older version of the
+            // item stays as it is until then.
+            if let Some(e) = prior {
+                plan.next.insert(key, AppliedEntry { keep: w.keep, identifier: w.bundle_id.clone(), license, ..e.clone() });
+            }
+            continue;
+        }
+        let attempts = prior.filter(|e| e.hash == w.hash).map_or(1, |e| e.attempts + 1);
+        let uuid = deterministic_uuid(&format!("app\0{}\0{}\0{epoch}", w.adam_id, w.hash));
+        plan.next.insert(
+            key.clone(),
+            AppliedEntry { hash: w.hash.clone(), state: AppliedState::Pending, uuid: uuid.clone(), attempts, at: now, keep: w.keep, class: "app".into(), identifier: w.bundle_id.clone(), error: String::new(), license },
+        );
+        plan.app_installs.push(AppSend { key, uuid, adam_id: w.adam_id.clone(), command: w.command.clone() });
+    }
+    for (key, e) in have {
+        if e.class != "app" || plan.next.contains_key(key) {
+            continue;
+        }
+        let Some((token, adam)) = split_license_ref(&e.license) else { continue };
+        let removable = !e.keep && !e.identifier.is_empty() && !wanted.contains(adam);
+        match e.state {
+            AppliedState::Removing => {
+                plan.next.insert(key.clone(), e.clone());
+            }
+            _ if removable => {
+                let uuid = deterministic_uuid(&format!("remove-app\0{}\0{epoch}", e.identifier));
+                plan.next.insert(key.clone(), AppliedEntry { state: AppliedState::Removing, uuid: uuid.clone(), at: now, attempts: 1, error: String::new(), ..e.clone() });
+                plan.app_removals.push(AppRemoval { key: key.clone(), uuid, bundle_id: e.identifier.clone(), token: token.to_owned(), adam_id: adam.to_owned() });
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Compares what a device should have with what was sent, and says what to send. `epoch` is the generation of the
 /// inputs: it goes into command UUIDs, so one reconcile makes the same commands however often it runs, and a later one
 /// (a profile installed again after it was removed) makes new ones. `retry_failed` sends again what failed with the same
@@ -475,7 +618,7 @@ pub fn plan_classic(profiles: &[ProfileWant], commands: &[CommandWant], have: &A
             _ => 1,
         };
         let uuid = deterministic_uuid(&format!("install\0{}\0{}\0{epoch}", w.identifier, w.hash));
-        plan.next.insert(key.clone(), AppliedEntry { hash: w.hash.clone(), state: AppliedState::Pending, uuid: uuid.clone(), attempts, at: now, keep: w.keep, class: "profile".into(), identifier: w.identifier.clone(), error: String::new() });
+        plan.next.insert(key.clone(), AppliedEntry { hash: w.hash.clone(), state: AppliedState::Pending, uuid: uuid.clone(), attempts, at: now, keep: w.keep, class: "profile".into(), identifier: w.identifier.clone(), error: String::new(), license: String::new() });
         plan.installs.push(Install { key, identifier: w.identifier.clone(), hash: w.hash.clone(), uuid, profile: w.profile.clone() });
     }
     for w in commands {
@@ -487,7 +630,7 @@ pub fn plan_classic(profiles: &[ProfileWant], commands: &[CommandWant], have: &A
             prior => {
                 let attempts = prior.filter(|e| e.hash == w.hash).map_or(1, |e| e.attempts + 1);
                 let uuid = deterministic_uuid(&format!("command\0{}\0{}\0{epoch}", w.request_type, w.hash));
-                plan.next.insert(key.clone(), AppliedEntry { hash: w.hash.clone(), state: AppliedState::Pending, uuid: uuid.clone(), attempts, at: now, keep: false, class: "command".into(), identifier: String::new(), error: String::new() });
+                plan.next.insert(key.clone(), AppliedEntry { hash: w.hash.clone(), state: AppliedState::Pending, uuid: uuid.clone(), attempts, at: now, keep: false, class: "command".into(), identifier: String::new(), error: String::new(), license: String::new() });
                 plan.commands.push(CommandSend { key, request_type: w.request_type.clone(), params: w.params.clone(), hash: w.hash.clone(), uuid });
             }
         }
@@ -559,7 +702,8 @@ pub fn reconcile_device(f: &DeviceFacts, blueprints: &[&Blueprint], env: &Env<'_
     let computed = compute(f, blueprints, env);
     let m = manifest(&computed.declarations);
     let token = declarations_token(&m);
-    let plan = plan_classic(&computed.profiles, &computed.commands, have, retry_failed, now, epoch);
+    let mut plan = plan_classic(&computed.profiles, &computed.commands, have, retry_failed, now, epoch);
+    plan_apps(&computed.apps, have, retry_failed, now, epoch, &mut plan);
     Reconciled { computed, manifest: m, token, plan }
 }
 
@@ -569,7 +713,7 @@ mod tests {
     use crate::EnrollmentKind;
 
     fn ios(os: &str) -> DeviceFacts {
-        DeviceFacts { id: "d1".into(), kind: EnrollmentKind::Device, platform: Some(Platform::Ios), os_version: Some(os.into()), model: Some("iPhone15,2".into()), supervised: None }
+        DeviceFacts { id: "d1".into(), kind: EnrollmentKind::Device, platform: Some(Platform::Ios), os_version: Some(os.into()), model: Some("iPhone15,2".into()), supervised: None, serial_number: Some("C02TEST1".into()), licensed: Default::default() }
     }
 
     fn bp(id: &str, priority: i32, items: Vec<Item>) -> Blueprint {
@@ -849,9 +993,9 @@ mod tests {
     fn a_profile_no_one_wants_any_more_is_removed_unless_kept_or_wanted_elsewhere() {
         let mut have = Applied::new();
         for (id, keep) in [("com.gone", false), ("com.kept", true), ("com.still", false)] {
-            have.insert(profile_key(id), AppliedEntry { hash: "h".into(), state: AppliedState::Applied, uuid: format!("u-{id}"), attempts: 1, at: 1, keep, class: "profile".into(), identifier: id.into(), error: String::new() });
+            have.insert(profile_key(id), AppliedEntry { hash: "h".into(), state: AppliedState::Applied, uuid: format!("u-{id}"), attempts: 1, at: 1, keep, class: "profile".into(), identifier: id.into(), error: String::new(), license: String::new() });
         }
-        have.insert(command_key("b", "c"), AppliedEntry { hash: "h".into(), state: AppliedState::Applied, uuid: "uc".into(), attempts: 1, at: 1, keep: false, class: "command".into(), identifier: String::new(), error: String::new() });
+        have.insert(command_key("b", "c"), AppliedEntry { hash: "h".into(), state: AppliedState::Applied, uuid: "uc".into(), attempts: 1, at: 1, keep: false, class: "command".into(), identifier: String::new(), error: String::new(), license: String::new() });
         // com.still is wanted again under the same identifier (another blueprint's item): not removed.
         let plan = plan_classic(&[want("com.still", "h", false)], &[], &have, false, 10, 3);
         assert_eq!(plan.removals.iter().map(|r| r.identifier.as_str()).collect::<Vec<_>>(), ["com.gone"]);
@@ -902,5 +1046,80 @@ mod tests {
         assert_eq!(u.as_bytes()[14], b'5');
         assert!(u.starts_with(RECONCILE_UUID_PREFIX));
         assert!(u.chars().all(|c| c == '-' || c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+    }
+
+    fn app_item(id: &str, adam: &str, bundle: &str) -> Item {
+        Item { id: id.into(), name: String::new(), spec: ItemSpec::App { adam_id: adam.into(), token: String::new(), bundle_id: bundle.into(), configuration: Value::Null, attributes: Value::Null, remove_on_unenroll: false, prevent_backup: false } }
+    }
+
+    #[test]
+    fn an_app_waits_for_its_license_is_installed_once_and_removed_with_its_item() {
+        let set = SchemaSet::builtin();
+        let rel = Catalog::default();
+        let b = bp("b", 0, vec![app_item("a1", "361309726", "com.example.app")]);
+        let mut f = ios("17.0");
+        let one = reconcile_device(&f, &[&b], &env(&set, &rel), &Applied::new(), false, 1, 1);
+        assert!(one.plan.app_installs.is_empty(), "no license, nothing sent");
+        assert_eq!(one.computed.outcomes[0].note, "waiting for Apple to assign the license");
+        assert_eq!(one.computed.outcomes[0].state, OutcomeState::Applies);
+        assert!(one.plan.next.is_empty(), "and nothing recorded as sent");
+        assert_eq!(one.computed.apps.len(), 1, "the license is still wanted");
+
+        f.licensed.insert("361309726".into());
+        let two = reconcile_device(&f, &[&b], &env(&set, &rel), &one.plan.next, false, 2, 2);
+        assert_eq!(two.plan.app_installs.len(), 1);
+        let send = &two.plan.app_installs[0];
+        assert!(send.uuid.starts_with(RECONCILE_UUID_PREFIX));
+        let built = send.command.build().unwrap();
+        assert_eq!(built.request_type, "InstallApplication");
+        assert_eq!(built.body["iTunesStoreID"], Plist::Integer(361309726));
+        assert_eq!(built.body["Options"].as_dict().unwrap()["PurchaseMethod"], Plist::Integer(1), "the organization's license, not the person's Apple Account");
+
+        let three = reconcile_device(&f, &[&b], &env(&set, &rel), &two.plan.next, false, 3, 3);
+        assert!(three.plan.app_installs.is_empty(), "asked once");
+        let mut have = three.plan.next.clone();
+        assert_eq!(have["a:b/a1"].state, AppliedState::Pending);
+        assert!(settle(&mut have, &send.uuid, true, "", 4));
+        assert_eq!(have["a:b/a1"].state, AppliedState::Applied);
+
+        // The item goes: the app is removed, and its license named for taking back.
+        let gone = reconcile_device(&f, &[], &env(&set, &rel), &have, false, 5, 4);
+        assert_eq!(gone.plan.app_removals.len(), 1);
+        assert_eq!((gone.plan.app_removals[0].bundle_id.as_str(), gone.plan.app_removals[0].adam_id.as_str()), ("com.example.app", "361309726"));
+        assert_eq!(gone.plan.next["a:b/a1"].state, AppliedState::Removing);
+        let again = reconcile_device(&f, &[], &env(&set, &rel), &gone.plan.next, false, 6, 5);
+        assert!(again.plan.app_removals.is_empty(), "removed once");
+        let mut after = again.plan.next.clone();
+        assert!(settle(&mut after, &gone.plan.app_removals[0].uuid, true, "", 7));
+        assert!(after.is_empty(), "nothing is left to remember");
+
+        // Another item that wants the same app keeps it.
+        let other = bp("c", 0, vec![app_item("x", "361309726", "com.example.app")]);
+        let kept = reconcile_device(&f, &[&other], &env(&set, &rel), &have, false, 8, 6);
+        assert!(kept.plan.app_removals.is_empty(), "wanted elsewhere");
+        // keep_on_leave leaves it installed.
+        let mut keeper = bp("b", 0, vec![app_item("a1", "361309726", "com.example.app")]);
+        keeper.keep_on_leave = true;
+        let installed = reconcile_device(&f, &[&keeper], &env(&set, &rel), &Applied::new(), false, 9, 7);
+        let left = reconcile_device(&f, &[], &env(&set, &rel), &installed.plan.next, false, 10, 8);
+        assert!(left.plan.app_removals.is_empty());
+    }
+
+    #[test]
+    fn an_app_needs_a_serial_number_and_not_a_user_enrollment() {
+        let set = SchemaSet::builtin();
+        let rel = Catalog::default();
+        let b = bp("b", 0, vec![app_item("a1", "1", "com.x")]);
+        let mut no_serial = ios("17.0");
+        no_serial.serial_number = None;
+        let r = reconcile_device(&no_serial, &[&b], &env(&set, &rel), &Applied::new(), false, 1, 1);
+        assert_eq!(r.computed.outcomes[0].state, OutcomeState::NotApplicable);
+        assert!(r.computed.outcomes[0].note.contains("serial number"));
+        assert!(r.computed.apps.is_empty());
+        let ue = DeviceFacts { kind: EnrollmentKind::UserEnrollmentDevice, ..ios("17.0") };
+        let r = reconcile_device(&ue, &[&b], &env(&set, &rel), &Applied::new(), false, 1, 1);
+        assert!(r.computed.outcomes[0].note.contains("User Enrollment"));
+        let problems = bp("b", 0, vec![app_item("a1", "not a number", "com x")]).problems(&set);
+        assert_eq!(problems.len(), 2, "{problems:?}");
     }
 }

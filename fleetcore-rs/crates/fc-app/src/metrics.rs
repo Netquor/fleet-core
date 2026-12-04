@@ -193,6 +193,12 @@ struct OutcomeLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct AppsCallLabels {
+    call: &'static str,
+    outcome: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct PhaseLabels {
     phase: &'static str,
 }
@@ -415,6 +421,24 @@ pub struct Metrics {
     ddm_status_reports: Family<OutcomeLabels, Counter>,
     catalog_refreshes: Family<OutcomeLabels, Counter>,
 
+    typed_commands: Family<OutcomeLabels, Counter>,
+    typed_results: Family<KindLabels, Counter>,
+    workflows_started: Family<KindLabels, Counter>,
+    workflow_steps: Family<OutcomeLabels, Counter>,
+    workflows_finished: Family<OutcomeLabels, Counter>,
+    workflows_running: Gauge,
+    workflows_due: Gauge,
+    workflow_oldest_due_age: Seconds,
+    vault_stored: Family<KindLabels, Counter>,
+    vault_reveals: Family<OutcomeLabels, Counter>,
+    vault_secrets: Gauge,
+    vault_unconfirmed: Gauge,
+    apps_tokens: Gauge,
+    apps_syncs: Family<OutcomeLabels, Counter>,
+    apps_api_calls: Family<AppsCallLabels, Counter>,
+    apps_licenses: Family<OutcomeLabels, Counter>,
+    apps_license_rows: Family<OutcomeLabels, Gauge>,
+
     acme_orders: Family<OutcomeLabels, Counter>,
     acme_attestations: Family<OutcomeLabels, Counter>,
     acme_certificates: Family<OutcomeLabels, Counter>,
@@ -526,6 +550,23 @@ impl Metrics {
             ddm_requests: reg!("ddm_requests", "Declarative management requests from devices, by endpoint (tokens, declaration_items, declaration, status).", Family::default()),
             ddm_status_reports: reg!("ddm_status_reports", "Declarative status reports by outcome (stored, refused).", Family::default()),
             catalog_refreshes: reg!("catalog_refreshes", "Checks of Apple's schemas and release catalogs, by outcome (updated, unchanged, failed, busy).", Family::default()),
+            typed_commands: reg!("typed_commands", "Typed commands queued through the management API, by outcome (queued, refused).", Family::default()),
+            typed_results: reg!("typed_results", "Answers to typed commands that were read into a typed result on the event feed, by type.", Family::default()),
+            workflows_started: reg!("workflows_started", "Workflows started, by kind (a built-in's name, or custom).", Family::default()),
+            workflow_steps: reg!("workflow_steps", "Workflow steps that ended, by result (ok, failed, timed_out).", Family::default()),
+            workflows_finished: reg!("workflows_finished", "Workflows that ended, by state (succeeded, failed, timed_out, canceled).", Family::default()),
+            workflows_running: reg!("workflows_running", "Workflows running. Read from the database.", Gauge::default()),
+            workflows_due: reg!("workflows_due", "Running workflows a worker should look at now (an answer is in, a step is due to be sent, or its time is up). Read from the database.", Gauge::default()),
+            workflow_oldest_due_age: reg!("workflow_oldest_due_age_seconds", "How long the longest-waiting due workflow has been due.", Seconds::default()),
+            vault_stored: reg!("vault_secrets_stored", "Secrets filed in the vault, by kind.", Family::default()),
+            vault_reveals: reg!("vault_reveals", "Requests to reveal a secret, by outcome (revealed, refused, not_found).", Family::default()),
+            vault_secrets: reg!("vault_secrets_total", "Secrets in the vault, every version. Read from the database.", Gauge::default()),
+            vault_unconfirmed: reg!("vault_secrets_unconfirmed", "Secrets filed as unconfirmed: a device may have taken them but never said so. Read from the database.", Gauge::default()),
+            apps_tokens: reg!("apps_tokens", "Apps and Books service tokens stored. Read from the database.", Gauge::default()),
+            apps_syncs: reg!("apps_syncs", "Apps and Books syncs of a token, by outcome (ok, token_rejected, unavailable, error, busy).", Family::default()),
+            apps_api_calls: reg!("apps_api_calls", "Calls to the Apps and Books service, by call and outcome (ok, rate_limited, rejected, unavailable, failed).", Family::default()),
+            apps_licenses: reg!("apps_licenses", "License rows settled by the license worker, by result (assigned, revoked, failed).", Family::default()),
+            apps_license_rows: reg!("apps_license_rows", "License rows by state (requested, pending, assigned, revoked, failed). Read from the database.", Family::default()),
             acme_orders: reg!("acme_orders", "ACME order requests by outcome (opened, repeated, refused: the grant was not good).", Family::default()),
             acme_attestations: reg!("acme_attestations", "Answers to the device-attest-01 challenge by outcome (verified, absent, ignored, or refused_chain, refused_freshness, refused_malformed, refused_key, refused_mismatch).", Family::default()),
             acme_certificates: reg!("acme_certificates", "Certificates issued over ACME, by whether the key was attested (attested, unattested).", Family::default()),
@@ -721,6 +762,54 @@ impl Metrics {
     pub(crate) fn reconcile_batch(&self, source: &'static str, took: Duration) {
         self.reconcile_batches.get_or_create(&KindLabels { kind: source }).inc();
         self.reconcile_batch_seconds.observe(took.as_secs_f64());
+    }
+
+    pub(crate) fn typed_command(&self, outcome: &'static str) {
+        self.typed_commands.get_or_create(&OutcomeLabels { outcome }).inc();
+    }
+
+    pub(crate) fn typed_result(&self, kind: &'static str) {
+        self.typed_results.get_or_create(&KindLabels { kind }).inc();
+    }
+
+    pub(crate) fn workflow_started(&self, kind: &'static str, n: usize) {
+        if n > 0 {
+            self.workflows_started.get_or_create(&KindLabels { kind }).inc_by(n as u64);
+        }
+    }
+
+    pub(crate) fn workflow_step(&self, result: &'static str, n: usize) {
+        if n > 0 {
+            self.workflow_steps.get_or_create(&OutcomeLabels { outcome: result }).inc_by(n as u64);
+        }
+    }
+
+    pub(crate) fn workflow_finished(&self, state: &'static str, n: usize) {
+        if n > 0 {
+            self.workflows_finished.get_or_create(&OutcomeLabels { outcome: state }).inc_by(n as u64);
+        }
+    }
+
+    pub(crate) fn vault_secret_stored(&self, kind: &'static str) {
+        self.vault_stored.get_or_create(&KindLabels { kind }).inc();
+    }
+
+    pub(crate) fn vault_reveal(&self, outcome: &'static str) {
+        self.vault_reveals.get_or_create(&OutcomeLabels { outcome }).inc();
+    }
+
+    pub(crate) fn apps_sync(&self, outcome: &'static str) {
+        self.apps_syncs.get_or_create(&OutcomeLabels { outcome }).inc();
+    }
+
+    pub(crate) fn apps_call(&self, call: &'static str, outcome: &'static str) {
+        self.apps_api_calls.get_or_create(&AppsCallLabels { call, outcome }).inc();
+    }
+
+    pub(crate) fn apps_license(&self, result: &'static str, n: usize) {
+        if n > 0 {
+            self.apps_licenses.get_or_create(&OutcomeLabels { outcome: result }).inc_by(n as u64);
+        }
     }
 
     pub(crate) fn ddm_request(&self, endpoint: &'static str) {
@@ -935,6 +1024,18 @@ impl App {
         m.reconcile_jobs_open.get_or_create(&OutcomeLabels { outcome: "queued" }).set(queued);
         m.reconcile_jobs_open.get_or_create(&OutcomeLabels { outcome: "running" }).set(running);
         m.reconcile_dirty.set(fc_store::desired::dirty_count(&mut c).await?);
+        let (running, due, oldest) = fc_store::workflows::stats(&mut c).await?;
+        m.workflows_running.set(running);
+        m.workflows_due.set(due);
+        m.workflow_oldest_due_age.set(oldest.unwrap_or(0.0).max(0.0));
+        let (secrets, _, unconfirmed) = fc_store::vault::stats(&mut c).await?;
+        m.vault_secrets.set(secrets);
+        m.vault_unconfirmed.set(unconfirmed);
+        m.apps_tokens.set(fc_store::vpp::list_tokens(&mut c).await?.len() as i64);
+        let counts = fc_store::vpp::license_counts(&mut c).await?;
+        for state in ["requested", "pending", "assigned", "revoked", "failed"] {
+            m.apps_license_rows.get_or_create(&OutcomeLabels { outcome: state }).set(counts.iter().find(|(s, _)| s == state).map_or(0, |(_, n)| *n));
+        }
         Ok(())
     }
 }

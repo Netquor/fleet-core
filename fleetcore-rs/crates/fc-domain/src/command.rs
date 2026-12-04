@@ -14,6 +14,21 @@ pub struct Command {
     pub queries: Vec<String>,
 }
 
+/// What a stored payload starts with when the command holds a secret (a PIN, a password) and the plist after it is sealed.
+/// A plist never starts with a NUL, so the two cannot be mistaken for each other; the queue and the `commands` table treat
+/// the bytes as any other payload, and only the use case that hands a command to a device opens it.
+pub const SEALED_PAYLOAD_MAGIC: &[u8] = b"\0FCSEAL1";
+
+pub fn is_sealed_payload(payload: &[u8]) -> bool {
+    payload.starts_with(SEALED_PAYLOAD_MAGIC)
+}
+
+/// The request types whose command may hold a secret in its parameters, and whose stored payload is therefore emptied once
+/// every enrollment it was queued for has answered.
+pub fn payload_is_wiped_after_answer(request_type: &str) -> bool {
+    matches!(request_type, "DeviceLock" | "EraseDevice" | "SetRecoveryLock" | "SetFirmwarePassword" | "RotateFileVaultKey")
+}
+
 /// The Status a device reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ReportStatus {

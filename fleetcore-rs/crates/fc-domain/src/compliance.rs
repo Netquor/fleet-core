@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn classic_items_follow_what_was_sent_and_the_profile_list_when_there_is_one() {
         let o = [outcome("b", "p", OutcomeState::Applies, "p:com.a", false)];
-        let entry = |state| AppliedEntry { hash: "h".into(), state, uuid: "u".into(), attempts: 1, at: 1, keep: false, class: "profile".into(), identifier: "com.a".into(), error: "boom".into() };
+        let entry = |state| AppliedEntry { hash: "h".into(), state, uuid: "u".into(), attempts: 1, at: 1, keep: false, class: "profile".into(), identifier: "com.a".into(), error: "boom".into(), license: String::new() };
         let j = |state: Option<AppliedState>, r: &Reported| {
             let mut a = Applied::new();
             if let Some(s) = state {

@@ -993,17 +993,17 @@ async fn a_listener_that_loses_its_connection_comes_back_with_an_empty_cache() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_ttl_still_bounds_a_cached_certificate() {
-    let r = rig_with(|c| c.auth_cache_ttl = Duration::from_millis(300)).await;
+    let r = rig_with(|c| c.auth_cache_ttl = Duration::from_secs(3)).await;
     let l = r.app.spawn_listener();
     listening(&r.app).await;
     let d = uniq("ttl");
     let c = enroll(&r, &d).await;
     // Enrolling announced itself by notification; let that arrive before the entry is cached, or it drops the entry.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(750)).await;
     assert!(accepted(&r.app, &d, &c).await);
     sqlx::query("DELETE FROM cert_auth WHERE enrollment_id = $1").bind(&d).execute(&r.pool).await.unwrap();
     assert!(accepted(&r.app, &d, &c).await, "within the ttl");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
     assert!(refused(&r.app, &d, &c).await, "after it, the database is asked again");
     l.shutdown().await;
 }

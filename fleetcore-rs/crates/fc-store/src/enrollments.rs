@@ -264,6 +264,13 @@ pub async fn get_unlock_token(conn: &mut PgConnection, id: &EnrollmentId) -> Res
     Ok(t.flatten())
 }
 
+/// The sealed unlock tokens of many enrollments: `(id, token)` for each id that is an enrollment (the token is `None` when the
+/// device never sent one).
+pub async fn unlock_tokens(conn: &mut PgConnection, ids: &[EnrollmentId]) -> Result<Vec<(EnrollmentId, Option<Vec<u8>>)>> {
+    let rows = sqlx::query("SELECT id, unlock_token FROM enrollments WHERE id = ANY($1) ORDER BY id").bind(strs(ids)).fetch_all(conn).await?;
+    rows.iter().map(|r| Ok((EnrollmentId(r.try_get("id")?), r.try_get("unlock_token")?))).collect()
+}
+
 /// Sets `last_seen_at` for many enrollments in one statement and returns how many rows changed. Rows another
 /// writer holds are skipped rather than waited for, so concurrent flushes from several instances cannot deadlock
 /// or queue up; a timestamp that is a moment stale is harmless.

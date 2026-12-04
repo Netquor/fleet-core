@@ -99,6 +99,16 @@ pub(crate) struct Inner {
     pub reconcile_wake: Notify,
     /// A diagnostic for measurements: when set, the largest number of rows a reconcile batch had written when it committed.
     pub batch_writes: OnceLock<Arc<std::sync::atomic::AtomicI64>>,
+    /// Set once by the binary; without it a FileVault rotation cannot make its one-time key.
+    pub escrow_crypto: OnceLock<Arc<dyn crate::ports::EscrowCrypto>>,
+    /// Set once by the binary; without it Apps and Books is not available (the use cases say so).
+    pub apps_factory: OnceLock<Arc<dyn crate::ports::AppsAndBooksFactory>>,
+    /// Opened Apps and Books locations by token id, each with what it was opened from (see `apps.rs`).
+    pub apps_clients: Mutex<HashMap<String, crate::apps::CachedApps>>,
+    /// Wakes the workflow workers: a workflow was started, or a device answered one, on this instance.
+    pub workflow_wake: Notify,
+    /// Wakes the license workers: licenses were asked for on this instance.
+    pub apps_wake: Notify,
 }
 
 /// The certificate a device request came with, as the edge read it, and the URL parameters it was sent to. Plain
@@ -190,6 +200,11 @@ impl App {
                 catalog_loaded: AtomicBool::new(false),
                 reconcile_wake: Notify::new(),
                 batch_writes: OnceLock::new(),
+                escrow_crypto: OnceLock::new(),
+                apps_factory: OnceLock::new(),
+                apps_clients: Mutex::new(HashMap::new()),
+                workflow_wake: Notify::new(),
+                apps_wake: Notify::new(),
             }),
         }
     }

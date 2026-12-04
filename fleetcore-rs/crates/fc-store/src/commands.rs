@@ -222,3 +222,188 @@ pub async fn pending_stats(conn: &mut PgConnection) -> Result<(u64, Option<f64>)
     let pending: i64 = row.try_get("pending")?;
     Ok((pending as u64, row.try_get("oldest")?))
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// One command for many enrollments, in one statement
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Where a command may go, as the columns of `enrollments` say: the platforms it exists on (empty: any) and those among
+/// them where the device must also be supervised. A fact that is not known (`NULL`) never excludes an enrollment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applicability {
+    pub platforms: Vec<String>,
+    pub supervised_on: Vec<String>,
+}
+
+/// What queuing one command for a set of enrollments did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BulkOutcome {
+    /// Enrollments that exist among those asked for (all the members, for a group).
+    pub known: i64,
+    /// Of them, those the command may go to.
+    pub applicable: i64,
+    /// Queue rows added (an enrollment that already had this command adds none).
+    pub queued: i64,
+    /// Ids that are not enrollments (a sample of at most [`SAMPLE`], and how many).
+    pub unknown: Vec<String>,
+    pub unknown_total: i64,
+    /// Enrollments the command may not go to (platform or supervision), a sample and how many.
+    pub not_applicable: Vec<String>,
+    pub not_applicable_total: i64,
+}
+
+/// How many ids a report names.
+pub const SAMPLE: i64 = 20;
+
+const BULK_SQL: &str = "
+WITH c AS (
+    INSERT INTO commands (uuid, request_type, payload) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+), known AS (
+    __KNOWN__
+), ok AS (
+    SELECT k.id FROM known k
+    WHERE (cardinality($5::text[]) = 0 OR k.platform IS NULL OR k.platform = ANY($5::text[]))
+      AND NOT (k.supervised IS FALSE AND k.platform = ANY($6::text[]))
+), ins AS (
+    INSERT INTO command_queue (enrollment_id, command_uuid)
+    SELECT id, $1 FROM ok ORDER BY id
+    ON CONFLICT DO NOTHING RETURNING enrollment_id
+), woken AS (
+    INSERT INTO push_queue (enrollment_id, not_before)
+    SELECT enrollment_id, now() FROM ins WHERE $4 ORDER BY enrollment_id
+    ON CONFLICT (enrollment_id) DO UPDATE SET not_before = LEAST(push_queue.not_before, EXCLUDED.not_before)
+)
+SELECT (SELECT count(*) FROM known) AS known, (SELECT count(*) FROM ok) AS applicable, (SELECT count(*) FROM ins) AS queued,
+       ARRAY(SELECT k.id FROM known k WHERE NOT EXISTS (SELECT 1 FROM ok o WHERE o.id = k.id) ORDER BY k.id LIMIT $7) AS skipped,
+       (SELECT count(*) FROM known) - (SELECT count(*) FROM ok) AS skipped_total
+__EXTRA__";
+
+fn outcome_of(row: &sqlx::postgres::PgRow, unknown: Vec<String>, unknown_total: i64) -> Result<BulkOutcome> {
+    Ok(BulkOutcome {
+        known: row.try_get("known")?,
+        applicable: row.try_get("applicable")?,
+        queued: row.try_get("queued")?,
+        unknown,
+        unknown_total,
+        not_applicable: row.try_get("skipped")?,
+        not_applicable_total: row.try_get("skipped_total")?,
+    })
+}
+
+/// Queues `cmd` for the ids that are enrollments and that it may go to, and (when `wake`) queues their wake-ups, in one
+/// statement however many ids there are. A repeat adds nothing.
+pub async fn enqueue_bulk_ids(conn: &mut PgConnection, cmd: &Command, ids: &[EnrollmentId], app: &Applicability, wake: bool) -> Result<BulkOutcome> {
+    let sql = BULK_SQL
+        .replace("__KNOWN__", "SELECT e.id, e.platform, e.supervised FROM (SELECT DISTINCT id FROM unnest($8::text[]) AS id) w JOIN enrollments e ON e.id = w.id")
+        .replace(
+            "__EXTRA__",
+            ", ARRAY(SELECT w.id FROM (SELECT DISTINCT id FROM unnest($8::text[]) AS id) w WHERE NOT EXISTS (SELECT 1 FROM enrollments e WHERE e.id = w.id) ORDER BY w.id LIMIT $7) AS unknown_ids,
+              (SELECT count(*) FROM (SELECT DISTINCT id FROM unnest($8::text[]) AS id) w WHERE NOT EXISTS (SELECT 1 FROM enrollments e WHERE e.id = w.id)) AS unknown_total",
+        );
+    let row = sqlx::query(&sql)
+        .bind(&cmd.uuid)
+        .bind(&cmd.request_type)
+        .bind(&cmd.payload)
+        .bind(wake)
+        .bind(&app.platforms)
+        .bind(&app.supervised_on)
+        .bind(SAMPLE)
+        .bind(strs(ids))
+        .fetch_one(conn)
+        .await?;
+    let unknown: Vec<String> = row.try_get("unknown_ids")?;
+    let total: i64 = row.try_get("unknown_total")?;
+    outcome_of(&row, unknown, total)
+}
+
+/// The same for every member of a group, with the members read inside the statement (no list of ids crosses the wire).
+pub async fn enqueue_bulk_group(conn: &mut PgConnection, cmd: &Command, group_id: &str, app: &Applicability, wake: bool) -> Result<BulkOutcome> {
+    let sql = BULK_SQL
+        .replace("__KNOWN__", "SELECT e.id, e.platform, e.supervised FROM group_members m JOIN enrollments e ON e.id = m.enrollment_id WHERE m.group_id = $8")
+        .replace("__EXTRA__", "");
+    let row = sqlx::query(&sql)
+        .bind(&cmd.uuid)
+        .bind(&cmd.request_type)
+        .bind(&cmd.payload)
+        .bind(wake)
+        .bind(&app.platforms)
+        .bind(&app.supervised_on)
+        .bind(SAMPLE)
+        .bind(group_id)
+        .fetch_one(conn)
+        .await?;
+    outcome_of(&row, Vec::new(), 0)
+}
+
+/// The enrollments of a group a command may not be sent to because they are a person's own device (a User Enrollment),
+/// at most `limit`, with how many there are.
+pub async fn restricted_in_group(conn: &mut PgConnection, group_id: &str, limit: i64) -> Result<(Vec<(EnrollmentId, fc_domain::EnrollmentKind)>, i64)> {
+    let rows = sqlx::query(
+        "SELECT e.id, e.kind, count(*) OVER () AS total FROM group_members m JOIN enrollments e ON e.id = m.enrollment_id
+         WHERE m.group_id = $1 AND e.kind IN ('user_enrollment_device', 'user_enrollment') ORDER BY e.id LIMIT $2",
+    )
+    .bind(group_id)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    let mut total = 0;
+    let mut out = Vec::new();
+    for r in &rows {
+        let kind: String = r.try_get("kind")?;
+        total = r.try_get("total")?;
+        out.push((EnrollmentId(r.try_get("id")?), fc_domain::EnrollmentKind::parse(&kind).ok_or_else(|| StoreError::Corrupt(format!("enrollment kind {kind:?}")))?));
+    }
+    Ok((out, total))
+}
+
+/// The answers to commands, for a set of `(enrollment, command)` pairs: `(enrollment, command, state, result)`. Only the pairs
+/// that exist come back.
+pub async fn results_of(conn: &mut PgConnection, pairs: &[(String, String)]) -> Result<Vec<(String, String, QueueState, Option<Vec<u8>>)>> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<&str> = pairs.iter().map(|p| p.0.as_str()).collect();
+    let uuids: Vec<&str> = pairs.iter().map(|p| p.1.as_str()).collect();
+    let rows = sqlx::query(
+        "SELECT q.enrollment_id, q.command_uuid, q.state, q.result FROM command_queue q
+         JOIN unnest($1::text[], $2::text[]) AS t(e, u) ON q.enrollment_id = t.e AND q.command_uuid = t.u",
+    )
+    .bind(ids)
+    .bind(uuids)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(|r| Ok((r.try_get("enrollment_id")?, r.try_get("command_uuid")?, state(&r.try_get::<String, _>("state")?)?, r.try_get("result")?))).collect()
+}
+
+/// Takes pending commands back out of the queues (a workflow step that timed out or was canceled): only rows still waiting,
+/// so a command a device is answering is left alone. Returns how many.
+pub async fn withdraw(conn: &mut PgConnection, pairs: &[(String, String)]) -> Result<u64> {
+    if pairs.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<&str> = pairs.iter().map(|p| p.0.as_str()).collect();
+    let uuids: Vec<&str> = pairs.iter().map(|p| p.1.as_str()).collect();
+    Ok(sqlx::query(
+        "DELETE FROM command_queue q USING unnest($1::text[], $2::text[]) AS t(e, u)
+         WHERE q.enrollment_id = t.e AND q.command_uuid = t.u AND q.state IN ('queued', 'not_now')",
+    )
+    .bind(ids)
+    .bind(uuids)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
+/// Empties the stored payload of a command that held a secret, once no enrollment is still waiting for it. Returns whether
+/// it was emptied.
+pub async fn wipe_payload_if_unwaited(conn: &mut PgConnection, uuid: &str) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE commands SET payload = '\\x00' WHERE uuid = $1 AND payload <> '\\x00'
+           AND NOT EXISTS (SELECT 1 FROM command_queue q WHERE q.command_uuid = $1 AND q.state IN ('queued', 'not_now'))",
+    )
+    .bind(uuid)
+    .execute(conn)
+    .await?
+    .rows_affected()
+        > 0)
+}

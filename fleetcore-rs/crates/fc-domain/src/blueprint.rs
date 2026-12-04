@@ -51,6 +51,29 @@ pub enum ItemSpec {
     },
     /// Any MDM command from the catalog, sent once for each change of the item (not on every drift check).
     Command { request_type: String, #[serde(default)] params: Value },
+    /// An app from Apps and Books: the organization's license is assigned to the device by its serial number, and when
+    /// Apple has done that `InstallApplication` is sent. When the item goes (or the device leaves the blueprint) the app is
+    /// removed and the license taken back, unless `keep_on_leave`.
+    App {
+        /// The App Store id (`adamId`, `iTunesStoreID`).
+        adam_id: String,
+        /// The name of the Apps and Books token the license is taken from; empty means the only token there is.
+        #[serde(default)]
+        token: String,
+        /// The app's bundle identifier: what removing it needs. Without it the app is not removed when the item goes.
+        #[serde(default)]
+        bundle_id: String,
+        /// `Configuration` of `InstallApplication`: the app's managed configuration.
+        #[serde(default)]
+        configuration: Value,
+        /// `Attributes` of `InstallApplication`.
+        #[serde(default)]
+        attributes: Value,
+        #[serde(default)]
+        remove_on_unenroll: bool,
+        #[serde(default)]
+        prevent_backup: bool,
+    },
 }
 
 fn default_deadline_days() -> u32 {
@@ -68,6 +91,7 @@ impl ItemSpec {
             Self::Profile { .. } => "profile",
             Self::OsUpdate { .. } => "os_update",
             Self::Command { .. } => "command",
+            Self::App { .. } => "app",
         }
     }
 }
@@ -246,6 +270,22 @@ impl Blueprint {
                         p.push(at("params must be a JSON object".into()));
                     }
                 }
+                ItemSpec::App { adam_id, token, bundle_id, configuration, attributes, .. } => {
+                    if adam_id.is_empty() || adam_id.len() > 20 || !adam_id.bytes().all(|b| b.is_ascii_digit()) {
+                        p.push(at("adam_id is the App Store id, digits only".into()));
+                    }
+                    if token.len() > 100 {
+                        p.push(at("token is the name of an Apps and Books token (at most 100 characters)".into()));
+                    }
+                    if !bundle_id.is_empty() && (bundle_id.len() > 256 || !bundle_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')) {
+                        p.push(at("bundle_id is not a bundle identifier".into()));
+                    }
+                    for (name, v) in [("configuration", configuration), ("attributes", attributes)] {
+                        if !(v.is_null() || v.is_object()) {
+                            p.push(at(format!("{name} must be a JSON object")));
+                        }
+                    }
+                }
             }
         }
         // Every asset a configuration names must be an asset item of this blueprint.
@@ -265,7 +305,7 @@ impl Blueprint {
     /// Whether the blueprint has anything the catalogs (Apple's schemas, the releases) could change the outcome of: used
     /// to decide which blueprints to reconcile when a catalog changes.
     pub fn depends_on_schemas(&self) -> bool {
-        self.items.iter().any(|i| !matches!(i.spec, ItemSpec::Command { .. }))
+        self.items.iter().any(|i| !matches!(i.spec, ItemSpec::Command { .. } | ItemSpec::App { .. }))
     }
 
     pub fn depends_on_releases(&self) -> bool {

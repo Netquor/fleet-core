@@ -399,3 +399,156 @@ async fn the_rollup_walks_devices_by_keyset_and_publishes_its_counts_whole() {
     desired::rollup_finish(&mut c, &[("other".into(), "pending".into(), 1)], 1, 1).await.unwrap();
     assert_eq!(desired::compliance_counts(&mut c, None).await.unwrap(), vec![("other".to_string(), "pending".to_string(), 1)]);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Two batches that touch one device, while a long transaction keeps the oldest running transaction id still
+// ---------------------------------------------------------------------------------------------------------------
+
+/// What a reconcile makes of a device's inputs, reduced to what the ordering test needs: a token that names the blueprints
+/// and revisions it was computed from. Reads inputs with `desired::inputs` and writes with `desired::write_states`, the two
+/// calls a real batch makes.
+fn token_of(input: &desired::Inputs) -> String {
+    let mut parts: Vec<String> = input.devices[0].blueprints.iter().map(|(id, rev)| format!("{id}@{rev}")).collect();
+    parts.sort();
+    parts.join(",")
+}
+
+fn write_of(id: &str, token: &str) -> StateWrite {
+    StateWrite { id: id.to_owned(), token: token.to_owned(), manifest: json!([]), items: json!([]), applied: json!({}), blueprints: json!([]) }
+}
+
+async fn stored_token(pool: &fc_store::PgPool, id: &str) -> String {
+    sqlx::query_scalar("SELECT token FROM device_state WHERE enrollment_id = $1").bind(id).fetch_one(pool).await.unwrap()
+}
+
+/// A blueprint assigned directly to one enrollment, and a way to change it (every change is a new revision).
+async fn assigned_blueprint(pool: &fc_store::PgPool, enrollment: &str, name: &str) -> Blueprint {
+    let mut c = conn(pool).await;
+    let b = bp(name);
+    blueprints::create(&mut c, &b, "me").await.unwrap();
+    blueprints::assign(&mut c, &b.id, "enrollment", &[enrollment.to_owned()], "me").await.unwrap();
+    b
+}
+
+async fn change(pool: &fc_store::PgPool, b: &Blueprint, description: &str) {
+    let mut c = conn(pool).await;
+    let mut changed = b.clone();
+    changed.description = description.to_owned();
+    blueprints::update(&mut c, &changed, None, "you").await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_stale_batch_cannot_overwrite_a_newer_one_even_when_a_long_transaction_freezes_the_snapshot() {
+    let _serial = SERIAL.lock().await;
+    let pool = pool().await;
+    let p = uniq("fz");
+    let ids = enrollments(&pool, &format!("{p}-"), 2).await;
+    let (without_lock, with_lock) = (&ids[0], &ids[1]);
+    let b_free = assigned_blueprint(&pool, without_lock, &uniq("bf")).await;
+    let b_held = assigned_blueprint(&pool, with_lock, &uniq("bh")).await;
+
+    // The long transaction: it has a transaction id and stays open (a pg_dump does exactly this). While it lives,
+    // `pg_snapshot_xmin` of every new snapshot is its id, so every batch is labeled with the same number.
+    let mut frozen = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_current_xact_id()").execute(&mut *frozen).await.unwrap();
+
+    // 1. Without the lock the overlap is lost: A reads, the inputs change, B reads the new inputs and commits, A writes last.
+    {
+        let mut a = pool.begin().await.unwrap();
+        let in_a = desired::inputs(&mut a, std::slice::from_ref(without_lock)).await.unwrap();
+        change(&pool, &b_free, "newer").await;
+        let mut b = pool.begin().await.unwrap();
+        let in_b = desired::inputs(&mut b, std::slice::from_ref(without_lock)).await.unwrap();
+        assert_eq!(in_a.label, in_b.label, "the frozen snapshot labels both batches alike, so the label cannot order them");
+        assert_ne!(token_of(&in_a), token_of(&in_b));
+        desired::write_states(&mut b, &[write_of(without_lock, &token_of(&in_b))], in_b.label).await.unwrap();
+        b.commit().await.unwrap();
+        let written = desired::write_states(&mut a, &[write_of(without_lock, &token_of(&in_a))], in_a.label).await.unwrap();
+        a.commit().await.unwrap();
+        assert_eq!(written.len(), 1, "the label let the stale write through");
+        assert_eq!(stored_token(&pool, without_lock).await, token_of(&in_a), "this is the weakness: the older result won");
+    }
+
+    // 2. With the lock, B cannot read until A has committed, so it reads inputs at least as new as A's result and the
+    //    last write is the newest, whatever the order of the commits.
+    let mut a = pool.begin().await.unwrap();
+    assert_eq!(desired::lock_devices(&mut a, std::slice::from_ref(with_lock)).await.unwrap(), 1);
+    let in_a = desired::inputs(&mut a, std::slice::from_ref(with_lock)).await.unwrap();
+    change(&pool, &b_held, "newer").await;
+    let b_task = {
+        let pool = pool.clone();
+        let id = with_lock.clone();
+        tokio::spawn(async move {
+            let mut b = pool.begin().await.unwrap();
+            desired::lock_devices(&mut b, std::slice::from_ref(&id)).await.unwrap();
+            let in_b = desired::inputs(&mut b, std::slice::from_ref(&id)).await.unwrap();
+            let token = token_of(&in_b);
+            desired::write_states(&mut b, &[write_of(&id, &token)], in_b.label).await.unwrap();
+            b.commit().await.unwrap();
+            (in_b.label, token)
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!b_task.is_finished(), "B waits for A: it may not read the device while A holds it");
+    // Not even an update of the enrollment's row waits: the lock is not a row lock, and a device's request does not wait for a batch.
+    tokio::time::timeout(Duration::from_secs(5), sqlx::query("UPDATE enrollments SET device_name = 'during' WHERE id = $1").bind(with_lock).execute(&pool))
+        .await
+        .expect("an update of the enrollment does not wait for the batch")
+        .unwrap();
+    let stale = token_of(&in_a);
+    desired::write_states(&mut a, &[write_of(with_lock, &stale)], in_a.label).await.unwrap();
+    a.commit().await.unwrap();
+    let (label_b, fresh) = b_task.await.unwrap();
+    assert_eq!(in_a.label, label_b, "same frozen label again");
+    assert_ne!(stale, fresh);
+    assert_eq!(stored_token(&pool, with_lock).await, fresh, "the newest result is what is stored");
+    frozen.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn batches_over_different_devices_do_not_wait_for_each_other_and_a_batch_takes_few_locks() {
+    let _serial = SERIAL.lock().await;
+    let pool = pool().await;
+    let p = uniq("lk");
+    // Two ids in different stripes (found by asking the database the way the lock does).
+    let candidates = enrollments(&pool, &format!("{p}-"), 40).await;
+    let stripe = |id: String| {
+        let pool = pool.clone();
+        async move { sqlx::query_scalar::<_, i64>("SELECT hashtextextended($1, 0) & ($2 - 1)").bind(id).bind(desired::LOCK_STRIPES).fetch_one(&pool).await.unwrap() }
+    };
+    let first = candidates[0].clone();
+    let s0 = stripe(first.clone()).await;
+    let mut other = None;
+    for c in &candidates[1..] {
+        if stripe(c.clone()).await != s0 {
+            other = Some(c.clone());
+            break;
+        }
+    }
+    let other = other.expect("40 ids fall in more than one of 512 stripes");
+
+    let mut a = pool.begin().await.unwrap();
+    desired::lock_devices(&mut a, std::slice::from_ref(&first)).await.unwrap();
+    let pool2 = pool.clone();
+    let done = tokio::time::timeout(Duration::from_secs(5), async move {
+        let mut b = pool2.begin().await.unwrap();
+        desired::lock_devices(&mut b, std::slice::from_ref(&other)).await.unwrap();
+        b.commit().await.unwrap();
+    })
+    .await;
+    assert!(done.is_ok(), "a batch over other devices takes its locks at once");
+    // The same device again in a transaction of its own waits; in the same transaction it does not (the lock is reentrant).
+    assert_eq!(desired::lock_devices(&mut a, std::slice::from_ref(&first)).await.unwrap(), 1);
+    a.commit().await.unwrap();
+
+    // However many devices a batch holds, it takes at most one lock per stripe, in one statement.
+    let many: Vec<String> = (0..5000).map(|i| format!("{p}-many-{i}")).collect();
+    let mut t = pool.begin().await.unwrap();
+    let took = desired::lock_devices(&mut t, &many).await.unwrap();
+    assert!(took as i64 <= desired::LOCK_STRIPES && took > 100, "5,000 devices took {took} locks");
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()").fetch_one(&mut *t).await.unwrap();
+    assert_eq!(held, took as i64);
+    t.commit().await.unwrap();
+    let mut c = conn(&pool).await;
+    assert_eq!(desired::lock_devices(&mut c, &[]).await.unwrap(), 0);
+}

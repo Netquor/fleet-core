@@ -15,8 +15,10 @@
 //!   that would have recorded its progress, which then rolls the batch back. Another instance takes over an expired lease.
 //! - **Idempotent.** A device whose computed state equals what is stored is not written, queued or announced. A command's
 //!   UUID is derived from its content and the job's generation, so a repeated batch queues nothing twice.
-//! - **Two reconciles never undo each other.** Every write carries the oldest running transaction id seen when its inputs
-//!   were read, and is skipped where a state with a later one is stored (see `fc_store::desired::write_states`).
+//! - **Two reconciles never undo each other.** A batch takes an advisory lock on the stripes its devices fall in before it
+//!   reads their inputs and keeps it until it commits, so a batch that overlaps another on a device reads after the other's
+//!   result is committed (see `fc_store::desired::lock_devices`). Ordering by the oldest running transaction id is not
+//!   enough: a long transaction freezes it.
 
 use crate::{App, AppError, Result};
 use base64::engine::general_purpose::STANDARD;
@@ -156,14 +158,17 @@ impl App {
     // The batch
     // -----------------------------------------------------------------------------------------------------------
 
-    /// Computes and writes the desired state of `ids` inside the caller's transaction. Statements: read the inputs (1),
+    /// Computes and writes the desired state of `ids` inside the caller's transaction. Statements: lock the devices (1),
+    /// read the inputs (1),
     /// read blueprints not held yet (0 or 1), store declaration bodies (0 or 1), write states (1), queue commands (1),
-    /// queue wake-ups (1), write events (1): at most seven, whatever the number of ids.
+    /// queue wake-ups (1), write events (1): at most eight, whatever the number of ids.
     pub(crate) async fn reconcile_ids(&self, tx: &mut sqlx::PgConnection, ids: &[String], epoch: i64, retry_failed: bool, cache: &mut BlueprintCache) -> Result<BatchOutcome> {
         let mut out = BatchOutcome { looked_at: ids.len(), ..Default::default() };
         if ids.is_empty() {
             return Ok(out);
         }
+        // Nothing else may read or write these devices' states until this transaction ends: see `store::lock_devices`.
+        store::lock_devices(tx, ids).await?;
         let inputs = store::inputs(tx, ids).await?;
         // Blueprints this batch needs that are not held at their current revision.
         let stale: BTreeSet<String> = inputs.devices.iter().flat_map(|d| d.blueprints.iter()).filter(|(id, rev)| cache.held.get(id).is_none_or(|b| b.revision < *rev)).map(|(id, _)| id.clone()).collect();
@@ -226,7 +231,11 @@ impl App {
         // The commands: each distinct one stored once, one queue row for every device that needs it.
         let mut commands: BTreeMap<String, Command> = BTreeMap::new();
         let mut pairs: Vec<(String, String, bool)> = Vec::new();
-        let (mut n_dm, mut n_install, mut n_remove, mut n_command) = (0, 0, 0, 0);
+        let (mut n_dm, mut n_install, mut n_remove, mut n_command, mut n_app) = (0, 0, 0, 0, 0);
+        // Apps and Books: the licenses these devices' app items want and give back, by serial number.
+        let serials: HashMap<&str, String> = inputs.devices.iter().filter_map(|d| d.facts.serial_number.as_deref().map(|s| (d.facts.id.as_str(), fc_domain::vpp::normalize_serial(s)))).collect();
+        let mut license_wants: Vec<fc_store::vpp::LicenseWant> = Vec::new();
+        let mut license_revokes: Vec<fc_store::vpp::LicenseWant> = Vec::new();
         let dm_uuid = deterministic_uuid(&format!("ddm\0{epoch}"));
         let mut encoded_profiles: HashMap<String, Vec<u8>> = HashMap::new();
         for w in writes.iter().filter(|w| written.contains(&w.id)) {
@@ -271,9 +280,42 @@ impl App {
                 pairs.push((w.id.clone(), c.uuid.clone(), false));
                 n_command += 1;
             }
+            // An app is installed once its license is held, and removed when no item wants it; either way the license follows.
+            for a in &r.plan.app_installs {
+                if !commands.contains_key(&a.uuid) {
+                    commands.insert(a.uuid.clone(), self.make_command(&a.command, &a.uuid, None)?);
+                }
+                pairs.push((w.id.clone(), a.uuid.clone(), false));
+                n_app += 1;
+            }
+            for rm in &r.plan.app_removals {
+                if !commands.contains_key(&rm.uuid) {
+                    let remove = fc_domain::typed::TypedCommand::RemoveApplication { identifier: rm.bundle_id.clone() };
+                    commands.insert(rm.uuid.clone(), self.make_command(&remove, &rm.uuid, None)?);
+                }
+                pairs.push((w.id.clone(), rm.uuid.clone(), false));
+                n_app += 1;
+                if let Some(serial) = serials.get(w.id.as_str()) {
+                    license_revokes.push(fc_store::vpp::LicenseWant { token: rm.token.clone(), adam_id: rm.adam_id.clone(), serial: (*serial).to_owned() });
+                }
+            }
+            if let Some(serial) = serials.get(w.id.as_str()) {
+                for a in &r.computed.apps {
+                    license_wants.push(fc_store::vpp::LicenseWant { token: a.token.clone(), adam_id: a.adam_id.clone(), serial: (*serial).to_owned() });
+                }
+            }
         }
         let cmds: Vec<Command> = commands.into_values().collect();
         let queued = store::enqueue_many(tx, &cmds, &pairs).await?;
+        if !license_wants.is_empty() {
+            fc_store::vpp::request(tx, &license_wants, fc_domain::vpp::Want::Assigned, "reconciler").await?;
+        }
+        if !license_revokes.is_empty() {
+            fc_store::vpp::request(tx, &license_revokes, fc_domain::vpp::Want::Revoked, "reconciler").await?;
+        }
+        if !license_wants.is_empty() || !license_revokes.is_empty() {
+            self.inner.apps_wake.notify_waiters();
+        }
         out.commands = pairs.len();
         out.wakeups = queued.len();
         if !queued.is_empty() {
@@ -310,6 +352,7 @@ impl App {
         m.reconcile_commands_queued("install_profile", n_install);
         m.reconcile_commands_queued("remove_profile", n_remove);
         m.reconcile_commands_queued("command", n_command);
+        m.reconcile_commands_queued("app", n_app);
         Ok(out)
     }
 

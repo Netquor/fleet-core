@@ -1,0 +1,44 @@
+# Local or single-host trial: PostgreSQL 16 and fleetcore. Values come from deploy/.env (see .env.example).
+# Run from this directory: docker compose up -d --build
+
+name: fleetcore
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: fleetcore
+      POSTGRES_USER: fleetcore
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fleetcore -d fleetcore"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    # No published port: only the fleetcore service reaches the database. This also avoids a clash
+    # with a PostgreSQL already listening on the host's port 5432.
+
+  fleetcore:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "9000:9000"
+    environment:
+      DATABASE_URL: postgres://fleetcore:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/fleetcore
+      FLEETCORE_API_KEY: ${FLEETCORE_API_KEY:?set FLEETCORE_API_KEY in deploy/.env}
+      FLEETCORE_MASTER_KEY: ${FLEETCORE_MASTER_KEY:?set FLEETCORE_MASTER_KEY in deploy/.env}
+      FLEETCORE_LISTEN: 0.0.0.0:9000
+      # Turns off real Apple push for a local trial, so no wake-ups are sent to devices.
+      # Remove this line for real use.
+      FLEETCORE_APNS_URL: disabled
+
+volumes:
+  pgdata:

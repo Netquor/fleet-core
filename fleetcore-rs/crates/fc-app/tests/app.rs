@@ -1,0 +1,637 @@
+use async_trait::async_trait;
+use fc_app::ports::{Clock, PushOutcome, Pusher, Sealer, SealError, PushCertSource};
+use fc_app::{App, AppError, CheckInReply, Config, StoredPushCertSource};
+use fc_domain::{CheckIn, Command, CommandReport, EnrollmentId, EventKind, Identity, PushInfo, ReportStatus, TokenUpdate};
+use fc_store::PgPool;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use time::OffsetDateTime;
+
+/// Every test that writes wake-ups or runs a push round holds this: `claim_pushes` takes any due row in the
+/// database, so rounds of different tests would otherwise push (and settle) each other's rows.
+static PUSH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Default)]
+struct FakePusher {
+    calls: Mutex<Vec<EnrollmentId>>,
+    script: Mutex<HashMap<String, VecDeque<PushOutcome>>>,
+}
+
+impl FakePusher {
+    fn script(&self, id: &EnrollmentId, outcomes: Vec<PushOutcome>) {
+        self.script.lock().unwrap().insert(id.0.clone(), outcomes.into());
+    }
+    fn calls(&self) -> Vec<EnrollmentId> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Pusher for FakePusher {
+    async fn push(&self, targets: &[(EnrollmentId, PushInfo)]) -> Vec<PushOutcome> {
+        let mut script = self.script.lock().unwrap();
+        let mut calls = self.calls.lock().unwrap();
+        targets
+            .iter()
+            .map(|(id, _)| {
+                calls.push(id.clone());
+                script.get_mut(&id.0).and_then(|q| q.pop_front()).unwrap_or(PushOutcome::Sent)
+            })
+            .collect()
+    }
+}
+
+struct FakeClock(Mutex<OffsetDateTime>);
+
+impl FakeClock {
+    fn set(&self, t: OffsetDateTime) {
+        *self.0.lock().unwrap() = t;
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> OffsetDateTime {
+        *self.0.lock().unwrap()
+    }
+}
+
+struct PlainSealer;
+
+impl Sealer for PlainSealer {
+    fn seal(&self, plain: &[u8]) -> Vec<u8> {
+        [b"sealed:".as_slice(), plain].concat()
+    }
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+        sealed.strip_prefix(b"sealed:").map(<[u8]>::to_vec).ok_or(SealError)
+    }
+}
+
+async fn pool() -> PgPool {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(30).connect(&url).await.unwrap();
+    fc_store::migrate(&pool).await.unwrap();
+    pool
+}
+
+struct Rig {
+    app: App,
+    pool: PgPool,
+    pusher: Arc<FakePusher>,
+    clock: Arc<FakeClock>,
+}
+
+async fn rig_with(f: impl FnOnce(&mut Config)) -> Rig {
+    let pool = pool().await;
+    let mut cfg = Config::default();
+    f(&mut cfg);
+    let pusher = Arc::new(FakePusher::default());
+    let clock = Arc::new(FakeClock(Mutex::new(OffsetDateTime::now_utc())));
+    let app = App::new(pool.clone(), pusher.clone(), clock.clone(), Arc::new(PlainSealer), cfg);
+    Rig { app, pool, pusher, clock }
+}
+
+async fn rig() -> Rig {
+    rig_with(|_| {}).await
+}
+
+fn uniq(tag: &str) -> String {
+    format!("{tag}-{}", uuid::Uuid::new_v4().simple())
+}
+
+fn eid(s: &str) -> EnrollmentId {
+    EnrollmentId(s.into())
+}
+
+fn dev(udid: &str) -> Identity {
+    Identity { udid: Some(udid.into()), ..Default::default() }
+}
+
+fn user(udid: &str, u: &str) -> Identity {
+    Identity { udid: Some(udid.into()), user_id: Some(u.into()), ..Default::default() }
+}
+
+fn cert(n: u8) -> [u8; 32] {
+    [n; 32]
+}
+
+/// A certificate hash no other test uses.
+fn fresh_cert() -> [u8; 32] {
+    *uuid::Uuid::new_v4().as_bytes().repeat(2).first_chunk::<32>().unwrap()
+}
+
+fn auth_msg() -> CheckIn {
+    CheckIn::Authenticate { topic: "com.apple.mgmt.test".into(), serial_number: Some("C02".into()), model: Some("Mac".into()), os_version: None, device_name: None }
+}
+
+fn token_msg(token: &[u8], unlock: Option<&[u8]>) -> CheckIn {
+    CheckIn::TokenUpdate(TokenUpdate {
+        topic: "com.apple.mgmt.test".into(),
+        token: token.to_vec(),
+        push_magic: "MAGIC".into(),
+        unlock_token: unlock.map(<[u8]>::to_vec),
+        ..Default::default()
+    })
+}
+
+fn cmd(uuid: &str) -> Command {
+    Command { uuid: uuid.into(), request_type: "DeviceInformation".into(), payload: format!("plist-{uuid}").into_bytes() }
+}
+
+fn report(status: ReportStatus, uuid: Option<&str>) -> CommandReport {
+    CommandReport { status, command_uuid: uuid.map(String::from), raw: format!("report-{status:?}-{}", uuid.unwrap_or("")).into_bytes() }
+}
+
+/// Enrolls a device completely and returns its certificate.
+async fn enroll(r: &Rig, udid: &str) -> [u8; 32] {
+    let c = fresh_cert();
+    r.app.check_in(&dev(udid), auth_msg(), b"auth", &c).await.unwrap();
+    r.app.check_in(&dev(udid), token_msg(b"tok", None), b"tu", &c).await.unwrap();
+    c
+}
+
+async fn events_of(pool: &PgPool, id: &str) -> Vec<(String, serde_json::Value, Option<Vec<u8>>)> {
+    sqlx::query_as("SELECT kind, payload, raw FROM events WHERE enrollment_id = $1 ORDER BY seq").bind(id).fetch_all(pool).await.unwrap()
+}
+
+async fn count(pool: &PgPool, sql: &str, id: &str) -> i64 {
+    sqlx::query_scalar(sql).bind(id).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_life_of_a_device() {
+    let r = rig().await;
+    let _g = PUSH_LOCK.lock().await;
+    let d = uniq("life");
+    let id = eid(&d);
+    let c = fresh_cert();
+
+    assert_eq!(r.app.check_in(&dev(&d), auth_msg(), b"auth", &c).await.unwrap(), CheckInReply::Empty);
+    let e = r.app.get_enrollment(&id).await.unwrap();
+    assert!(!e.enabled);
+    assert_eq!(e.serial_number.as_deref(), Some("C02"));
+
+    r.app.check_in(&dev(&d), token_msg(b"tok1", Some(b"unlock")), b"tu1", &c).await.unwrap();
+    let e = r.app.get_enrollment(&id).await.unwrap();
+    assert!(e.enabled);
+    assert_eq!(e.token_update_tally, 1);
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT unlock_token FROM enrollments WHERE id = $1").bind(&d).fetch_one(&r.pool).await.unwrap();
+    assert_eq!(sealed, b"sealed:unlock");
+    r.app.check_in(&dev(&d), token_msg(b"tok2", None), b"tu2", &c).await.unwrap();
+
+    let out = r.app.enqueue(cmd(&uniq("c1")), &[id.clone(), eid("nobody-xyz")], true, None).await.unwrap();
+    assert_eq!((out.queued, out.unknown.clone()), (1, vec![eid("nobody-xyz")]));
+    // Two commands, in order.
+    let c1 = uniq("a");
+    let c2 = uniq("b");
+    r.app.enqueue(cmd(&c1), &[id.clone()], true, None).await.unwrap();
+    r.app.enqueue(cmd(&c2), &[id.clone()], true, None).await.unwrap();
+    // Drain the first one queued above so the test reads simply.
+    let first = r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap().unwrap();
+    r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, Some(&first.uuid)), &c).await.unwrap();
+
+    let got = r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap().unwrap();
+    assert_eq!(got.uuid, c1);
+    assert_eq!(got.payload, format!("plist-{c1}").into_bytes());
+    let got = r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, Some(&c1)), &c).await.unwrap().unwrap();
+    assert_eq!(got.uuid, c2);
+    // NotNow: not handed straight back.
+    assert!(r.app.command_report(&dev(&d), report(ReportStatus::NotNow, Some(&c2)), &c).await.unwrap().is_none());
+    let state: String = sqlx::query_scalar("SELECT state FROM command_queue WHERE enrollment_id = $1 AND command_uuid = $2").bind(&d).bind(&c2).fetch_one(&r.pool).await.unwrap();
+    assert_eq!(state, "not_now");
+    // It comes back on the next Idle (throttled idle event: none this time).
+    let got = r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap().unwrap();
+    assert_eq!(got.uuid, c2);
+    assert!(r.app.command_report(&dev(&d), report(ReportStatus::Error, Some(&c2)), &c).await.unwrap().is_none());
+    // A repeated report changes nothing and writes no event.
+    assert!(r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, Some(&c2)), &c).await.unwrap().is_none());
+    assert!(r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, Some("never-queued")), &c).await.unwrap().is_none());
+    let q = r.app.list_queue(&id, 10, None, true).await.unwrap();
+    assert_eq!(q[0].command_uuid, c2);
+    assert_eq!(q[0].state, fc_domain::QueueState::Error);
+    assert_eq!(q[0].result.as_deref(), Some(&b"report-Error-"[..].iter().chain(c2.as_bytes()).copied().collect::<Vec<u8>>()[..]));
+
+    r.app.check_in(&dev(&d), CheckIn::CheckOut, b"co", &c).await.unwrap();
+    assert!(!r.app.get_enrollment(&id).await.unwrap().enabled);
+    let list = r.app.list_enrollments(10, Some(&id), false, true).await.unwrap();
+    assert!(list.iter().all(|e| e.id > id));
+    assert!(matches!(r.app.get_enrollment(&eid("nobody-xyz")).await, Err(AppError::NotFound(_))));
+
+    let evs = events_of(&r.pool, &d).await;
+    let kinds: Vec<&str> = evs.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["authenticate", "token_update", "token_update", "idle", "command_result", "command_result", "command_result", "command_result", "checkout"]
+    );
+    use serde_json::json;
+    assert_eq!(evs[0].2.as_deref(), Some(&b"auth"[..]));
+    assert_eq!(evs[1].1, json!({ "first": true }));
+    assert_eq!(evs[1].2, None, "a TokenUpdate with an unlock token carries no raw plist");
+    assert_eq!(evs[2].1, json!({ "first": false }));
+    assert_eq!(evs[2].2.as_deref(), Some(&b"tu2"[..]));
+    assert_eq!(evs[3].2.as_deref(), Some(&b"report-Idle-"[..]));
+    assert_eq!(evs[5].1, json!({ "command_uuid": c1, "status": "Acknowledged", "request_type": "DeviceInformation" }));
+    assert_eq!(evs[6].1["status"], "NotNow");
+    assert_eq!(evs[7].1["status"], "Error");
+    assert_eq!(evs[7].2.as_deref(), q[0].result.as_deref());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn certificate_rules() {
+    let r = rig().await;
+    let (a, b) = (uniq("ca"), uniq("cb"));
+    let ca = enroll(&r, &a).await;
+
+    // A different certificate is refused everywhere.
+    let other = fresh_cert();
+    for res in [
+        r.app.check_in(&dev(&a), token_msg(b"x", None), b"", &other).await.map(|_| ()),
+        r.app.command_report(&dev(&a), report(ReportStatus::Idle, None), &other).await.map(|_| ()),
+    ] {
+        assert!(matches!(res, Err(AppError::Unauthorized(_))), "{res:?}");
+    }
+    // A user channel is accepted with its device's certificate; that is one more enrollment, not another certificate.
+    let ue = r.app.check_in(&user(&a, "U1"), token_msg(b"ut", None), b"", &ca).await;
+    assert_eq!(ue.unwrap(), CheckInReply::Empty);
+    assert!(r.app.command_report(&user(&a, "U1"), report(ReportStatus::Idle, None), &ca).await.is_ok());
+    assert!(r.app.get_enrollment(&eid(&format!("{a}:U1"))).await.unwrap().enabled);
+    // Someone who never authenticated has no certificate on record.
+    let r2 = r.app.command_report(&dev(&uniq("ghost")), report(ReportStatus::Idle, None), &ca).await;
+    assert!(matches!(r2, Err(AppError::Unauthorized(_))));
+
+    // Another device may not use a certificate that is on record, and is not created by trying.
+    let res = r.app.check_in(&dev(&b), auth_msg(), b"", &ca).await;
+    assert!(matches!(res, Err(AppError::Unauthorized(_))), "{res:?}");
+    assert!(matches!(r.app.get_enrollment(&eid(&b)).await, Err(AppError::NotFound(_))));
+    let res = r.app.authorize(&fc_domain::Resolved { id: eid(&b), kind: fc_domain::EnrollmentKind::Device, parent: None }, &ca, true).await;
+    assert!(matches!(res, Err(AppError::Unauthorized(_))));
+
+    // Re-Authenticate with the same certificate, then with a new one: both work afterwards.
+    r.app.check_in(&dev(&a), auth_msg(), b"", &ca).await.unwrap();
+    let new = fresh_cert();
+    r.app.check_in(&dev(&a), auth_msg(), b"", &new).await.unwrap();
+    r.app.check_in(&dev(&a), token_msg(b"t", None), b"", &new).await.unwrap();
+    r.app.check_in(&dev(&a), token_msg(b"t", None), b"", &ca).await.unwrap();
+    // The authenticate-time check also works as a standalone call once the enrollment exists.
+    let who = fc_domain::Resolved { id: eid(&a), kind: fc_domain::EnrollmentKind::Device, parent: None };
+    r.app.authorize(&who, &new, true).await.unwrap();
+    r.app.authorize(&who, &new, false).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enqueue_is_idempotent_and_reports_unknown_ids() {
+    let r = rig().await;
+    let _g = PUSH_LOCK.lock().await;
+    sqlx::query("DELETE FROM push_queue").execute(&r.pool).await.unwrap();
+    let d = uniq("idem");
+    let c = enroll(&r, &d).await;
+    let key = uniq("key");
+    let ids = [eid(&d), eid("nobody-1")];
+    let first = r.app.enqueue(cmd(&uniq("x")), &ids, false, Some(&key)).await.unwrap();
+    assert_eq!((first.queued, first.unknown.clone()), (1, vec![eid("nobody-1")]));
+    // The retry names a different command uuid, as a client generating uuids would; nothing happens.
+    let again = r.app.enqueue(cmd(&uniq("y")), &ids, false, Some(&key)).await.unwrap();
+    assert_eq!(again, first);
+    assert_eq!(count(&r.pool, "SELECT count(*) FROM command_queue WHERE enrollment_id = $1", &d).await, 1);
+    // Only the known enrollment got a wake-up.
+    assert_eq!(count(&r.pool, "SELECT count(*) FROM push_queue WHERE enrollment_id = $1", &d).await, 1);
+    assert_eq!(count(&r.pool, "SELECT count(*) FROM push_queue WHERE enrollment_id = $1", "nobody-1").await, 0);
+    // A new key queues again; no_push adds no wake-up.
+    sqlx::query("DELETE FROM push_queue WHERE enrollment_id = $1").bind(&d).execute(&r.pool).await.unwrap();
+    let second = r.app.enqueue(cmd(&uniq("z")), &ids, true, Some(&uniq("key2"))).await.unwrap();
+    assert_eq!(second.queued, 1);
+    assert_eq!(count(&r.pool, "SELECT count(*) FROM push_queue WHERE enrollment_id = $1", &d).await, 0);
+    // Concurrent calls with one key: one effect.
+    let key = uniq("race");
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let (app, ids, key) = (r.app.clone(), ids.clone(), key.clone());
+        tasks.push(tokio::spawn(async move { app.enqueue(cmd(&uuid::Uuid::new_v4().to_string()), &ids, true, Some(&key)).await.unwrap() }));
+    }
+    let mut outs = Vec::new();
+    for t in tasks {
+        outs.push(t.await.unwrap());
+    }
+    assert!(outs.iter().all(|o| *o == outs[0]));
+    assert_eq!(count(&r.pool, "SELECT count(*) FROM command_queue WHERE enrollment_id = $1", &d).await, 3);
+    assert!(matches!(r.app.enqueue(Command { uuid: String::new(), ..cmd("a") }, &ids, true, None).await, Err(AppError::Invalid(_))));
+    // push(): the enrolled device is accepted, the unknown id is not.
+    let p = r.app.push(&[eid(&d), eid("nobody-2")]).await.unwrap();
+    assert_eq!((p.accepted, p.unknown), (1, vec![eid("nobody-2")]));
+    sqlx::query("DELETE FROM push_queue WHERE enrollment_id = $1").bind(&d).execute(&r.pool).await.unwrap();
+    let _ = c;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_outcomes_are_settled() {
+    let r = rig_with(|c| c.push_lease = Duration::from_millis(400)).await;
+    let _g = PUSH_LOCK.lock().await;
+    sqlx::query("DELETE FROM push_queue").execute(&r.pool).await.unwrap();
+    let (ok, bad, flaky, bare) = (uniq("ok"), uniq("bad"), uniq("flaky"), uniq("bare"));
+    for d in [&ok, &bad, &flaky] {
+        enroll(&r, d).await;
+    }
+    r.app.check_in(&dev(&bare), auth_msg(), b"", &fresh_cert()).await.unwrap();
+    r.pusher.script(&eid(&bad), vec![PushOutcome::TokenInvalid]);
+    r.pusher.script(&eid(&flaky), vec![PushOutcome::Failed("503".into())]);
+    // `bare` has no token: push() leaves it out, and a wake-up queued by hand is completed without a push.
+    let ids = [eid(&ok), eid(&bad), eid(&flaky), eid(&bare)];
+    let acc = r.app.push(&ids).await.unwrap();
+    assert_eq!((acc.accepted, acc.unknown), (3, vec![eid(&bare)]));
+    fc_store::push::enqueue_push(&mut *r.pool.acquire().await.unwrap(), &[eid(&bare)], OffsetDateTime::now_utc()).await.unwrap();
+
+    let round = r.app.push_round().await.unwrap();
+    assert_eq!((round.claimed, round.sent, round.invalid, round.retrying, round.dropped), (4, 1, 1, 1, 1));
+    let queued = |id: String| {
+        let pool = r.pool.clone();
+        async move { count(&pool, "SELECT count(*) FROM push_queue WHERE enrollment_id = $1", &id).await }
+    };
+    assert_eq!(queued(ok.clone()).await, 0);
+    assert_eq!(queued(bad.clone()).await, 0);
+    assert_eq!(queued(bare.clone()).await, 0);
+    assert_eq!(queued(flaky.clone()).await, 1, "failed pushes stay for the lease");
+    assert!(r.app.get_enrollment(&eid(&bad)).await.unwrap().push_invalid);
+    assert!(!r.app.get_enrollment(&eid(&ok)).await.unwrap().push_invalid);
+    // Not due again until the lease ends.
+    assert_eq!(r.app.push_round().await.unwrap().claimed, 0);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let round = r.app.push_round().await.unwrap();
+    assert_eq!((round.claimed, round.sent), (1, 1));
+    assert_eq!(queued(flaky.clone()).await, 0);
+    assert_eq!(r.pusher.calls().iter().filter(|c| c.0 == flaky).count(), 2);
+    // push() skips the invalid token.
+    assert_eq!(r.app.push(&[eid(&bad)]).await.unwrap().accepted, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_keeps_failing_is_dropped() {
+    let r = rig_with(|c| {
+        c.push_lease = Duration::from_millis(200);
+        c.push_max_attempts = 2;
+    })
+    .await;
+    let _g = PUSH_LOCK.lock().await;
+    sqlx::query("DELETE FROM push_queue").execute(&r.pool).await.unwrap();
+    let d = uniq("doomed");
+    enroll(&r, &d).await;
+    r.pusher.script(&eid(&d), vec![PushOutcome::Failed("a".into()), PushOutcome::Failed("b".into()), PushOutcome::Failed("c".into())]);
+    r.app.push(&[eid(&d)]).await.unwrap();
+    assert_eq!(r.app.push_round().await.unwrap().retrying, 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(r.app.push_round().await.unwrap().dropped, 1);
+    assert_eq!(count(&r.pool, "SELECT count(*) FROM push_queue WHERE enrollment_id = $1", &d).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_workers_never_push_the_same_enrollment_twice() {
+    let r = rig_with(|c| c.push_batch = 40).await;
+    let _g = PUSH_LOCK.lock().await;
+    sqlx::query("DELETE FROM push_queue").execute(&r.pool).await.unwrap();
+    let prefix = uniq("many");
+    let ids: Vec<EnrollmentId> = (0..200).map(|i| eid(&format!("{prefix}-{i:03}"))).collect();
+    let mut tasks = Vec::new();
+    for chunk in ids.chunks(20) {
+        let (app, chunk) = (r.app.clone(), chunk.to_vec());
+        tasks.push(tokio::spawn(async move {
+            for id in &chunk {
+                let c = fresh_cert();
+                app.check_in(&dev(id.as_str()), auth_msg(), b"", &c).await.unwrap();
+                app.check_in(&dev(id.as_str()), token_msg(b"t", None), b"", &c).await.unwrap();
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(r.app.push(&ids).await.unwrap().accepted, 200);
+    // A second instance sharing the pool and the pusher.
+    let other = App::new(r.pool.clone(), r.pusher.clone(), r.clock.clone(), Arc::new(PlainSealer), Config { push_batch: 40, ..Config::default() });
+    let drain = |app: App| async move {
+        let mut total = 0;
+        loop {
+            let n = app.push_round().await.unwrap().claimed;
+            if n == 0 {
+                return total;
+            }
+            total += n;
+        }
+    };
+    let (x, y) = tokio::join!(tokio::spawn(drain(r.app.clone())), tokio::spawn(drain(other)));
+    assert_eq!(x.unwrap() + y.unwrap(), 200);
+    let mut calls: Vec<String> = r.pusher.calls().into_iter().map(|c| c.0).collect();
+    calls.sort();
+    let n = calls.len();
+    calls.dedup();
+    assert_eq!((n, calls.len()), (200, 200));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_events_are_throttled() {
+    let r = rig_with(|c| c.idle_event_interval = Duration::from_millis(500)).await;
+    let d = uniq("idle");
+    let c = enroll(&r, &d).await;
+    let idles = || events_of(&r.pool, &d);
+    for _ in 0..5 {
+        r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap();
+    }
+    assert_eq!(idles().await.iter().filter(|e| e.0 == "idle").count(), 1);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap();
+    assert_eq!(idles().await.iter().filter(|e| e.0 == "idle").count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn last_seen_is_flushed_in_batches() {
+    let r = rig().await;
+    let (d1, d2) = (uniq("seen"), uniq("seen"));
+    let (c1, c2) = (enroll(&r, &d1).await, enroll(&r, &d2).await);
+    let later = OffsetDateTime::now_utc() + time::Duration::hours(1);
+    r.clock.set(later);
+    r.app.command_report(&dev(&d1), report(ReportStatus::Idle, None), &c1).await.unwrap();
+    r.app.check_in(&dev(&d2), CheckIn::GetBootstrapToken, b"", &c2).await.unwrap();
+    let seen = |d: String| {
+        let pool = r.pool.clone();
+        async move { sqlx::query_scalar::<_, OffsetDateTime>("SELECT last_seen_at FROM enrollments WHERE id = $1").bind(d).fetch_one(&pool).await.unwrap() }
+    };
+    assert!(seen(d1.clone()).await < later - time::Duration::minutes(30), "nothing is written per request");
+    assert!(r.app.flush_last_seen().await.unwrap() >= 2);
+    assert!((seen(d1.clone()).await - later).abs() < time::Duration::seconds(1));
+    assert!((seen(d2.clone()).await - later).abs() < time::Duration::seconds(1));
+    assert_eq!(r.app.flush_last_seen().await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_workers_flush_on_shutdown() {
+    let r = rig_with(|c| {
+        c.last_seen_interval = Duration::from_secs(3600);
+        c.push_poll_interval = Duration::from_millis(50);
+        c.holder_id = uniq("holder");
+    })
+    .await;
+    let _g = PUSH_LOCK.lock().await;
+    sqlx::query("DELETE FROM push_queue").execute(&r.pool).await.unwrap();
+    let d = uniq("bg");
+    let c = enroll(&r, &d).await;
+    let bg = r.app.spawn_background();
+    // The push worker drains a wake-up on its own.
+    r.app.push(&[eid(&d)]).await.unwrap();
+    let mut waited = 0;
+    while count(&r.pool, "SELECT count(*) FROM push_queue WHERE enrollment_id = $1", &d).await > 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waited += 1;
+        assert!(waited < 100, "push worker did not run");
+    }
+    assert_eq!(r.pusher.calls().iter().filter(|c| c.0 == d).count(), 1);
+    let later = OffsetDateTime::now_utc() + time::Duration::hours(2);
+    r.clock.set(later);
+    r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap();
+    bg.shutdown().await;
+    let seen: OffsetDateTime = sqlx::query_scalar("SELECT last_seen_at FROM enrollments WHERE id = $1").bind(&d).fetch_one(&r.pool).await.unwrap();
+    assert!((seen - later).abs() < time::Duration::seconds(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn housekeeping_runs_under_a_lease() {
+    let (a, b) = (rig_with(|c| c.holder_id = uniq("a")).await, rig_with(|c| c.holder_id = uniq("b")).await);
+    sqlx::query("DELETE FROM leases WHERE name = 'housekeeping'").execute(&a.pool).await.unwrap();
+    // An old day partition that retention should drop.
+    let old = OffsetDateTime::now_utc() - time::Duration::days(20);
+    let made = fc_store::events::ensure_partitions(&mut *a.pool.acquire().await.unwrap(), old, 0).await.unwrap();
+    let rep = a.app.housekeeping_round().await.unwrap().expect("lease is free");
+    for name in &made {
+        assert!(rep.partitions_dropped.contains(name), "{name} should be dropped: {rep:?}");
+    }
+    assert!(b.app.housekeeping_round().await.unwrap().is_none(), "another holder has the lease");
+    assert!(a.app.housekeeping_round().await.unwrap().is_some(), "the holder renews");
+    sqlx::query("DELETE FROM leases WHERE name = 'housekeeping'").execute(&a.pool).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_an_enrollment_removes_it_and_its_certificates() {
+    let r = rig().await;
+    let d = uniq("forget");
+    let c = enroll(&r, &d).await;
+    r.app.check_in(&user(&d, "U"), token_msg(b"u", None), b"", &c).await.unwrap();
+    r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap(); // warms the cache
+    r.app.forget_enrollment(&eid(&d)).await.unwrap();
+    assert!(matches!(r.app.get_enrollment(&eid(&d)).await, Err(AppError::NotFound(_))));
+    assert!(matches!(r.app.get_enrollment(&eid(&format!("{d}:U"))).await, Err(AppError::NotFound(_))));
+    assert_eq!(count(&r.pool, "SELECT count(*) FROM cert_auth WHERE enrollment_id = $1", &d).await, 0);
+    let res = r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await;
+    assert!(matches!(res, Err(AppError::Unauthorized(_))), "{res:?}");
+    assert!(matches!(r.app.forget_enrollment(&eid(&d)).await, Err(AppError::NotFound(_))));
+    // The certificate is free again.
+    r.app.check_in(&dev(&uniq("again")), auth_msg(), b"", &c).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_auth_cache_expires() {
+    let r = rig_with(|c| c.auth_cache_ttl = Duration::from_millis(200)).await;
+    let d = uniq("ttl");
+    let c = enroll(&r, &d).await;
+    // Another instance forgets the enrollment behind this one's back.
+    let other = App::new(r.pool.clone(), r.pusher.clone(), r.clock.clone(), Arc::new(PlainSealer), Config::default());
+    r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap();
+    other.forget_enrollment(&eid(&d)).await.unwrap();
+    assert!(r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.is_ok(), "still cached");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(matches!(r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await, Err(AppError::Unauthorized(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_tokens_are_sealed_at_rest() {
+    let r = rig().await;
+    let d = uniq("bs");
+    let c = enroll(&r, &d).await;
+    assert_eq!(r.app.check_in(&dev(&d), CheckIn::GetBootstrapToken, b"", &c).await.unwrap(), CheckInReply::Empty);
+    r.app.check_in(&dev(&d), CheckIn::SetBootstrapToken { token: b"secret".to_vec() }, b"plist-with-secret", &c).await.unwrap();
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT bootstrap_token FROM enrollments WHERE id = $1").bind(&d).fetch_one(&r.pool).await.unwrap();
+    assert_eq!(stored, b"sealed:secret");
+    assert_eq!(r.app.check_in(&dev(&d), CheckIn::GetBootstrapToken, b"", &c).await.unwrap(), CheckInReply::BootstrapToken(b"secret".to_vec()));
+    let evs = events_of(&r.pool, &d).await;
+    let ev = evs.iter().find(|e| e.0 == "bootstrap_token").unwrap();
+    assert_eq!(ev.2, None);
+    for m in [CheckIn::DeclarativeManagement { endpoint: "tokens".into(), data: vec![] }, CheckIn::GetToken { service_type: "x".into(), parameters: vec![] }, CheckIn::UserAuthenticate { digest_response: None }] {
+        assert_eq!(r.app.check_in(&dev(&d), m, b"", &c).await.unwrap(), CheckInReply::NotImplemented);
+    }
+    // The enrollment must be authenticated even for those.
+    let res = r.app.check_in(&dev(&d), CheckIn::UserAuthenticate { digest_response: None }, b"", &fresh_cert()).await;
+    assert!(matches!(res, Err(AppError::Unauthorized(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_push_certificate_is_sealed_and_readable_through_the_source() {
+    let r = rig().await;
+    let topic = uniq("com.apple.mgmt");
+    let not_after = OffsetDateTime::now_utc() + time::Duration::days(300);
+    r.app.put_push_cert(&topic, "CERT-PEM", "KEY-PEM", not_after).await.unwrap();
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT key_sealed FROM push_certs WHERE topic = $1").bind(&topic).fetch_one(&r.pool).await.unwrap();
+    assert_eq!(stored, b"sealed:KEY-PEM");
+    assert!(!String::from_utf8_lossy(&stored).eq("KEY-PEM"));
+    let info = r.app.get_push_cert(Some(&topic)).await.unwrap();
+    assert_eq!((info.cert_pem.as_str(), info.topic.as_str()), ("CERT-PEM", topic.as_str()));
+    let source = StoredPushCertSource::new(r.pool.clone(), Arc::new(PlainSealer));
+    let id = source.identity(&topic).await.unwrap();
+    assert_eq!((id.cert_pem.as_str(), id.key_pem.as_str()), ("CERT-PEM", "KEY-PEM"));
+    assert!(source.identity("no.such.topic").await.is_none());
+    r.app.delete_push_cert(&topic).await.unwrap();
+    assert!(matches!(r.app.delete_push_cert(&topic).await, Err(AppError::NotFound(_))));
+    assert!(matches!(r.app.get_push_cert(Some(&topic)).await, Err(AppError::NotFound(_))));
+    assert!(source.identity(&topic).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn events_can_be_read_back_in_order() {
+    let r = rig().await;
+    let d = uniq("feed");
+    enroll(&r, &d).await;
+    let shard = fc_domain::event::shard_of(&eid(&d));
+    // The reader only sees transactions older than every running one, so wait for it to catch up.
+    let mut mine = Vec::new();
+    for _ in 0..50 {
+        let mut after = None;
+        mine.clear();
+        loop {
+            let page = r.app.read_events(shard, after, 500, &[EventKind::Authenticate, EventKind::TokenUpdate]).await.unwrap();
+            let Some(last) = page.last() else { break };
+            after = Some((last.txid, last.seq));
+            mine.extend(page.into_iter().filter(|e| e.enrollment_id.0 == d));
+        }
+        if mine.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(mine.iter().map(|e| e.kind).collect::<Vec<_>>(), [EventKind::Authenticate, EventKind::TokenUpdate]);
+    assert!(matches!(r.app.read_events(64, None, 10, &[]).await, Err(AppError::Invalid(_))));
+    let s = r.app.queue_summary(Some(Duration::from_secs(3600)), 5).await.unwrap();
+    assert!(s.stale_ids.len() <= 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_database_is_unavailable() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+        .unwrap();
+    let app = App::new(pool, Arc::new(FakePusher::default()), Arc::new(FakeClock(Mutex::new(OffsetDateTime::now_utc()))), Arc::new(PlainSealer), Config::default());
+    let c = cert(9);
+    let a = app.check_in(&dev("x"), auth_msg(), b"", &c).await;
+    assert!(matches!(a, Err(AppError::Unavailable(_))), "{a:?}");
+    let b = app.command_report(&dev("x"), report(ReportStatus::Idle, None), &c).await;
+    assert!(matches!(b, Err(AppError::Unavailable(_))), "{b:?}");
+    let e = app.enqueue(cmd("q"), &[eid("x")], false, None).await;
+    assert!(matches!(e, Err(AppError::Unavailable(_))), "{e:?}");
+    assert!(matches!(app.get_enrollment(&eid("x")).await, Err(AppError::Unavailable(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_without_a_command_is_invalid() {
+    let r = rig().await;
+    let d = uniq("inv");
+    let c = enroll(&r, &d).await;
+    let res = r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, None), &c).await;
+    assert!(matches!(res, Err(AppError::Invalid(_))));
+    let res = r.app.check_in(&Identity::default(), CheckIn::CheckOut, b"", &c).await;
+    assert!(matches!(res, Err(AppError::Invalid(_))));
+}

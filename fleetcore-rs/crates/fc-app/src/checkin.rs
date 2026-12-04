@@ -1,0 +1,120 @@
+use crate::app::{lock_cert, reuse_refused};
+use crate::rules::{self, CertDecision};
+use crate::{App, AppError, Result};
+use fc_domain::{CheckIn, EnrollmentId, Event, EventKind, Identity, Resolved};
+use fc_store::enrollments::{self, AuthenticateInfo, TokenInfo};
+use fc_store::{cert_auth, events};
+
+/// What the device is told in answer to a check-in message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckInReply {
+    /// An empty 200.
+    Empty,
+    /// The bootstrap token, opened. (No escrowed token is `Empty`, as in NanoMDM.)
+    BootstrapToken(Vec<u8>),
+    /// DeclarativeManagement, GetToken and UserAuthenticate arrive in a later milestone; the edge answers 501.
+    NotImplemented,
+}
+
+fn event(kind: EventKind, id: &EnrollmentId, payload: serde_json::Value, raw: Option<&[u8]>) -> Event {
+    Event { kind, enrollment_id: id.clone(), payload, raw: raw.map(<[u8]>::to_vec) }
+}
+
+impl App {
+    /// One check-in message, authorized and applied in one transaction together with its event.
+    ///
+    /// Events carry the device's plist whole (`raw`), except when it holds a secret that is stored sealed
+    /// (TokenUpdate with an UnlockToken, SetBootstrapToken): those carry none, so a secret never sits unsealed in
+    /// the event log.
+    pub async fn check_in(&self, identity: &Identity, msg: CheckIn, raw: &[u8], cert_sha256: &[u8; 32]) -> Result<CheckInReply> {
+        let who = identity.resolve()?;
+        if let CheckIn::Authenticate { topic, serial_number, model, os_version, device_name } = &msg {
+            let info = AuthenticateInfo {
+                topic,
+                serial_number: serial_number.as_deref(),
+                model: model.as_deref(),
+                os_version: os_version.as_deref(),
+                device_name: device_name.as_deref(),
+            };
+            self.authenticate(&who, &info, raw, cert_sha256).await?;
+            return Ok(CheckInReply::Empty);
+        }
+        self.authorize_known(who.parent.as_ref().unwrap_or(&who.id), cert_sha256).await?;
+        self.touch(&who.id);
+        let id = &who.id;
+        match msg {
+            CheckIn::Authenticate { .. } => unreachable!("handled above"),
+            CheckIn::TokenUpdate(t) => {
+                let sealed = t.unlock_token.as_deref().map(|u| self.inner.sealer.seal(u));
+                let info = TokenInfo { topic: &t.topic, token: &t.token, push_magic: &t.push_magic, unlock_token: sealed.as_deref() };
+                let mut tx = self.inner.pool.begin().await?;
+                let tally = enrollments::token_update(&mut tx, &who, &info).await?;
+                let raw = if t.unlock_token.is_some() { None } else { Some(raw) };
+                events::append(&mut tx, &event(EventKind::TokenUpdate, id, serde_json::json!({ "first": tally == 1 }), raw)).await?;
+                tx.commit().await?;
+                Ok(CheckInReply::Empty)
+            }
+            CheckIn::CheckOut => {
+                let mut tx = self.inner.pool.begin().await?;
+                if enrollments::checkout(&mut tx, id).await? {
+                    events::append(&mut tx, &event(EventKind::Checkout, id, serde_json::json!({}), Some(raw))).await?;
+                }
+                tx.commit().await?;
+                Ok(CheckInReply::Empty)
+            }
+            CheckIn::SetBootstrapToken { token } => {
+                let sealed = self.inner.sealer.seal(&token);
+                let mut tx = self.inner.pool.begin().await?;
+                if !enrollments::set_bootstrap_token(&mut tx, id, &sealed).await? {
+                    return Err(AppError::NotFound(format!("enrollment {id}")));
+                }
+                events::append(&mut tx, &event(EventKind::BootstrapToken, id, serde_json::json!({}), None)).await?;
+                tx.commit().await?;
+                Ok(CheckInReply::Empty)
+            }
+            CheckIn::GetBootstrapToken => {
+                let sealed = {
+                    let mut c = self.inner.pool.acquire().await?;
+                    enrollments::get_bootstrap_token(&mut c, id).await?
+                };
+                match sealed {
+                    None => Ok(CheckInReply::Empty),
+                    Some(s) => {
+                        let plain = self.inner.sealer.open(&s).map_err(|e| AppError::Internal(e.to_string()))?;
+                        Ok(CheckInReply::BootstrapToken(plain))
+                    }
+                }
+            }
+            CheckIn::UserAuthenticate { .. } | CheckIn::DeclarativeManagement { .. } | CheckIn::GetToken { .. } => {
+                Ok(CheckInReply::NotImplemented)
+            }
+        }
+    }
+
+    /// Authenticate: the reuse rule, the new enrollment state, the certificate record and the event, atomically.
+    /// A refused certificate leaves nothing behind.
+    async fn authenticate(&self, who: &Resolved, info: &AuthenticateInfo<'_>, raw: &[u8], cert: &[u8; 32]) -> Result<()> {
+        let device = who.parent.as_ref().unwrap_or(&who.id);
+        if !who.kind.is_device_channel() {
+            // A user channel never authenticates on its own: it rides on its device's certificate.
+            self.authorize_known(device, cert).await?;
+        }
+        let mut tx = self.inner.pool.begin().await?;
+        if who.kind.is_device_channel() {
+            lock_cert(&mut tx, cert).await?;
+            let owners = cert_auth::enrollments_for_hash(&mut tx, cert).await?;
+            if rules::cert_on_authenticate(&owners, device) == CertDecision::Refuse {
+                return Err(reuse_refused());
+            }
+        }
+        enrollments::authenticate(&mut tx, who, info).await?;
+        if who.kind.is_device_channel() {
+            cert_auth::associate(&mut tx, device, cert).await?;
+        }
+        events::append(&mut tx, &event(EventKind::Authenticate, &who.id, serde_json::json!({}), Some(raw))).await?;
+        tx.commit().await?;
+        self.remember(device, cert).await;
+        self.touch(&who.id);
+        Ok(())
+    }
+}

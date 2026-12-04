@@ -160,21 +160,26 @@ async fn partitions_are_created_once_even_when_racing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_day_with_rows_in_the_default_partition_is_skipped() {
+async fn rows_already_in_the_default_partition_move_into_the_days_partition() {
     let _g = DDL.lock().await;
     let pool = pool().await;
     let mut c = pool.acquire().await.unwrap();
     let day = at(2042, Month::June, 1);
     sqlx::query("DELETE FROM events_default WHERE at >= '2042-06-01' AND at < '2042-06-02'").execute(&mut *c).await.unwrap();
-    sqlx::query("INSERT INTO events (shard, kind, enrollment_id, at) VALUES (0, 'idle', 'p', $1)").bind(day).execute(&mut *c).await.unwrap();
+    let before: (i64, String) =
+        sqlx::query_as("INSERT INTO events (shard, kind, enrollment_id, at) VALUES (0, 'idle', 'p', $1) RETURNING seq, txid::text").bind(day).fetch_one(&mut *c).await.unwrap();
     let created = ev::ensure_partitions(&mut c, day, 1).await.unwrap();
-    assert_eq!(created, ["events_20420602"]); // June 1 skipped, June 2 made
-    let skipped: bool = sqlx::query_scalar("SELECT to_regclass('events_20420601') IS NULL").fetch_one(&mut *c).await.unwrap();
-    assert!(skipped);
-    // The connection is still usable afterwards, and the row is intact.
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM events_default WHERE at >= '2042-06-01' AND at < '2042-06-02'").fetch_one(&mut *c).await.unwrap();
-    assert_eq!(n, 1);
-    sqlx::query("DELETE FROM events_default WHERE at >= '2042-06-01' AND at < '2042-06-02'").execute(&mut *c).await.unwrap();
+    assert_eq!(created, ["events_20420601", "events_20420602"]);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM events_default WHERE at >= '2042-06-01' AND at < '2042-06-02'").fetch_one(&mut *c).await.unwrap();
+    assert_eq!(left, 0, "nothing for that day stays in the default partition");
+    // The row kept its place in the feed: same sequence and transaction numbers.
+    let after: (i64, String) = sqlx::query_as("SELECT seq, txid::text FROM events_20420601").fetch_one(&mut *c).await.unwrap();
+    assert_eq!(after, before);
+    // New rows for the day go straight to its partition, with a sequence number from the same counter.
+    let next: i64 = sqlx::query_scalar("INSERT INTO events (shard, kind, enrollment_id, at) VALUES (0, 'idle', 'p', $1) RETURNING seq").bind(day).fetch_one(&mut *c).await.unwrap();
+    assert!(next > before.0);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM events_20420601").fetch_one(&mut *c).await.unwrap();
+    assert_eq!(n, 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

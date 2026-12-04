@@ -226,10 +226,6 @@ fn midnight(d: Date) -> OffsetDateTime {
     d.with_time(Time::MIDNIGHT).assume_utc()
 }
 
-fn is_check_violation(e: &sqlx::Error) -> bool {
-    matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("23514"))
-}
-
 /// Serializes partition DDL across instances (and across callers on one instance).
 async fn ddl_lock(tx: &mut PgConnection) -> Result<()> {
     sqlx::query("SELECT set_config('lock_timeout', '5s', true)").execute(&mut *tx).await?;
@@ -239,9 +235,10 @@ async fn ddl_lock(tx: &mut PgConnection) -> Result<()> {
 
 /// Creates the day partitions (UTC days) for the day of `now` and `days_ahead` days after it, and returns the names
 /// it created. Safe when several instances race: DDL is serialized by an advisory lock and a partition that already
-/// exists is left alone. A day whose rows already sit in `events_default` cannot get a partition (Postgres refuses);
-/// it is skipped and logged, and startup goes on. it gives up after 5
-/// seconds rather than stall behind a long transaction. Attaching needs a lock on `events_default` only.
+/// exists is left alone. Rows for a day that already sit in `events_default` (written before the day had a
+/// partition) are moved into the new partition in the same transaction, keeping their sequence and transaction
+/// numbers, so the feed's order and every stored cursor still hold and retention can drop the day later. It gives
+/// up after 5 seconds rather than stall behind a long transaction. Attaching locks `events_default` either way.
 pub async fn ensure_partitions(conn: &mut PgConnection, now: OffsetDateTime, days_ahead: u32) -> Result<Vec<String>> {
     let today = now.to_offset(UtcOffset::UTC).date();
     let mut created = Vec::new();
@@ -260,22 +257,19 @@ pub async fn ensure_partitions(conn: &mut PgConnection, now: OffsetDateTime, day
         // Names and dates are built from integers here, never from input.
         let (from, to) = (format!("{day} 00:00:00+00"), format!("{} 00:00:00+00", day + Duration::days(1)));
         let ddl = [
+            "LOCK TABLE events_default IN ACCESS EXCLUSIVE MODE".to_string(),
             format!("CREATE TABLE {name} (LIKE events INCLUDING DEFAULTS)"),
             format!("ALTER TABLE {name} ADD CONSTRAINT {name}_bounds CHECK (at >= '{from}' AND at < '{to}')"),
+            format!(
+                "WITH moved AS (DELETE FROM events_default WHERE at >= '{from}' AND at < '{to}' RETURNING *)
+                 INSERT INTO {name} SELECT * FROM moved"
+            ),
             format!("ALTER TABLE events ATTACH PARTITION {name} FOR VALUES FROM ('{from}') TO ('{to}')"),
             format!("ALTER TABLE {name} DROP CONSTRAINT {name}_bounds"),
         ];
-        match run_all(&mut tx, &ddl).await {
-            Ok(()) => {
-                tx.commit().await?;
-                created.push(name);
-            }
-            Err(e) if is_check_violation(&e) => {
-                tx.rollback().await?;
-                tracing::warn!(partition = %name, "events_default already holds rows for this day; partition not created");
-            }
-            Err(e) => return Err(e.into()),
-        }
+        run_all(&mut tx, &ddl).await?;
+        tx.commit().await?;
+        created.push(name);
     }
     Ok(created)
 }

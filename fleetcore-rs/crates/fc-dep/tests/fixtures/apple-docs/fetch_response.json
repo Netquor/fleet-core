@@ -1,0 +1,41 @@
+{
+  "cursor": "MTpuaW5ldHktc2l4",
+  "devices": [
+    {
+      "serial_number": "C02ZZ0000001",
+      "model": "MacBook Air",
+      "description": "MacBook Air 13-inch M2",
+      "color": "SPACE GRAY",
+      "asset_tag": "ASSET-0001",
+      "profile_status": "pushed",
+      "profile_uuid": "1ECE2D2C-0F94-4B7A-9E5B-0C6A5D0E1111",
+      "profile_assign_time": "2026-03-01T10:00:00Z",
+      "profile_push_time": "2026-03-01T10:05:00Z",
+      "device_assigned_date": "2026-02-27T09:30:00Z",
+      "device_assigned_by": "admin@example.com",
+      "os": "OSX",
+      "device_family": "Mac",
+      "mdm_migration_deadline": "2026-06-01T00:00:00Z",
+      "bluetooth_mac_address": "AA:BB:CC:00:00:01",
+      "wifi_mac_address": "AA:BB:CC:00:00:02",
+      "ethernet_mac_address": "AA:BB:CC:00:00:03",
+      "eid": "89049032000000000000000000000001",
+      "imei": ["350000000000001", "350000000000002"],
+      "meid": ["A0000000000001"],
+      "is_replacement_device": true
+    },
+    {
+      "serial_number": "F9XYZ0000002",
+      "model": "iPad Pro",
+      "description": "iPad Pro 11-inch",
+      "color": "SILVER",
+      "profile_status": "empty",
+      "device_assigned_date": "2026-02-28T11:00:00Z",
+      "device_assigned_by": "admin@example.com",
+      "os": "iPadOS",
+      "device_family": "iPad"
+    }
+  ],
+  "fetched_until": "2026-03-02T00:00:00Z",
+  "more_to_follow": false
+}

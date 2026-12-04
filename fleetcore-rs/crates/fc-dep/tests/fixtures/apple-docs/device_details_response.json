@@ -1,0 +1,22 @@
+{
+  "devices": {
+    "C02ZZ0000001": {
+      "serial_number": "C02ZZ0000001",
+      "model": "MacBook Air",
+      "description": "MacBook Air 13-inch M2",
+      "color": "SPACE GRAY",
+      "asset_tag": "ASSET-0001",
+      "profile_status": "pushed",
+      "profile_uuid": "1ECE2D2C-0F94-4B7A-9E5B-0C6A5D0E1111",
+      "profile_assign_time": "2026-03-01T10:00:00Z",
+      "profile_push_time": "2026-03-01T10:05:00Z",
+      "device_assigned_date": "2026-02-27T09:30:00Z",
+      "device_assigned_by": "admin@example.com",
+      "os": "OSX",
+      "device_family": "Mac"
+    },
+    "NOT-MINE-0000": {
+      "response_status": "NOT_ACCESSIBLE"
+    }
+  }
+}

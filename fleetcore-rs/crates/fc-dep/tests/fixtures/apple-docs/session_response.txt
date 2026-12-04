@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+Date: Thu, 28 Feb 2013 02:24:28 GMT
+Content-Type: application/json;charset=UTF8
+Content-Length: 47 
+Connection: close
+
+{
+    "auth_session_token" : "87a235815b8d6661ac73329f75815b8d6661ac73329f815"
+}
+

@@ -1,404 +1,13 @@
 //! The client against a mock Apple (axum on 127.0.0.1) that verifies OAuth signatures for real.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+mod common;
+
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::extract::State;
-use axum::http::{Request, Response};
-use axum::Router;
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
+use common::*;
 use fc_dep::sync::{RestartReason, Step};
-use fc_dep::{sync_step, DepClient, DepConfig, DepError, Device, OpType, Phase, Profile, ServerToken, SyncPosition};
-use hmac::{Hmac, Mac};
+use fc_dep::{sync_step, DepClient, DepConfig, DepError, Device, OpType, Phase, Profile, SyncPosition};
 use serde_json::{json, Value};
-use sha1::Sha1;
-
-const CK: &str = "CK-secret-key";
-const CS: &str = "CS-secret/value+=";
-const AT: &str = "AT-secret token";
-const AS: &str = "AS-secret&value~";
-const JSON_TYPE: &str = "application/json;charset=UTF8";
-
-// ---------------------------------------------------------------------------------------------------------------
-// The mock
-// ---------------------------------------------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct Rec {
-    method: String,
-    path: String,
-    query: String,
-    headers: HashMap<String, String>,
-    body: String,
-}
-
-struct Forced {
-    status: u16,
-    body: &'static str,
-    headers: Vec<(&'static str, &'static str)>,
-}
-
-struct Inner {
-    secrets: [&'static str; 4],
-    requests: Vec<Rec>,
-    sessions_issued: u32,
-    sig_failures: u32,
-    nonces: HashSet<String>,
-    valid: HashSet<String>,
-    forced: VecDeque<Forced>,
-    rotate_next: Option<String>,
-    reject_all: Option<u16>,
-    forbidden_style: bool,
-    delay: Duration,
-    in_flight: usize,
-    peak: usize,
-    log: Vec<Value>,
-    snapshot_len: usize,
-    profiles: BTreeMap<String, Value>,
-}
-
-struct Mock {
-    addr: SocketAddr,
-    st: Arc<Mutex<Inner>>,
-}
-
-impl Mock {
-    fn url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-    fn with<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
-        f(&mut self.st.lock().unwrap())
-    }
-    fn requests(&self) -> Vec<Rec> {
-        self.with(|i| i.requests.clone())
-    }
-    fn api_requests(&self) -> Vec<Rec> {
-        self.requests().into_iter().filter(|r| r.path != "/session").collect()
-    }
-    fn sessions(&self) -> u32 {
-        self.with(|i| i.sessions_issued)
-    }
-    fn expire_sessions(&self) {
-        self.with(|i| i.valid.clear());
-    }
-    fn force(&self, status: u16, body: &'static str, headers: Vec<(&'static str, &'static str)>) {
-        self.with(|i| i.forced.push_back(Forced { status, body, headers }));
-    }
-    fn push_change(&self, serial: &str, op: &str) {
-        self.with(|i| {
-            let n = i.log.len();
-            i.log.push(device(serial, n, Some(op)));
-        });
-    }
-}
-
-fn device(serial: &str, n: usize, op: Option<&str>) -> Value {
-    let mut d = json!({
-        "serial_number": serial, "model": "MacBook Air", "description": format!("MacBook Air {n}"), "color": "SILVER",
-        "os": "OSX", "device_family": "Mac", "profile_status": "empty",
-        "device_assigned_date": "2026-01-01T00:00:00Z", "device_assigned_by": "admin@example.com",
-        "apple_added_this_later": {"x": n}
-    });
-    if let Some(op) = op {
-        d["op_type"] = json!(op);
-        d["op_date"] = json!("2026-02-01T00:00:00Z");
-    }
-    d
-}
-
-fn enc(s: &str) -> String {
-    let mut o = String::new();
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            o.push(b as char);
-        } else {
-            o.push_str(&format!("%{b:02X}"));
-        }
-    }
-    o
-}
-
-fn dec(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut o = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            o.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
-            i += 3;
-        } else {
-            o.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(o).unwrap()
-}
-
-/// Verifies the OAuth 1.0a header of a `/session` request by recomputing HMAC-SHA1 from the secrets, independently of
-/// the crate's own signing code.
-fn verify_oauth(i: &mut Inner, r: &Rec) -> Result<(), String> {
-    let h = r.headers.get("authorization").ok_or("no Authorization header")?;
-    let rest = h.strip_prefix("OAuth ").ok_or("not OAuth")?;
-    let mut p = BTreeMap::new();
-    for part in rest.split(", ") {
-        let (k, v) = part.split_once('=').ok_or("bad parameter")?;
-        p.insert(k.to_owned(), dec(v.trim_matches('"')));
-    }
-    let sig = p.remove("oauth_signature").ok_or("no signature")?;
-    if r.method != "GET" {
-        return Err("session must be GET".into());
-    }
-    if p.get("oauth_signature_method").map(String::as_str) != Some("HMAC-SHA1") || p.get("oauth_version").map(String::as_str) != Some("1.0") {
-        return Err("method or version".into());
-    }
-    if p.get("oauth_consumer_key").map(String::as_str) != Some(i.secrets[0]) || p.get("oauth_token").map(String::as_str) != Some(i.secrets[2]) {
-        return Err("unknown key or token".into());
-    }
-    let ts: u64 = p.get("oauth_timestamp").and_then(|t| t.parse().ok()).ok_or("timestamp")?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    if now.abs_diff(ts) > 300 {
-        return Err("timestamp out of range".into());
-    }
-    let nonce = p.get("oauth_nonce").ok_or("nonce")?.clone();
-    if nonce.is_empty() || !i.nonces.insert(nonce) {
-        return Err("nonce reused".into());
-    }
-    let mut pairs: Vec<String> = p.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
-    if !r.query.is_empty() {
-        return Err("session takes no query".into());
-    }
-    pairs.sort();
-    let url = format!("http://{}{}", r.headers["host"], r.path);
-    let base = format!("GET&{}&{}", enc(&url), enc(&pairs.join("&")));
-    let key = format!("{}&{}", enc(i.secrets[1]), enc(i.secrets[3]));
-    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(key.as_bytes()).unwrap();
-    mac.update(base.as_bytes());
-    let want = STANDARD.encode(mac.finalize().into_bytes());
-    if want == sig {
-        Ok(())
-    } else {
-        Err("signature mismatch".into())
-    }
-}
-
-type Reply = (u16, Vec<(String, String)>, String);
-
-fn reply(status: u16, body: impl Into<String>) -> Reply {
-    (status, vec![], body.into())
-}
-
-fn respond(i: &mut Inner, r: &Rec) -> Reply {
-    if r.path == "/session" {
-        if r.headers.get("x-server-protocol-version").map(String::as_str) != Some("7") {
-            return reply(400, "BAD_PROTOCOL");
-        }
-        return match verify_oauth(i, r) {
-            Ok(()) => {
-                i.sessions_issued += 1;
-                let t = format!("sess-{}", i.sessions_issued);
-                i.valid.insert(t.clone());
-                reply(200, json!({"auth_session_token": t}).to_string())
-            }
-            Err(e) => {
-                i.sig_failures += 1;
-                reply(401, e)
-            }
-        };
-    }
-    let sess = r.headers.get("x-adm-auth-session").cloned().unwrap_or_default();
-    if let Some(status) = i.reject_all {
-        return reply(status, if status == 403 { "FORBIDDEN" } else { "" });
-    }
-    if !i.valid.contains(&sess) {
-        return if i.forbidden_style { reply(403, "FORBIDDEN") } else { reply(401, "") };
-    }
-    if r.headers.get("x-server-protocol-version").map(String::as_str) != Some("7") {
-        return reply(400, "BAD_PROTOCOL");
-    }
-    if let Some(f) = i.forced.pop_front() {
-        return (f.status, f.headers.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(), f.body.to_owned());
-    }
-    let mut out = route(i, r);
-    if let Some(new) = i.rotate_next.take() {
-        i.valid.remove(&sess);
-        i.valid.insert(new.clone());
-        out.1.push(("X-ADM-Auth-Session".into(), new));
-    }
-    out
-}
-
-fn route(i: &mut Inner, r: &Rec) -> Reply {
-    let body: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
-    match (r.method.as_str(), r.path.as_str()) {
-        ("GET", "/account") => reply(200, json!({"server_name": "Fleet", "server_uuid": "u-1", "org_name": "Acme", "org_version": "v2", "urls": [{"uri": "/account", "http_method": ["GET"]}], "added_by_apple": true}).to_string()),
-        ("POST", "/server/devices") | ("POST", "/devices/sync") => {
-            let is_sync = r.path == "/devices/sync";
-            if r.headers.get("content-type").map(String::as_str) != Some(JSON_TYPE) {
-                return reply(400, "BAD_CONTENT_TYPE");
-            }
-            let cursor = body.get("cursor").and_then(Value::as_str);
-            if is_sync && cursor.is_none() {
-                return reply(400, "INVALID_CURSOR");
-            }
-            let offset = match cursor {
-                None => 0,
-                Some("expired") => return reply(400, "EXPIRED_CURSOR"),
-                Some(c) => match c.strip_prefix('c').and_then(|n| n.parse::<usize>().ok()) {
-                    Some(n) if n <= i.log.len() => n,
-                    _ => return reply(400, "\"INVALID_CURSOR\""),
-                },
-            };
-            if !is_sync && offset >= i.snapshot_len && cursor.is_some() {
-                return reply(400, "EXHAUSTED_CURSOR");
-            }
-            let limit = body.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
-            let end_all = if is_sync { i.log.len() } else { i.snapshot_len };
-            let end = (offset + limit).min(end_all);
-            let mut devices: Vec<Value> = i.log[offset..end.max(offset)].to_vec();
-            if !is_sync {
-                for d in &mut devices {
-                    d.as_object_mut().unwrap().remove("op_type");
-                    d.as_object_mut().unwrap().remove("op_date");
-                }
-            }
-            reply(200, json!({"cursor": format!("c{end}"), "devices": devices, "fetched_until": "2026-02-02T00:00:00Z", "more_to_follow": end < end_all, "apple_page_extra": 1}).to_string())
-        }
-        ("POST", "/devices") => {
-            let mut m = serde_json::Map::new();
-            for s in body["devices"].as_array().unwrap() {
-                let s = s.as_str().unwrap();
-                m.insert(s.to_owned(), if s.starts_with("BAD") { json!({"response_status": "NOT_ACCESSIBLE"}) } else { device(s, 0, None) });
-            }
-            reply(200, json!({"devices": m}).to_string())
-        }
-        ("POST", "/profile") => {
-            let uuid = format!("PROFILE-{}", i.profiles.len() + 1);
-            let mut p = body.clone();
-            p["profile_uuid"] = json!(uuid);
-            i.profiles.insert(uuid.clone(), p);
-            reply(200, json!({"profile_uuid": uuid, "devices": {}}).to_string())
-        }
-        (m @ ("PUT" | "POST" | "DELETE"), "/profile/devices") => {
-            let mut res = serde_json::Map::new();
-            for s in body["devices"].as_array().unwrap() {
-                let s = s.as_str().unwrap();
-                res.insert(s.to_owned(), json!(if s.starts_with("BAD") { "NOT_ACCESSIBLE" } else { "SUCCESS" }));
-            }
-            let mut out = json!({"devices": res});
-            if m != "DELETE" {
-                out["profile_uuid"] = body["profile_uuid"].clone();
-            }
-            reply(200, out.to_string())
-        }
-        ("GET", "/profile") => {
-            let uuid = r.query.strip_prefix("profile_uuid=").unwrap_or("");
-            match i.profiles.get(uuid) {
-                Some(p) => reply(200, p.to_string()),
-                None => reply(404, "NOT_FOUND"),
-            }
-        }
-        _ => reply(404, "NO_ROUTE"),
-    }
-}
-
-async fn handle(State(st): State<Arc<Mutex<Inner>>>, req: Request<Body>) -> Response<Body> {
-    let (parts, body) = req.into_parts();
-    let bytes = axum::body::to_bytes(body, 8 << 20).await.unwrap();
-    let rec = Rec {
-        method: parts.method.to_string(),
-        path: parts.uri.path().to_owned(),
-        query: parts.uri.query().unwrap_or("").to_owned(),
-        headers: parts.headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_owned())).collect(),
-        body: String::from_utf8_lossy(&bytes).into_owned(),
-    };
-    let delay = {
-        let mut i = st.lock().unwrap();
-        i.requests.push(rec.clone());
-        i.in_flight += 1;
-        i.peak = i.peak.max(i.in_flight);
-        i.delay
-    };
-    if !delay.is_zero() {
-        tokio::time::sleep(delay).await;
-    }
-    let (status, headers, body) = {
-        let mut i = st.lock().unwrap();
-        i.in_flight -= 1;
-        respond(&mut i, &rec)
-    };
-    let mut b = Response::builder().status(status);
-    for (k, v) in headers {
-        b = b.header(k, v);
-    }
-    b.body(Body::from(body)).unwrap()
-}
-
-async fn mock_with(secrets: [&'static str; 4]) -> Mock {
-    let log: Vec<Value> = (0..5).map(|n| device(&format!("D{n}"), n, Some("added"))).collect();
-    let st = Arc::new(Mutex::new(Inner {
-        secrets,
-        requests: vec![],
-        sessions_issued: 0,
-        sig_failures: 0,
-        nonces: HashSet::new(),
-        valid: HashSet::new(),
-        forced: VecDeque::new(),
-        rotate_next: None,
-        reject_all: None,
-        forbidden_style: false,
-        delay: Duration::ZERO,
-        in_flight: 0,
-        peak: 0,
-        snapshot_len: log.len(),
-        log,
-        profiles: BTreeMap::new(),
-    }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = Router::new().fallback(handle).with_state(st.clone());
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    Mock { addr, st }
-}
-
-async fn mock() -> Mock {
-    mock_with([CK, CS, AT, AS]).await
-}
-
-fn token_with(secret: &str) -> ServerToken {
-    let j = json!({"consumer_key": CK, "consumer_secret": CS, "access_token": AT, "access_secret": secret, "access_token_expiry": "2030-01-01T00:00:00Z"});
-    ServerToken::parse(j.to_string().as_bytes()).unwrap()
-}
-
-fn client_with(m: &Mock, tweak: impl FnOnce(&mut DepConfig)) -> DepClient {
-    let mut cfg = DepConfig { base_url: m.url(), ..DepConfig::default() };
-    tweak(&mut cfg);
-    DepClient::new(cfg, token_with(AS)).unwrap()
-}
-
-fn client(m: &Mock) -> DepClient {
-    client_with(m, |_| {})
-}
-
-fn assert_no_secrets(text: &str) {
-    for s in [CS, AS, AT, CK] {
-        assert!(!text.contains(s), "secret {s:?} leaked into: {text}");
-    }
-}
-
-fn assert_error_is_clean(e: &DepError) {
-    assert_no_secrets(&e.to_string());
-    assert_no_secrets(&format!("{e:?}"));
-}
-
-fn serials(n: usize) -> Vec<String> {
-    (0..n).map(|i| format!("S{i}")).collect()
-}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Sessions
@@ -419,12 +28,12 @@ async fn the_session_is_signed_for_real_and_reused() {
     let reqs = m.requests();
     assert_eq!(reqs[0].path, "/session");
     assert_eq!(reqs[0].method, "GET");
-    assert_eq!(reqs[0].headers["x-server-protocol-version"], "7");
+    assert_eq!(reqs[0].headers["x-server-protocol-version"], PROTOCOL);
     let api = m.api_requests();
     assert_eq!(api.len(), 2);
     for r in &api {
         assert_eq!(r.headers["x-adm-auth-session"], "sess-1");
-        assert_eq!(r.headers["x-server-protocol-version"], "7");
+        assert_eq!(r.headers["x-server-protocol-version"], PROTOCOL);
         assert_eq!(r.headers["accept"], JSON_TYPE);
         assert!(r.headers["user-agent"].starts_with("fleetcore-dep/"));
         assert!(!r.headers.contains_key("authorization"), "OAuth is for /session only");
@@ -439,7 +48,7 @@ async fn the_session_is_signed_for_real_and_reused() {
 #[tokio::test]
 async fn a_wrong_secret_is_unauthorized_and_leaks_nothing() {
     let m = mock().await;
-    let c = DepClient::new(DepConfig { base_url: m.url(), ..DepConfig::default() }, token_with("not-the-secret")).unwrap();
+    let c = DepClient::new(DepConfig { base_url: m.url(), retry: fc_dep::RetryPolicy::none(), ..DepConfig::default() }, token_with("not-the-secret")).unwrap();
     let e = c.account_detail().await.unwrap_err();
     assert_eq!(e, DepError::Unauthorized);
     assert_eq!(m.with(|i| i.sig_failures), 1);
@@ -695,7 +304,7 @@ async fn a_closed_port_is_a_network_error_without_the_url() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dead = l.local_addr().unwrap();
     drop(l);
-    let c = DepClient::new(DepConfig { base_url: format!("http://{dead}"), ..DepConfig::default() }, token_with(AS)).unwrap();
+    let c = DepClient::new(DepConfig { base_url: format!("http://{dead}"), retry: fc_dep::RetryPolicy::none(), ..DepConfig::default() }, token_with(AS)).unwrap();
     let e = c.account_detail().await.unwrap_err();
     assert!(matches!(e, DepError::Network(_)), "{e:?}");
     assert!(!e.to_string().contains(&dead.to_string()), "no URL in {e}");
@@ -741,7 +350,7 @@ async fn profiles_are_defined_assigned_removed_and_read() {
     assert_eq!(details.devices["S1"].model.as_deref(), Some("MacBook Air"));
     assert_eq!(details.devices["BAD2"].response_status.as_deref(), Some("NOT_ACCESSIBLE"));
 
-    // Request shapes, compared with NanoDEP's: same methods, paths and bodies.
+    // Request shapes as Apple's pages document them: methods, paths and bodies.
     let api = m.api_requests();
     let by = |method: &str, path: &str| api.iter().find(|r| r.method == method && r.path == path).unwrap().clone();
     let define = by("POST", "/profile");
@@ -754,21 +363,15 @@ async fn profiles_are_defined_assigned_removed_and_read() {
     let get = by("GET", "/profile");
     assert_eq!(get.query, format!("profile_uuid={uuid}"));
     assert!(get.body.is_empty() && !get.headers.contains_key("content-type"));
-    let assign = by("PUT", "/profile/devices");
+    let assign = by("POST", "/profile/devices");
     assert_eq!(serde_json::from_str::<Value>(&assign.body).unwrap(), json!({"devices": ["S1", "BAD2"], "profile_uuid": uuid}));
     let remove = by("DELETE", "/profile/devices");
-    assert_eq!(serde_json::from_str::<Value>(&remove.body).unwrap(), json!({"devices": ["S1", "BAD2"]}), "no profile_uuid, as NanoDEP");
+    assert_eq!(serde_json::from_str::<Value>(&remove.body).unwrap(), json!({"devices": ["S1", "BAD2"]}), "the call has always worked without a profile_uuid, so none is sent");
     assert_eq!(by("POST", "/devices").body, r#"{"devices":["S1","BAD2"]}"#);
-    assert_error_is_clean(&c.get_profile("missing").await.unwrap_err());
-}
-
-#[tokio::test]
-async fn assignment_can_use_post_when_configured() {
-    let m = mock().await;
-    let c = client_with(&m, |cfg| cfg.assign_with_post = true);
-    c.assign_profile("U", &serials(1)).await.unwrap();
-    assert!(m.api_requests().iter().any(|r| r.method == "POST" && r.path == "/profile/devices"));
-    assert!(matches!(client(&m).get_profile("nope").await.unwrap_err(), DepError::Http { status: 404, .. }));
+    // Apple lists NOT_FOUND among the 400 errors of the get-profile call.
+    let missing = c.get_profile("missing").await.unwrap_err();
+    assert!(matches!(&missing, DepError::Http { status: 400, code: Some(c), .. } if c == "NOT_FOUND"), "{missing:?}");
+    assert_error_is_clean(&missing);
 }
 
 #[tokio::test]

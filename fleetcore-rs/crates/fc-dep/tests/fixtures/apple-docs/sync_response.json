@@ -1,0 +1,32 @@
+{
+  "cursor": "MTpuaW5ldHktc2V2ZW4",
+  "devices": [
+    {
+      "serial_number": "C02ZZ0000001",
+      "model": "MacBook Air",
+      "profile_status": "assigned",
+      "profile_uuid": "1ECE2D2C-0F94-4B7A-9E5B-0C6A5D0E1111",
+      "os": "OSX",
+      "device_family": "Mac",
+      "op_type": "modified",
+      "op_date": "2026-03-02T08:00:00Z"
+    },
+    {
+      "serial_number": "C02ZZ0000003",
+      "model": "Mac mini",
+      "os": "OSX",
+      "device_family": "Mac",
+      "op_type": "added",
+      "op_date": "2026-03-02T08:01:00Z",
+      "device_assigned_date": "2026-03-02T08:01:00Z"
+    },
+    {
+      "serial_number": "F9XYZ0000002",
+      "op_type": "deleted",
+      "op_date": "2026-03-02T08:02:00Z",
+      "released_by_replacement": true
+    }
+  ],
+  "fetched_until": "2026-03-02T08:05:00Z",
+  "more_to_follow": true
+}

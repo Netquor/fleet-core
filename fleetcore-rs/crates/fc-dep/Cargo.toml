@@ -12,13 +12,17 @@ serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
+tracing.workspace = true
 uuid.workspace = true
 hmac = "0.12"
 sha1 = "0.10"
 httpdate = "1"
+zeroize = "1"
 # Same version and default features (rustls, HTTP/2) as fc-push.
 reqwest = "0.13"
 
 [dev-dependencies]
 axum.workspace = true
-tokio.workspace = true
+# `test-util` gives `start_paused`, which drives backoff waits in tests.
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true

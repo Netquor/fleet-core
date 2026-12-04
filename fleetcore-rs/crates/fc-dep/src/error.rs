@@ -1,5 +1,5 @@
 use std::error::Error as _;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Everything a call to Apple's DEP API can come to, with the cases a sync loop must tell apart kept apart.
 ///
@@ -48,6 +48,19 @@ pub enum DepError {
     /// The client could not be built (bad URL, bad certificate).
     #[error("configuration error: {0}")]
     Config(String),
+    /// A transient failure that survived every attempt the retry policy allows. `last` is the final failure, `waited`
+    /// is the time spent in backoff and rate-limit spacing between the first attempt and the last.
+    #[error("gave up after {attempts} attempts and {waited:?} of waiting: {last}")]
+    RetriesExhausted { last: Box<DepError>, attempts: u32, waited: Duration },
+    /// The next wait would have crossed the per-call deadline, so the call stopped instead of sleeping. Same fields as
+    /// [`DepError::RetriesExhausted`].
+    #[error("gave up at the call deadline after {attempts} attempts and {waited:?} of waiting: {last}")]
+    DeadlineExceeded { last: Box<DepError>, attempts: u32, waited: Duration },
+    /// The request may or may not have taken effect (it timed out, or the connection broke after it was sent, or Apple
+    /// answered 5xx) and the call is one that must not be repeated blindly: it was not retried. `cause` is what was seen.
+    /// Only `define_profile` returns this: each call creates a new profile.
+    #[error("the outcome is unknown ({cause}); the request was not repeated")]
+    OutcomeUnknown { cause: Box<DepError> },
 }
 
 fn code_suffix(code: &Option<String>) -> String {
@@ -55,27 +68,80 @@ fn code_suffix(code: &Option<String>) -> String {
 }
 
 impl DepError {
-    /// True for failures worth retrying later without anyone changing anything (not for 4xx, tokens, terms).
+    /// True for failures worth retrying later without anyone changing anything (not for 4xx, tokens, terms). A call that
+    /// already used up its retries is still transient: try again at the next interval.
     pub fn is_transient(&self) -> bool {
-        matches!(self, Self::RateLimited { .. } | Self::Server { .. } | Self::Timeout | Self::Network(_))
+        match self {
+            Self::RetriesExhausted { last, .. } | Self::DeadlineExceeded { last, .. } => last.is_transient(),
+            Self::OutcomeUnknown { .. } => false,
+            e => matches!(e, Self::RateLimited { .. } | Self::Server { .. } | Self::Timeout | Self::Network(_)),
+        }
     }
 
     /// True when a person must act: renew the token, accept terms, fix access.
     pub fn needs_operator(&self) -> bool {
-        matches!(self, Self::Unauthorized | Self::TermsNotSigned | Self::AccessDenied)
+        matches!(self.root(), Self::Unauthorized | Self::TermsNotSigned | Self::AccessDenied)
     }
 
     /// True for the three cursor errors.
     pub fn is_cursor_error(&self) -> bool {
         matches!(self, Self::ExpiredCursor | Self::ExhaustedCursor | Self::InvalidCursor)
     }
+
+    /// True when the request may have been applied by Apple although the call failed.
+    pub fn is_outcome_unknown(&self) -> bool {
+        matches!(self, Self::OutcomeUnknown { .. })
+    }
+
+    /// The failure underneath [`DepError::RetriesExhausted`], [`DepError::DeadlineExceeded`] and
+    /// [`DepError::OutcomeUnknown`]; any other error is its own root.
+    pub fn root(&self) -> &DepError {
+        match self {
+            Self::RetriesExhausted { last, .. } | Self::DeadlineExceeded { last, .. } => last.root(),
+            Self::OutcomeUnknown { cause } => cause.root(),
+            e => e,
+        }
+    }
+
+    /// How long the call spent waiting before it gave up, when it did.
+    pub fn waited(&self) -> Option<Duration> {
+        match self {
+            Self::RetriesExhausted { waited, .. } | Self::DeadlineExceeded { waited, .. } => Some(*waited),
+            _ => None,
+        }
+    }
 }
 
-/// Apple's error bodies are a bare code (`EXPIRED_CURSOR`), sometimes JSON-quoted. NanoDEP searches the body for the
-/// code, so this does too. A body is looked at only to the first KiB.
+/// Apple's pages list error codes (`EXPIRED_CURSOR`, `DEVICE_ID_REQUIRED`, ...) under each 400 and say nothing about the body
+/// format around them: no JSON envelope, quoting or content type is documented. Real answers have been a bare code, sometimes
+/// JSON-quoted, so the body is searched for a code instead of being parsed. A body is looked at only to the first KiB.
 fn body_has(body: &[u8], code: &str) -> bool {
     let body = &body[..body.len().min(1024)];
     body.windows(code.len()).any(|w| w == code.as_bytes())
+}
+
+/// The error code in a body, when there is one: the whole body (bare or JSON-quoted), a `code`-like member of a JSON
+/// object, or, failing both, the first upper-case word with an underscore in it. A trailing colon is dropped (Apple's
+/// own pages write `USER_AGENT_INVALID:`).
+fn code_of(body: &[u8]) -> Option<String> {
+    fn clean(s: &str) -> Option<String> {
+        let t = s.trim().trim_matches('"').trim_end_matches(':').trim();
+        let ok = (1..=64).contains(&t.len()) && t.starts_with(|c: char| c.is_ascii_uppercase()) && t.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit());
+        ok.then(|| t.to_owned())
+    }
+    let body = &body[..body.len().min(4096)];
+    let text = String::from_utf8_lossy(body);
+    if let Some(c) = clean(&text) {
+        return Some(c);
+    }
+    if let Ok(serde_json::Value::Object(m)) = serde_json::from_slice::<serde_json::Value>(body) {
+        for k in ["code", "error", "error_code", "errorCode", "reason", "message"] {
+            if let Some(c) = m.get(k).and_then(|v| v.as_str()).and_then(clean) {
+                return Some(c);
+            }
+        }
+    }
+    text.split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).find(|w| w.len() >= 5 && w.contains('_') && w.starts_with(|c: char| c.is_ascii_uppercase())).map(str::to_owned)
 }
 
 /// A short, printable excerpt of an error body for diagnostics.
@@ -83,14 +149,15 @@ fn excerpt(body: &[u8]) -> String {
     String::from_utf8_lossy(&body[..body.len().min(200)]).chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
-/// True when a 403 means "this session token is not known" rather than a permission problem. NanoDEP re-authenticates
-/// on exactly this (the body `FORBIDDEN`, seen from Apple's simulator and after a session lapses).
+/// True when a 403 means "this session token is not known" rather than a permission problem. Apple's pages document only
+/// 401 for an unknown or expired session; a 403 with the body `FORBIDDEN` has been seen from Apple's simulator and after a
+/// session lapses, so it is treated the same (one repeat after a new sign-in, then `Unauthorized`).
 pub(crate) fn is_session_forbidden(status: u16, body: &[u8]) -> bool {
     status == 403 && body_has(body, "FORBIDDEN") && !body_has(body, "T_C_NOT_SIGNED") && !body_has(body, "ACCESS_DENIED")
 }
 
-/// Maps a non-success HTTP answer to an error. Pure.
-pub(crate) fn classify(status: u16, retry_after: Option<&str>, body: &[u8]) -> DepError {
+/// Maps a non-success HTTP answer to an error. Pure; `now` is only used to turn a `Retry-After` date into a duration.
+pub(crate) fn classify(status: u16, retry_after: Option<&str>, body: &[u8], now: SystemTime) -> DepError {
     match status {
         401 => DepError::Unauthorized,
         403 if body_has(body, "T_C_NOT_SIGNED") => DepError::TermsNotSigned,
@@ -99,25 +166,21 @@ pub(crate) fn classify(status: u16, retry_after: Option<&str>, body: &[u8]) -> D
         400 if body_has(body, "EXPIRED_CURSOR") => DepError::ExpiredCursor,
         400 if body_has(body, "EXHAUSTED_CURSOR") => DepError::ExhaustedCursor,
         400 if body_has(body, "INVALID_CURSOR") => DepError::InvalidCursor,
-        429 => DepError::RateLimited { retry_after: retry_after.and_then(parse_retry_after) },
+        429 => DepError::RateLimited { retry_after: retry_after.and_then(|v| parse_retry_after(v, now)) },
         500..=599 => DepError::Server { status, body: excerpt(body) },
-        _ => {
-            let text = excerpt(body);
-            let t = text.trim().trim_matches('"');
-            let code = (!t.is_empty() && t.len() <= 64 && t.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())).then(|| t.to_owned());
-            DepError::Http { status, code, body: text }
-        }
+        _ => DepError::Http { status, code: code_of(body), body: excerpt(body) },
     }
 }
 
-/// `Retry-After` is whole seconds or an HTTP date.
-pub(crate) fn parse_retry_after(v: &str) -> Option<Duration> {
+/// `Retry-After` is whole seconds or an HTTP date (RFC 9110 section 10.2.3). Apple documents neither the header nor a
+/// 429; this is the generic rule. A date in the past is no wait at all.
+pub(crate) fn parse_retry_after(v: &str, now: SystemTime) -> Option<Duration> {
     let v = v.trim();
-    if let Ok(s) = v.parse::<u64>() {
-        return Some(Duration::from_secs(s));
+    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        return v.parse::<u64>().ok().map(Duration::from_secs);
     }
     let at = httpdate::parse_http_date(v).ok()?;
-    Some(at.duration_since(std::time::SystemTime::now()).unwrap_or(Duration::ZERO))
+    Some(at.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
 /// A transport error with its causes, without the URL.
@@ -140,6 +203,13 @@ pub(crate) fn transport(e: reqwest::Error) -> DepError {
 mod tests {
     use super::*;
 
+    fn now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    }
+    fn classify(status: u16, ra: Option<&str>, body: &[u8]) -> DepError {
+        super::classify(status, ra, body, now())
+    }
+
     #[test]
     fn classifies_apples_codes() {
         assert_eq!(classify(400, None, b"EXPIRED_CURSOR"), DepError::ExpiredCursor);
@@ -160,6 +230,25 @@ mod tests {
     }
 
     #[test]
+    fn every_documented_code_is_extracted_in_any_plausible_wrapping() {
+        let codes = [
+            "DEVICE_ID_REQUIRED", "PROFILE_UUID_REQUIRED", "USER_AGENT_INVALID", "USER_AGENT_MISSING", "CURSOR_REQUIRED", "NOT_FOUND",
+            "CONFIG_NAME_INVALID", "CONFIG_NAME_REQUIRED", "CONFIG_URL_INVALID", "CONFIG_URL_REQUIRED", "DEPARTMENT_INVALID",
+            "FLAGS_INVALID", "LOCALE_INVALID", "MAGIC_INVALID", "SUPPORT_EMAIL_INVALID", "SUPPORT_PHONE_INVALID", "DEVICE_NOT_FOUND",
+        ];
+        for code in codes {
+            for body in [code.to_owned(), format!("\"{code}\""), format!("{code}:"), format!("{{\"code\":\"{code}\"}}"), format!("{{\"error\": \"{code}\", \"detail\": 1}}"), format!("Bad request: {code} (see docs)")] {
+                match classify(400, None, body.as_bytes()) {
+                    DepError::Http { status: 400, code: Some(c), .. } => assert_eq!(c, code, "{body}"),
+                    e => panic!("{body}: {e:?}"),
+                }
+            }
+        }
+        assert!(matches!(classify(400, None, b"{\"message\":\"nope\"}"), DepError::Http { code: None, .. }));
+        assert!(matches!(classify(404, None, b"Not Found"), DepError::Http { code: None, .. }));
+    }
+
+    #[test]
     fn cursor_codes_only_count_on_400() {
         assert!(matches!(classify(500, None, b"EXPIRED_CURSOR"), DepError::Server { .. }));
     }
@@ -173,9 +262,14 @@ mod tests {
 
     #[test]
     fn retry_after_forms() {
-        assert_eq!(parse_retry_after(" 120 "), Some(Duration::from_secs(120)));
-        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), Some(Duration::ZERO));
-        assert_eq!(parse_retry_after("soon"), None);
+        assert_eq!(parse_retry_after(" 120 ", now()), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after("0", now()), Some(Duration::ZERO));
+        // 1_800_000_000 is Fri, 15 Jan 2027 08:00:00 GMT.
+        assert_eq!(parse_retry_after("Fri, 15 Jan 2027 08:00:42 GMT", now()), Some(Duration::from_secs(42)));
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now()), Some(Duration::ZERO));
+        for bad in ["soon", "", "-5", "1.5", "12s"] {
+            assert_eq!(parse_retry_after(bad, now()), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -184,5 +278,14 @@ mod tests {
         assert!(!DepError::TermsNotSigned.is_transient());
         assert!(DepError::TermsNotSigned.needs_operator());
         assert!(DepError::ExpiredCursor.is_cursor_error());
+        let gave_up = DepError::RetriesExhausted { last: Box::new(DepError::Server { status: 503, body: String::new() }), attempts: 5, waited: Duration::from_secs(9) };
+        assert!(gave_up.is_transient() && !gave_up.needs_operator());
+        assert_eq!(gave_up.waited(), Some(Duration::from_secs(9)));
+        assert!(matches!(gave_up.root(), DepError::Server { status: 503, .. }));
+        let unknown = DepError::OutcomeUnknown { cause: Box::new(DepError::Timeout) };
+        assert!(unknown.is_outcome_unknown() && !unknown.is_transient());
+        assert_eq!(unknown.root(), &DepError::Timeout);
+        let auth = DepError::DeadlineExceeded { last: Box::new(DepError::Unauthorized), attempts: 1, waited: Duration::ZERO };
+        assert!(auth.needs_operator() && !auth.is_transient());
     }
 }

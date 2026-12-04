@@ -1,0 +1,9 @@
+Content-Type: text/plain;charset=UTF-8
+Content-Transfer-Encoding: 7bit
+
+{"consumer_key":"CK_9dcd8190dde27dfddd9272c657e011f7bec9761676b1b11e46a2f61d3c
+b1e482ef22093c7d54b23252f3bdb4d19b4d49","consumer_secret":"CS_27c083df1ab7271e
+129cb23325dabaf0de95d087","access_token":"AT_O365587095O8247e0b5288abcdee25642
+311746d67b5858ea5cO1389734861908","access_secret":"AS_8c3313de9a3462014c6c96f3
+9dd7c3d4342b8cea","access_token_expiry":"2015-01-14T21:27:41Z"}
+

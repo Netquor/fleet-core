@@ -1,0 +1,10 @@
+GET /session HTTP/1.1    
+Authorization: OAuth realm="ADM",
+       oauth_consumer_key="CK_00fadb3d36c6094cf479838455321b7c",
+       oauth_token="AT_O2109279022Oe03b641fd6f07d7face7894211d521fd8bef09c3O137392",
+       oauth_signature_method="HMAC-SHA1",
+       oauth_signature="wOJIO9A2W5mFwDgiDvZbTSMK%2FPY%3D",
+       oauth_timestamp="137131200",
+       oauth_nonce="4572616e48616d6d65724c61686176",
+       oauth_version="1.0"
+

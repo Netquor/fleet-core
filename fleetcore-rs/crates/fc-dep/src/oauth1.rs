@@ -1,13 +1,19 @@
 //! OAuth 1.0a request signing (RFC 5849) as Apple's `/session` endpoint expects it: HMAC-SHA1, no body parameters.
 //!
-//! The behavior follows `github.com/gomodule/oauth1`, which NanoDEP uses: the consumer key is `oauth_consumer_key`, the
-//! access token is `oauth_token`, the signing key is `enc(consumer_secret)&enc(access_secret)`, and the header carries
-//! the parameters in the library's fixed order.
+//! Apple's page "Authenticating for Automated Device Enrollment" shows the request: an `Authorization: OAuth realm="ADM"`
+//! header carrying `oauth_consumer_key`, `oauth_token`, `oauth_signature_method="HMAC-SHA1"`, `oauth_signature`,
+//! `oauth_timestamp` (seconds since the epoch), `oauth_nonce` (unique per timestamp) and `oauth_version="1.0"`. The
+//! consumer key is `oauth_consumer_key`, the access token is `oauth_token`, and the signing key is
+//! `enc(consumer_secret)&enc(access_secret)`. The realm is not part of the signature (RFC 5849 section 3.4.1.3.1).
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
+use zeroize::Zeroizing;
+
+/// The realm in Apple's documented example request.
+pub const REALM: &str = "ADM";
 
 /// The four secrets of a DEP server token, borrowed.
 pub struct Credentials<'a> {
@@ -60,14 +66,14 @@ pub fn signature_base_string(method: &str, base_url: &str, params: &[(String, St
 
 /// HMAC-SHA1 over the base string, base64 encoded (section 3.4.2).
 pub fn hmac_sha1_signature(base_string: &str, consumer_secret: &str, token_secret: &str) -> String {
-    let key = format!("{}&{}", percent_encode(consumer_secret), percent_encode(token_secret));
+    let key = Zeroizing::new(format!("{}&{}", percent_encode(consumer_secret), percent_encode(token_secret)));
     let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(key.as_bytes()).expect("HMAC accepts any key length");
     mac.update(base_string.as_bytes());
     STANDARD.encode(mac.finalize().into_bytes())
 }
 
-/// The `Authorization` header value for a request without a body. Parameters appear in the order NanoDEP's library
-/// writes them (alphabetical, which is also the order the base string uses for the `oauth_*` set).
+/// The `Authorization` header value for a request without a body: the realm Apple's example shows, then the parameters in
+/// alphabetical order (which is also the order the base string uses for the `oauth_*` set).
 pub fn authorization_header(creds: &Credentials<'_>, method: &str, url: &reqwest::Url, nonce: &str, timestamp: u64) -> String {
     let ts = timestamp.to_string();
     let mut params: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
@@ -82,7 +88,7 @@ pub fn authorization_header(creds: &Credentials<'_>, method: &str, url: &reqwest
     params.extend(oauth.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
     let base = signature_base_string(method, &base_url(url), &params);
     let sig = hmac_sha1_signature(&base, creds.consumer_secret, creds.token_secret);
-    let mut h = String::from("OAuth ");
+    let mut h = format!("OAuth realm=\"{REALM}\", ");
     for (i, (k, v)) in [
         ("oauth_consumer_key", creds.consumer_key),
         ("oauth_nonce", nonce),
@@ -106,7 +112,8 @@ pub fn authorization_header(creds: &Credentials<'_>, method: &str, url: &reqwest
     h
 }
 
-/// A nonce nobody has used: 128 random bits as hex. (The Go library uses a counter; Apple only needs uniqueness.)
+/// A nonce nobody has used: 128 random bits as hex. Apple asks for a cryptographically random value, unique for all
+/// requests made with a given timestamp.
 pub fn new_nonce() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
@@ -181,19 +188,20 @@ mod tests {
         assert_eq!(sig, "hCtSmYh+iHYCEqBWrE7C7hYmtUk=");
     }
 
-    /// Headers produced by NanoDEP's `client.SetAuthorizationHeader` (gomodule/oauth1 v0.2.0, nanodep v0.7.0) for the
-    /// same credentials, URL, nonce and timestamp. Secrets here include characters that need escaping on purpose.
+    /// Signatures computed with an independent OAuth 1.0a implementation (a Go library) for the same credentials, URL,
+    /// nonce and timestamp; the realm is not signed, so it does not change them. The secrets include characters that
+    /// need escaping on purpose.
     #[test]
-    fn matches_the_header_nanodep_produces() {
+    fn matches_an_independent_implementation() {
         let creds = Credentials { consumer_key: "CK_abc123", consumer_secret: "cs/secret+1=", token: "AT_xyz 789", token_secret: "as&secret~2" };
         let url = reqwest::Url::parse("https://mdmenrollment.apple.com/session").unwrap();
         assert_eq!(
             authorization_header(&creds, "GET", &url, "93ade547b35e4601", 1796385032),
-            r#"OAuth oauth_consumer_key="CK_abc123", oauth_nonce="93ade547b35e4601", oauth_signature="OHN80HWCKsorsigeyuUcA0hBnzE%3D", oauth_signature_method="HMAC-SHA1", oauth_timestamp="1796385032", oauth_token="AT_xyz%20789", oauth_version="1.0""#
+            r#"OAuth realm="ADM", oauth_consumer_key="CK_abc123", oauth_nonce="93ade547b35e4601", oauth_signature="OHN80HWCKsorsigeyuUcA0hBnzE%3D", oauth_signature_method="HMAC-SHA1", oauth_timestamp="1796385032", oauth_token="AT_xyz%20789", oauth_version="1.0""#
         );
         assert_eq!(
             authorization_header(&creds, "GET", &url, "93ade547b35e4602", 1796385032),
-            r#"OAuth oauth_consumer_key="CK_abc123", oauth_nonce="93ade547b35e4602", oauth_signature="VZ5mW2oDf2Ko4qbOCybnq%2FR5l%2FE%3D", oauth_signature_method="HMAC-SHA1", oauth_timestamp="1796385032", oauth_token="AT_xyz%20789", oauth_version="1.0""#
+            r#"OAuth realm="ADM", oauth_consumer_key="CK_abc123", oauth_nonce="93ade547b35e4602", oauth_signature="VZ5mW2oDf2Ko4qbOCybnq%2FR5l%2FE%3D", oauth_signature_method="HMAC-SHA1", oauth_timestamp="1796385032", oauth_token="AT_xyz%20789", oauth_version="1.0""#
         );
     }
 

@@ -1,12 +1,33 @@
-//! One page of the device sync NanoDEP's `Syncer` runs, as a function the caller loops and persists around.
+//! One page of the device sync as a function the caller loops and persists around.
 //!
 //! The decisions are in [`plan`] and [`decide`], which do no I/O. [`sync_step`] is those two around one call.
 //!
-//! How Apple's two calls fit: a *fetch* walks the whole device list from nothing, page by page. A *sync* returns what
-//! changed since a cursor. NanoDEP starts every run with a fetch from the stored cursor; when Apple answers
-//! `EXHAUSTED_CURSOR` that cursor had already finished a fetch, so it switches to sync. When a fetch finishes it goes
-//! straight on to one sync. A cursor that is expired (older than seven days) or invalid sends it back to a fetch with no
-//! cursor, which re-delivers every device.
+//! How Apple's two calls fit (pages "Get a List of Devices" and "Sync the List of Devices"): a *fetch* walks the whole device
+//! list from nothing, page by page, and is meant for loading the initial list. A *sync* returns what changed since a cursor.
+//! Every run here starts with a fetch from the stored cursor; when Apple answers `EXHAUSTED_CURSOR` that cursor had already
+//! finished a fetch, so the loop switches to sync. When a fetch finishes it goes straight on to one sync. A cursor that is
+//! expired (a sync cursor older than seven days) or invalid sends it back to a fetch with no cursor, which re-delivers
+//! every device.
+//!
+//! # What the caller persists, and when
+//!
+//! Exactly one thing: the cursor, as a string of up to 1000 characters.
+//!
+//! * After a [`Step::Page`], first make the page's devices durable (insert, update or delete them by serial number), and
+//!   store [`PageStep::cursor`] in the same transaction. If the process dies between the two, the next run resumes from the
+//!   previous cursor and Apple sends the page again: delivery is at least once. Apple says a sync may return the same
+//!   device more than once; resolve duplicates by serial number, keeping the record with the latest `op_date`.
+//! * Store the cursor of every page, including the pages of a fetch that is not finished (`more_to_follow`): a crash then
+//!   resumes the fetch where it stopped. Skip the write when [`PageStep::cursor_changed`] is false.
+//! * Do not store [`PageStep::next`] or the phase. [`SyncPosition::resume`] rebuilds them from the cursor.
+//! * After a [`Step::Restart`] with `clear_stored_cursor`, delete the stored cursor before the next call: it is useless
+//!   (expired or invalid), the whole list is about to arrive again, and a crash must not resume from it. With
+//!   `clear_stored_cursor` false (`EXHAUSTED_CURSOR`) there is nothing to change.
+//! * On an error nothing is stored. Transient errors have already been retried by the client; wait for the next interval.
+//! * Apple keeps a cursor for seven days. A deployment that syncs less often than that will always restart from a fetch.
+//! * [`PageStep::skipped_records`] and [`PageStep::degraded_records`] say how many records of the page could not be used or
+//!   only partly; surface them (a metric, a log line) but do not hold back the cursor, because the same page would come back
+//!   with the same records.
 //!
 //! The caller owns the loop:
 //!
@@ -14,7 +35,7 @@
 //! let mut pos = SyncPosition::resume(stored_cursor);
 //! loop {
 //!     match sync_step(&client, &pos, Some(1000)).await? {
-//!         Step::Page(p)    => { handle(p.devices); store(p.cursor); pos = p.next; if !p.continue_now { break } }
+//!         Step::Page(p)    => { in_one_transaction(|| { apply(p.devices); store(p.cursor) }); pos = p.next; if !p.continue_now { break } }
 //!         Step::Restart(r) => { if r.clear_stored_cursor { clear() } pos = r.next }
 //!     }
 //! }
@@ -41,7 +62,7 @@ pub struct SyncPosition {
 }
 
 impl SyncPosition {
-    /// The start of a run: a fetch from the stored cursor, or from nothing when there is none (as NanoDEP does).
+    /// The start of a run: a fetch from the stored cursor, or from nothing when there is none.
     pub fn resume(stored: Option<String>) -> Self {
         Self { phase: Phase::Fetch, cursor: stored.filter(|c| !c.is_empty()) }
     }
@@ -76,10 +97,14 @@ pub struct PageStep {
     pub more_to_follow: bool,
     pub next: SyncPosition,
     /// True: call again now with `next`. False: the run is caught up; wait for the next interval.
-    /// A finished fetch asks for one immediate sync, as NanoDEP does.
+    /// A finished fetch asks for one immediate sync.
     pub continue_now: bool,
-    /// Apple's `fetched_until`, when it sent one.
+    /// Apple's `fetched_until`, when it sent one and it could be read.
     pub fetched_until: Option<time::OffsetDateTime>,
+    /// Records Apple sent that were left out of `devices` because they had no usable serial number.
+    pub skipped_records: u32,
+    /// Records in `devices` with at least one field that could not be read (see `Device::degraded_fields`).
+    pub degraded_records: u32,
 }
 
 /// A cursor problem the loop recovers from by itself.
@@ -130,6 +155,8 @@ pub fn decide(pos: &SyncPosition, answer: Result<DevicePage, DepError>) -> Resul
                 next: SyncPosition { phase: next_phase, cursor: (!page.cursor.is_empty()).then(|| page.cursor.clone()) },
                 continue_now,
                 fetched_until: page.fetched_until,
+                skipped_records: page.skipped_records,
+                degraded_records: page.degraded_records,
                 devices: page.devices,
             }))
         }
@@ -217,6 +244,15 @@ mod tests {
         let p = page_step(decide(&pos(Phase::Sync, Some("c3")), Ok(page("c3", false, 0))).unwrap());
         assert!(!p.continue_now && !p.cursor_changed);
         assert_eq!(p.next, pos(Phase::Sync, Some("c3")));
+    }
+
+    #[test]
+    fn the_page_reports_what_was_skipped_or_degraded() {
+        let mut pg = page("c1", false, 1);
+        pg.skipped_records = 2;
+        pg.degraded_records = 3;
+        let p = page_step(decide(&pos(Phase::Sync, Some("c0")), Ok(pg)).unwrap());
+        assert_eq!((p.skipped_records, p.degraded_records), (2, 3));
     }
 
     #[test]

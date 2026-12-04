@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>IMEI</key><string>12 345678 901234 5</string>
+<key>LANGUAGE</key><string>en</string>
+<key>MEID</key><string>A1000000000000</string>
+<key>PRODUCT</key><string>iPad8,1</string>
+<key>SERIAL</key><string>C02XJ0AAAAAA</string>
+<key>SUPPORTED_LANGUAGES</key><array><string>en</string><string>fr</string></array>
+<key>UDID</key><string>00008027-001234567890002E</string>
+<key>VERSION</key><string>21A5248v</string>
+</dict></plist>

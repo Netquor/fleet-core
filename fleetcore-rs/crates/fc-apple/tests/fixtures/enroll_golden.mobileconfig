@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>PayloadContent</key>
+      <dict>
+        <key>Challenge</key><string>CHALLENGE</string>
+        <key>Key Type</key><string>RSA</string>
+        <key>Key Usage</key><integer>5</integer>
+        <key>Keysize</key><integer>2048</integer>
+        <key>Name</key><string>Device Management Identity</string>
+        <key>Retries</key><integer>3</integer>
+        <key>RetryDelay</key><integer>10</integer>
+        <key>Subject</key>
+        <array>
+          <array><array><string>O</string><string>Example</string></array></array>
+          <array><array><string>CN</string><string>%HardwareUUID%</string></array></array>
+        </array>
+        <key>URL</key><string>https://mdm.example.com/scep</string>
+      </dict>
+      <key>PayloadDisplayName</key><string>Device identity</string>
+      <key>PayloadIdentifier</key><string>com.example.enroll.scep</string>
+      <key>PayloadType</key><string>com.apple.security.scep</string>
+      <key>PayloadUUID</key><string>@SCEP_UUID@</string>
+      <key>PayloadVersion</key><integer>1</integer>
+    </dict>
+    <dict>
+      <key>AccessRights</key><integer>8191</integer>
+      <key>CheckOutWhenRemoved</key><true/>
+      <key>IdentityCertificateUUID</key><string>@SCEP_UUID@</string>
+      <key>PayloadDisplayName</key><string>Device management</string>
+      <key>PayloadIdentifier</key><string>com.example.enroll.mdm</string>
+      <key>PayloadType</key><string>com.apple.mdm</string>
+      <key>PayloadUUID</key><string>@MDM_UUID@</string>
+      <key>PayloadVersion</key><integer>1</integer>
+      <key>ServerCapabilities</key>
+      <array>
+        <string>com.apple.mdm.per-user-connections</string>
+        <string>com.apple.mdm.bootstraptoken</string>
+        <string>com.apple.mdm.token</string>
+      </array>
+      <key>ServerURL</key><string>https://mdm.example.com/mdm</string>
+      <key>SignMessage</key><true/>
+      <key>Topic</key><string>com.apple.mgmt.External.0a1b</string>
+    </dict>
+  </array>
+  <key>PayloadDescription</key><string>Enrolls this device in Example device management.</string>
+  <key>PayloadDisplayName</key><string>Example Device Management</string>
+  <key>PayloadIdentifier</key><string>com.example.enroll</string>
+  <key>PayloadOrganization</key><string>Example</string>
+  <key>PayloadType</key><string>Configuration</string>
+  <key>PayloadUUID</key><string>@CONFIG_UUID@</string>
+  <key>PayloadVersion</key><integer>1</integer>
+</dict>
+</plist>

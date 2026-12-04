@@ -169,28 +169,24 @@ pub fn verify_mdm_signer(header_value: &str, body: &[u8]) -> Result<DeviceCertif
     verify(header_value, body, true)
 }
 
-fn verify(header_value: &str, body: &[u8], with_subject: bool) -> Result<DeviceCertificate, E> {
-    let header = header_value.trim();
-    let raw = if header.bytes().any(|b| b.is_ascii_whitespace()) {
-        // Some proxies fold long header values.
-        let flat: String = header.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        STANDARD.decode(flat)?
-    } else {
-        STANDARD.decode(header)?
-    };
-
-    let ci = ContentInfo::from_der(&raw).map_err(|e| E::Malformed(e.to_string()))?;
+/// Decodes a DER `ContentInfo` and checks that it holds SignedData.
+pub(crate) fn parse_signed_data(raw: &[u8]) -> Result<SignedData, E> {
+    let ci = ContentInfo::from_der(raw).map_err(|e| E::Malformed(e.to_string()))?;
     if ci.content_type != SIGNED_DATA {
         return Err(E::NotSignedData);
     }
-    let sd: SignedData = ci.content.decode_as().map_err(|e| E::Malformed(e.to_string()))?;
+    ci.content.decode_as().map_err(|e| E::Malformed(e.to_string()))
+}
 
+/// Verifies the one signer of `sd` over `body` (the detached content, or the encapsulated content of an attached
+/// message) and returns the signer's certificate from the message. The certificate is not validated.
+pub(crate) fn verify_signed_data<'a>(sd: &'a SignedData, body: &[u8]) -> Result<&'a Certificate, E> {
     let signers = &sd.signer_infos.0;
     if signers.len() != 1 {
         return Err(E::SignerCount(signers.len()));
     }
     let si = signers.iter().next().ok_or(E::SignerCount(0))?;
-    let cert = find_signer(&sd, si).ok_or(E::SignerNotFound)?;
+    let cert = find_signer(sd, si).ok_or(E::SignerNotFound)?;
 
     let (family, implied) = signature_algorithm(si.signature_algorithm.oid)
         .ok_or_else(|| E::Unsupported(format!("signature algorithm {}", si.signature_algorithm.oid)))?;
@@ -226,6 +222,33 @@ fn verify(header_value: &str, body: &[u8], with_subject: bool) -> Result<DeviceC
     };
 
     verify_with_key(cert, family, hash, &signed, si.signature.as_bytes())?;
+    Ok(cert)
+}
+
+/// Checks that `cert` carries a valid signature by `issuer`'s key over its TBS part. Only the signature: names,
+/// dates and constraints are the caller's to check.
+pub(crate) fn verify_issued_by(cert: &Certificate, issuer: &Certificate) -> Result<(), E> {
+    let (family, implied) = signature_algorithm(cert.signature_algorithm.oid)
+        .ok_or_else(|| E::Unsupported(format!("signature algorithm {}", cert.signature_algorithm.oid)))?;
+    // A certificate's signature OID always names its hash; the bare key-type OIDs are not valid there.
+    let hash = implied.ok_or_else(|| E::Unsupported(format!("signature algorithm {} names no hash", cert.signature_algorithm.oid)))?;
+    let tbs = cert.tbs_certificate.to_der().map_err(|e| E::Malformed(e.to_string()))?;
+    let sig = cert.signature.as_bytes().ok_or_else(|| E::Malformed("signature is not whole bytes".into()))?;
+    verify_with_key(issuer, family, hash, &hash.digest(&tbs), sig)
+}
+
+fn verify(header_value: &str, body: &[u8], with_subject: bool) -> Result<DeviceCertificate, E> {
+    let header = header_value.trim();
+    let raw = if header.bytes().any(|b| b.is_ascii_whitespace()) {
+        // Some proxies fold long header values.
+        let flat: String = header.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        STANDARD.decode(flat)?
+    } else {
+        STANDARD.decode(header)?
+    };
+
+    let sd = parse_signed_data(&raw)?;
+    let cert = verify_signed_data(&sd, body)?;
     let der = cert.to_der().map_err(|e| E::Malformed(e.to_string()))?;
     Ok(if with_subject { device_certificate(der, cert) } else { DeviceCertificate { der, subject: String::new() } })
 }

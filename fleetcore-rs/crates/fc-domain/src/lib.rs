@@ -5,12 +5,14 @@
 
 pub mod checkin;
 pub mod command;
+pub mod enroll;
 pub mod enrollment;
 pub mod event;
 pub mod push;
 
 pub use checkin::{CheckIn, Identity, TokenUpdate};
 pub use command::{Command, CommandReport, QueueState, ReportStatus};
+pub use enroll::{access_rights, default_access_rights, default_server_capabilities, AcmeSettings, AdeRequest, EnrollmentMode, EnrollmentProfile, IdentitySource, ScepSettings};
 pub use enrollment::{EnrollmentId, EnrollmentKind, Resolved};
 pub use event::{Event, EventKind};
 pub use push::PushInfo;

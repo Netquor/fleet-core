@@ -4,7 +4,7 @@
 //! `scep_open` proves the request is well formed and who signed it, the caller decides whether to enroll, and
 //! `scep_success` or `scep_failure` writes the answer.
 //!
-//! Reference behavior is the Go depot (micromdm/scep with smallstep/scep): the PKIOperation message is SignedData
+//! Reference behavior is the Go server's SCEP depot: the PKIOperation message is SignedData
 //! whose content is an EnvelopedData holding the PKCS#10 request; the CertRep is SignedData signed by the CA
 //! certificate whose content is an EnvelopedData (to the requester's signing certificate) holding a certs-only
 //! SignedData with the issued certificate alone. The outer SignedData also carries the issued certificate beside the

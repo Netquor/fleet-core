@@ -14,7 +14,7 @@ pub struct Config {
     pub auth_cache_ttl: Duration,
     /// Most certificates remembered at once (about 100 bytes each). Default 250 000.
     pub auth_cache_capacity: u64,
-    /// When true the initial default of `auth.missing_certificate` is `allow` (NanoMDM's `-retro`) instead of
+    /// When true the initial default of `auth.missing_certificate` is `allow` instead of
     /// `review`. Default false.
     pub allow_retroactive: bool,
     /// Initial default of `auth.require_own_certificates`: an Authenticate is accepted only from a certificate this

@@ -22,8 +22,8 @@ pub enum CertDecision {
     AlreadyAssociated,
     /// No other device uses it: record it. A new certificate for a known device is allowed (re-enrollment).
     Associate,
-    /// Another device already uses this certificate. One certificate must not serve two devices (NanoMDM's
-    /// "cert re-use not permitted"); a device that must re-enroll with a shared embedded identity is out of scope.
+    /// Another device already uses this certificate. One certificate must not serve two devices;
+    /// a device that must re-enroll with a shared embedded identity is out of scope.
     Refuse,
 }
 

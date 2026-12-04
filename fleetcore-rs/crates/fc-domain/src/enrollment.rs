@@ -4,7 +4,7 @@ use crate::{DomainError, Identity};
 use serde::{Deserialize, Serialize};
 
 /// The key of one enrollment. A device channel is the UDID (or the EnrollmentID of a user enrollment);
-/// a user channel is `<device>:<user>`, the same shape NanoMDM uses, so existing ids carry over.
+/// a user channel is `<device>:<user>`, the same shape the Go server used, so existing ids carry over.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct EnrollmentId(pub String);
@@ -77,7 +77,7 @@ pub struct Resolved {
 pub const SHARED_IPAD_USER_ID: &str = "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF";
 
 impl Identity {
-    /// Works out which enrollment a message belongs to, following NanoMDM's rules so ids stay compatible.
+    /// Works out which enrollment a message belongs to, by the same rules as the Go server so ids stay compatible.
     pub fn resolve(&self) -> Result<Resolved, DomainError> {
         let ne = |o: &Option<String>| o.as_deref().filter(|s| !s.is_empty()).map(str::to_owned);
         let (device, byod) = match (ne(&self.udid), ne(&self.enrollment_id)) {

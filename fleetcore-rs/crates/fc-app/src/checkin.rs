@@ -10,7 +10,7 @@ use fc_store::cert_auth;
 pub enum CheckInReply {
     /// An empty 200.
     Empty,
-    /// The bootstrap token, opened. (No escrowed token is `Empty`, as in NanoMDM.)
+    /// The bootstrap token, opened. (No escrowed token is `Empty`.)
     BootstrapToken(Vec<u8>),
     /// The answer to a `DeclarativeManagement` request: a JSON document the device reads (tokens, declaration items or a
     /// declaration). A status report is answered `Empty`.

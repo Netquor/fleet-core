@@ -82,7 +82,7 @@ fn parent_of(r: &Resolved) -> (Option<&str>, &'static str) {
     (r.parent.as_ref().map(|p| p.as_str()), kind.as_str())
 }
 
-/// Authenticate, as NanoMDM does it: the enrollment is recorded and disabled, its push token, push magic, unlock
+/// Authenticate: the enrollment is recorded and disabled, its push token, push magic, unlock
 /// token, bootstrap token and tally are cleared, its user channels are disabled the same way, and the pending
 /// commands of the device and its user channels are dropped (Apple starts a fresh enrollment). Sends
 /// `fleetcore_invalidate` for the device. Recording the certificate is `cert_auth::replace`'s job.

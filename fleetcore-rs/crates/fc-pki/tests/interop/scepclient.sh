@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Acceptance test: the reference SCEP client the Go fleetcore depends on (micromdm/scep scepclient v2.3.0)
+# Acceptance test: a widely used open-source SCEP client (scepclient v2.3.0, installed below)
 # enrolls against examples/scep_server.rs, which is nothing but fc-pki's public API behind tiny_http.
 #
 #   scripts/remote.sh pki bash crates/fc-pki/tests/interop/scepclient.sh

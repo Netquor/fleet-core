@@ -95,7 +95,7 @@ async fn the_management_api_needs_the_key() {
 #[tokio::test]
 async fn the_device_endpoints_do_not_take_the_api_key_and_refuse_without_a_certificate() {
     let r = router();
-    // 400, not 401: a 401 has meaning in the MDM protocol and may make a device unenroll (NanoMDM answers 400 too).
+    // 400, not 401: a 401 has meaning in the MDM protocol and may make a device unenroll.
     for uri in ["/mdm", "/checkin"] {
         let req = Request::put(uri).header(header::CONTENT_TYPE, "application/x-apple-aspen-mdm-checkin").body(Body::from("<plist/>")).unwrap();
         assert_eq!(send(&r, req).await.0, StatusCode::BAD_REQUEST, "{uri}");

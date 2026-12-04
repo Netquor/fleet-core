@@ -22,7 +22,7 @@ use std::time::Instant;
 const CHECKIN_TYPE: &str = "application/x-apple-aspen-mdm-checkin";
 
 /// What a missing or refused certificate is answered with: 400, never 401. A 401 has meaning in the MDM protocol and
-/// may make a device unenroll itself, so NanoMDM deliberately answers 400 here (`http/mdm/mdm_cert.go`); so do we.
+/// may make a device unenroll itself, so the answer here is deliberately 400.
 /// A device told 400 simply tries again later, which is also right once a person has approved a certificate exception.
 const NOT_AUTHENTICATED: StatusCode = StatusCode::BAD_REQUEST;
 

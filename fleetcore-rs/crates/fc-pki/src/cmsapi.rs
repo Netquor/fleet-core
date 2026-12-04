@@ -105,7 +105,7 @@ pub fn smime_unwrap(text: &str) -> Result<Vec<u8>, CmsError> {
 }
 
 /// Takes the JSON out of what the Apple Business token decrypts to (an S/MIME-like wrapper: header lines, then
-/// the JSON between `-----BEGIN MESSAGE-----` and `-----END MESSAGE-----`), as nanodep's `UnwrapTokenJSON` does.
+/// the JSON between `-----BEGIN MESSAGE-----` and `-----END MESSAGE-----`).
 pub fn unwrap_token_json(wrapped: &[u8]) -> Result<Vec<u8>, CmsError> {
     let text = std::str::from_utf8(wrapped).map_err(|_| CmsError::Smime("not text".into()))?;
     let mut lines = text.lines();

@@ -1,6 +1,6 @@
 # fleetcore (Rust)
 
-Status: milestone 1 of a rewrite, plus operations (typed commands with bulk enqueue, workflows, the vault, Apps and Books, `migrate-from`; milestone 4), desired state (groups, blueprints, declarative management; milestone 3), enrollment (certificate authority, SCEP, enrollment codes and profiles, Apple Business; milestone 2a) and ACME with Apple's device attestation, account-driven enrollment and the restricted command set of a User Enrollment (milestone 2b). It has not been run against real Apple devices. The Go code in the parent directory is still the reference for behavior until each piece here replaces it.
+Status: all four milestones of the rewrite are built: the MDM core (1), enrollment with the certificate authority, SCEP, Apple Business, ACME device attestation and account-driven enrollment (2), desired state with groups, blueprints and declarative management (3), and operations with typed commands, workflows, the vault, Apps and Books and `migrate-from` (4). It has not been run against real Apple devices or Apple's services. The Go code in the parent directory is still what runs in production.
 
 fleetcore is an Apple MDM server in one binary, on one PostgreSQL database. One instance is one organization. Every instance is the same and holds no state of its own, so one process or many behind a load balancer work the same way. See `ARCHITECTURE.md` for the design and the rules that keep it that way.
 
@@ -75,7 +75,7 @@ Device endpoints (called by enrolled devices):
 | `GET /readyz` | Readiness: 200 when the database answers and the notification listener is connected; otherwise 503 with `database unavailable` or `notification listener not connected` |
 | `GET /metrics` | Prometheus text format. Needs the API key (Bearer or Basic) unless the setting `metrics.public` is on. See "Metrics" below |
 
-A device whose certificate is missing, not on record or refused is answered **400, never 401**. In the MDM protocol a 401 has meaning and may make a device unenroll, so NanoMDM answers 400 here and so do we. (The management API is different: a missing or wrong API key is 401 / `unauthenticated`.)
+A device whose certificate is missing, not on record or refused is answered **400, never 401**. In the MDM protocol a 401 has meaning and may make a device unenroll, so fleetcore answers 400 here. (The management API is different: a missing or wrong API key is 401 / `unauthenticated`.)
 
 Management API: Connect, served at `/fleetcore.v1.<Service>/<Method>`, with the contract in `proto/fleetcore/v1/fleetcore.proto`. Send the API key (`FLEETCORE_API_KEY`) as the HTTP Basic password or as `Authorization: Bearer <key>`. Example, calling `SystemService/Version` on a running instance:
 
@@ -540,3 +540,15 @@ curl -sS -X POST http://127.0.0.1:9000/fleetcore.v1.CertExceptionService/Decide 
 Name your consumer in `StreamEventsRequest.consumer` (a short name such as `fleet`: letters, digits, `.`, `-`, `_`; empty means `anonymous`). Every stream of one consumer shares the name, one per shard, and the metrics report how far behind each is (see "Metrics"). Name the consumer, never the connection.
 
 See the "Settings" and "Certificate exceptions" sections of `ARCHITECTURE.md`.
+
+## Acknowledgments
+
+fleetcore's Go predecessor was built on NanoMDM, and this rewrite keeps wire and identifier compatibility with it. Its design and protocol handling also learned from NanoDEP and MicroMDM's SCEP server. All three are MIT-licensed open-source projects; our thanks to their authors. No code from them is included in this Rust workspace. NanoMDM's notice, which covers the Go code beside this directory, is reproduced here:
+
+> Copyright 2021 Jesse Peterson
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

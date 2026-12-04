@@ -1,6 +1,6 @@
 # fleetcore in Rust: architecture
 
-fleetcore is a whole Apple MDM in one binary on one PostgreSQL database. This directory is its rewrite in Rust. The Go code beside it (NanoMDM and `fleetcore/`) stays the reference for behavior until each piece here replaces it.
+fleetcore is a whole Apple MDM in one binary on one PostgreSQL database. This directory is its rewrite in Rust. The Go code beside it stays the reference for behavior until each piece here replaces it.
 
 ## Decisions
 
@@ -176,7 +176,7 @@ Anything an instance caches from the database is dropped by notification, not le
 
 By default one certificate serves one device, and a device is only accepted with a certificate on record for it. Two situations break that: a certificate that already serves another device (a shared identity in a hand-made profile, a device restored from another's backup, a migration), and an enrolled device with no certificate on record (enrollments imported from another server). What happens is a setting for each (`auth.duplicate_certificates`, `auth.missing_certificate`): `refuse`, `review` (the default) or `allow`.
 
-A refused request is answered 400, not 401: a 401 has meaning in the MDM protocol and may make a device unenroll, so NanoMDM answers 400 for a missing or refused certificate and so does fleetcore. With `review` the request is refused and recorded in `cert_exceptions`, once per device and certificate, with a count and the devices in conflict. `CertExceptionService` lists them and approves or denies one, several or all pending. The device's next attempt after an approval is accepted and the certificate is put on record, so it is not asked again. Recording is throttled so a device that retries in a loop is not a write per request. The edge passes the certificate's subject with the request (`fc_app::DeviceCert`), taken from the certificate it already parsed to verify the request, and it is stored with the exception so a person can tell what they are deciding.
+A refused request is answered 400, not 401: a 401 has meaning in the MDM protocol and may make a device unenroll, so fleetcore answers 400 for a missing or refused certificate. With `review` the request is refused and recorded in `cert_exceptions`, once per device and certificate, with a count and the devices in conflict. `CertExceptionService` lists them and approves or denies one, several or all pending. The device's next attempt after an approval is accepted and the certificate is put on record, so it is not asked again. Recording is throttled so a device that retries in a loop is not a write per request. The edge passes the certificate's subject with the request (`fc_app::DeviceCert`), taken from the certificate it already parsed to verify the request, and it is stored with the exception so a person can tell what they are deciding.
 
 ## The event feed
 
@@ -423,7 +423,7 @@ The names of the keys in the answers to the common commands and the secret keys 
 
 ## Milestones
 
-1. **The MDM core** (this milestone, replaces NanoMDM): check-in, command queue, reports, wake-ups, the push certificate, the event feed, the management API, on Postgres. Done when a simulated device can enroll, receive a command and answer it against two instances sharing one database.
+1. **The MDM core** (replaces the Go MDM core): check-in, command queue, reports, wake-ups, the push certificate, the event feed, the management API, on Postgres. Done when a simulated device can enroll, receive a command and answer it against two instances sharing one database.
 2. **Identity**, in two parts:
    - **2a:** certificate authority, SCEP, enrollment codes and profiles, the own-certificate rule, certificate revocation, and Apple Business (Automated Device Enrollment): server tokens, the device sync, enrollment profiles and the device in Setup Assistant (done: see "Enrollment" and "Apple Business"; never run against Apple itself).
    - **2b:** ACME with Apple's device attestation, and account-driven enrollment (User Enrollment, account-driven device enrollment), with the restricted command set of a User Enrollment (done: see "ACME with device attestation", "Account-driven enrollment" and "What each kind of enrollment may be sent"; never run against a real device).

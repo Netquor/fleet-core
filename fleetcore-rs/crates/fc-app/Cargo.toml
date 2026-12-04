@@ -9,6 +9,7 @@ rust-version.workspace = true
 fc-domain.workspace = true
 fc-store.workspace = true
 arc-swap = "1"
+prometheus-client = "0.26"
 async-trait.workspace = true
 moka.workspace = true
 serde_json.workspace = true

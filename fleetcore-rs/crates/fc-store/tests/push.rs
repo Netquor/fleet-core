@@ -255,7 +255,7 @@ async fn the_sweep_reads_the_pending_index_not_the_queue_history() {
     .fetch_all(&mut *c)
     .await
     .unwrap();
-    assert_eq!(partial.len(), 64, "one partial index per partition");
+    assert_eq!(partial.len(), 128, "two partial indexes per partition: pending rows by enrollment, and by queue time (for the age of the oldest)");
     let mut tx = sqlx::Connection::begin(&mut *c).await.unwrap();
     sqlx::query("SET LOCAL enable_seqscan = off").execute(&mut *tx).await.unwrap();
     let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {}", p::ENQUEUE_STALE_SQL))
@@ -270,4 +270,17 @@ async fn the_sweep_reads_the_pending_index_not_the_queue_history() {
     assert!(!plan.contains("Seq Scan on command_queue"), "{plan}");
     assert!(partial.iter().any(|n| plan.contains(n.as_str())), "the plan should use the pending partial index:\n{plan}");
     tx.rollback().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_stats_count_waiting_wake_ups_and_age_the_oldest_due() {
+    let pool = pool().await;
+    let mut c = pool.acquire().await.unwrap();
+    let d = id(&uniq("pushstat"));
+    seed(&pool, std::slice::from_ref(&d)).await;
+    let past = time::OffsetDateTime::now_utc() - time::Duration::hours(2);
+    p::enqueue_push(&mut c, std::slice::from_ref(&d), past).await.unwrap();
+    let (depth, oldest_due) = p::queue_stats(&mut c).await.unwrap();
+    assert!(depth >= 1);
+    assert!(oldest_due.expect("one is due") >= 7199.0, "{oldest_due:?}");
 }

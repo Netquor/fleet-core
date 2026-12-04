@@ -1,4 +1,5 @@
 use crate::coherence::{Coherence, ListenerStatus};
+use crate::metrics::Metrics;
 use crate::identity::AuthorityHolder;
 use crate::ports::{AuthorityFactory, Clock, Pusher, Sealer};
 use crate::rules::{self, CertCase, CertPolicies, CertVerdict};
@@ -9,6 +10,8 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use fc_domain::{EnrollmentId, Resolved};
 use fc_store::cert_auth::{self, CertFacts};
 use fc_store::{enrollments, PgConnection, PgPool};
+use sqlx::pool::PoolConnection;
+use sqlx::{Postgres, Transaction};
 use moka::future::Cache;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -16,8 +19,34 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 
+/// Which kind of caller a use case is serving, which decides how long it may wait for a database connection
+/// (`device.db_wait_ms`, `api.db_wait_ms`) and how the wait is labeled in the metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbClass {
+    /// A device request: refused fast, so a storm queues at the load balancer and not in this process.
+    Device,
+    /// A management call.
+    Api,
+    /// The workers and the notification listener.
+    Background,
+}
+
+impl DbClass {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::Api => "api",
+            Self::Background => "background",
+        }
+    }
+}
+
+/// How long a worker may wait for a connection. Workers retry on their own schedule, so this only bounds a stuck one.
+const BACKGROUND_DB_WAIT: Duration = Duration::from_secs(10);
+
 pub(crate) struct Inner {
     pub pool: PgPool,
+    pub metrics: Arc<Metrics>,
     pub pusher: Arc<dyn Pusher>,
     pub clock: Arc<dyn Clock>,
     pub sealer: Arc<dyn Sealer>,
@@ -31,11 +60,17 @@ pub(crate) struct Inner {
     /// When the last idle event of an enrollment was written by this instance.
     pub idle_seen: Cache<EnrollmentId, Instant>,
     seen: Mutex<HashSet<EnrollmentId>>,
+    /// Commands handed out and not yet recorded as sent (see `App::flush_sent`).
+    pub sent: Mutex<Vec<(EnrollmentId, String)>>,
     /// A refused request is written to `cert_exceptions` at most once a minute per device and certificate.
     pub exception_throttle: Cache<Vec<u8>, ()>,
     /// How many times this instance wrote a refused request to the database (a metric, and what tests count).
     pub exception_writes: AtomicU64,
     pub push_wake: Notify,
+    /// Shards (bit i is shard i) that have events written since the readers were last told, and what wakes the task
+    /// that tells them.
+    pub dirty_shards: AtomicU64,
+    pub events_written: Notify,
     pub events: Arc<EventSignals>,
     /// Set once by the binary; without it the instance has no authority and enrollment is not available.
     pub authority_factory: OnceLock<Arc<dyn AuthorityFactory>>,
@@ -83,6 +118,7 @@ impl<'a> DeviceCert<'a> {
 #[derive(Clone)]
 pub struct App {
     pub(crate) inner: Arc<Inner>,
+    pub(crate) class: DbClass,
 }
 
 impl App {
@@ -96,7 +132,9 @@ impl App {
         let exception_throttle = Cache::builder().max_capacity(100_000).time_to_live(Duration::from_secs(60)).build();
         let settings = ArcSwap::from_pointee(Settings::build(&cfg, &[]));
         Self {
+            class: DbClass::Api,
             inner: Arc::new(Inner {
+                metrics: Arc::new(Metrics::new()),
                 pool,
                 pusher,
                 clock,
@@ -108,9 +146,12 @@ impl App {
                 settings_version: watch::channel(0).0,
                 idle_seen,
                 seen: Mutex::new(HashSet::new()),
+                sent: Mutex::new(Vec::new()),
                 exception_throttle,
                 exception_writes: AtomicU64::new(0),
                 push_wake: Notify::new(),
+                dirty_shards: AtomicU64::new(0),
+                events_written: Notify::new(),
                 events: Arc::new(EventSignals::new()),
                 authority_factory: OnceLock::new(),
                 authority: ArcSwapOption::empty(),
@@ -120,6 +161,53 @@ impl App {
 
     pub fn pool(&self) -> &PgPool {
         &self.inner.pool
+    }
+
+    /// The same app serving device requests: a wait for a database connection is bounded by `device.db_wait_ms`.
+    pub fn for_devices(&self) -> App {
+        self.with_class(DbClass::Device)
+    }
+
+    /// The same app for workers and the listener (a wait is bounded by a fixed ten seconds).
+    pub(crate) fn for_background(&self) -> App {
+        self.with_class(DbClass::Background)
+    }
+
+    fn with_class(&self, class: DbClass) -> App {
+        App { inner: self.inner.clone(), class }
+    }
+
+    /// How long this caller may wait for a database connection.
+    fn db_wait(&self) -> Duration {
+        let s = self.inner.settings.load();
+        match self.class {
+            DbClass::Device => s.device_db_wait,
+            DbClass::Api => s.api_db_wait,
+            DbClass::Background => BACKGROUND_DB_WAIT,
+        }
+    }
+
+    /// A pooled connection, or `AppError::Unavailable` when none is free within this caller's budget. The wait is
+    /// measured, and one that runs out is counted; a refused call has done nothing and holds nothing. This is the
+    /// only way the use cases take a connection, so no request waits on the pool for longer than its budget.
+    pub(crate) async fn acquire(&self) -> Result<PoolConnection<Postgres>> {
+        let budget = self.db_wait();
+        let started = Instant::now();
+        let got = tokio::time::timeout(budget, self.inner.pool.acquire()).await;
+        self.inner.metrics.acquired(self.class, started.elapsed());
+        match got {
+            Ok(conn) => Ok(conn?),
+            Err(_) => {
+                self.inner.metrics.acquire_timed_out(self.class);
+                Err(AppError::Unavailable(format!("no database connection was free within {} ms", budget.as_millis())))
+            }
+        }
+    }
+
+    /// Like [`App::acquire`], then `BEGIN`.
+    pub(crate) async fn begin(&self) -> Result<Transaction<'static, Postgres>> {
+        let conn = self.acquire().await?;
+        Ok(Transaction::begin(conn, None).await?)
     }
 
     /// Wake-ups for event readers, signalled by the notification listener (see [`EventSignals`]). The edge's open
@@ -171,7 +259,7 @@ impl App {
         let mut changed = 0;
         for (i, chunk) in batch.chunks(size).enumerate() {
             let res = async {
-                let mut c = self.inner.pool.acquire().await?;
+                let mut c = self.acquire().await?;
                 Ok::<_, AppError>(enrollments::touch_last_seen(&mut c, chunk, now).await?)
             }
             .await;
@@ -212,7 +300,7 @@ impl App {
             self.ensure_settings().await?;
             let own = self.check_own_certificate(cert).await?;
             let policies = self.policies();
-            let mut tx = self.inner.pool.begin().await?;
+            let mut tx = self.begin().await?;
             lock_cert(&mut tx, cert.sha256).await?;
             let mut facts = cert_auth::facts(&mut tx, device, cert.sha256).await?;
             if let Some(refused) = self.revoked_or_bound_elsewhere(&mut facts, own.as_ref(), device) {
@@ -251,11 +339,13 @@ impl App {
         if use_cache {
             let ttl = self.inner.settings.load().auth_cache_ttl;
             if co.hit(cert.sha256, device.as_str(), &stamp, ttl).await {
+                self.inner.metrics.cache_hit();
                 return Ok(());
             }
         }
+        self.inner.metrics.cache_miss();
         let on_record = {
-            let mut c = self.inner.pool.acquire().await?;
+            let mut c = self.acquire().await?;
             cert_auth::is_associated(&mut c, device, cert.sha256).await?
         };
         if on_record {
@@ -273,7 +363,7 @@ impl App {
         self.ensure_settings().await?;
         let policies = self.policies();
         let facts = {
-            let mut c = self.inner.pool.acquire().await?;
+            let mut c = self.acquire().await?;
             cert_auth::facts(&mut c, device, cert.sha256).await?
         };
         // A certificate the authority issued and then revoked is never let back in, whatever the policies say.
@@ -285,7 +375,7 @@ impl App {
             CertVerdict::Accept => Ok(()),
             CertVerdict::AcceptAndAssociate => {
                 // Look again under the certificate's lock, so two devices cannot both be given it.
-                let mut tx = self.inner.pool.begin().await?;
+                let mut tx = self.begin().await?;
                 lock_cert(&mut tx, cert.sha256).await?;
                 let facts = cert_auth::facts(&mut tx, device, cert.sha256).await?;
                 if facts.revoked {

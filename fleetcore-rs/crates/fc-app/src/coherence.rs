@@ -75,6 +75,11 @@ impl Coherence {
         }
     }
 
+    /// Certificates cached now (approximate: the cache settles its counts lazily).
+    pub fn entries(&self) -> u64 {
+        self.cache.entry_count()
+    }
+
     pub fn connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
     }

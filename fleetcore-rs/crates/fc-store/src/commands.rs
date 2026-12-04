@@ -62,6 +62,45 @@ pub async fn next(conn: &mut PgConnection, id: &EnrollmentId, include_not_now: b
         .transpose()
 }
 
+/// The command [`next`] would hand out, without writing anything: a read-only statement, so a device that has nothing
+/// to do and a device that is handed a command both cost no commit. The caller records that the command was sent with
+/// [`mark_sent`], in a batch, when it suits.
+pub async fn peek_next(conn: &mut PgConnection, id: &EnrollmentId, include_not_now: bool) -> Result<Option<Command>> {
+    let row = sqlx::query(
+        "SELECT c.uuid, c.request_type, c.payload
+         FROM (SELECT command_uuid FROM command_queue
+               WHERE enrollment_id = $1 AND state IN ('queued', 'not_now') AND (state = 'queued' OR $2)
+               ORDER BY (state = 'not_now'), seq LIMIT 1) n
+         JOIN commands c ON c.uuid = n.command_uuid",
+    )
+    .bind(id.as_str())
+    .bind(include_not_now)
+    .fetch_optional(conn)
+    .await?;
+    row.map(|r| Ok(Command { uuid: r.try_get("uuid")?, request_type: r.try_get("request_type")?, payload: r.try_get("payload")? }))
+        .transpose()
+}
+
+/// Sets `sent_at` on the queue rows `(enrollment, command)` in one statement, in key order so concurrent callers lock in
+/// the same order. Returns the rows changed (a row answered and deleted meanwhile is simply not there).
+pub async fn mark_sent(conn: &mut PgConnection, sent: &[(EnrollmentId, String)]) -> Result<u64> {
+    if sent.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<&str> = sent.iter().map(|(i, _)| i.as_str()).collect();
+    let uuids: Vec<&str> = sent.iter().map(|(_, u)| u.as_str()).collect();
+    let r = sqlx::query(
+        "UPDATE command_queue q SET sent_at = now()
+         FROM (SELECT DISTINCT e, u FROM unnest($1::text[], $2::text[]) AS t(e, u) ORDER BY e, u) t
+         WHERE q.enrollment_id = t.e AND q.command_uuid = t.u",
+    )
+    .bind(ids)
+    .bind(uuids)
+    .execute(conn)
+    .await?;
+    Ok(r.rows_affected())
+}
+
 /// Locks the queue row of a command and returns its state and request type. Call inside a transaction, then
 /// [`finish`].
 pub async fn state_for_update(conn: &mut PgConnection, id: &EnrollmentId, command_uuid: &str) -> Result<Option<(QueueState, String)>> {
@@ -167,4 +206,19 @@ pub async fn clear_pending(conn: &mut PgConnection, id: &EnrollmentId) -> Result
         .execute(conn)
         .await?;
     Ok(r.rows_affected())
+}
+
+/// What the command queue holds that has not been answered, read from the partial indexes on pending rows: how many
+/// queue rows are pending (`queued` or `not_now`) and how old the oldest one is, in seconds (`None` when nothing is
+/// pending). This is the source of the queue gauges: it is read from the database each time, never counted in memory.
+pub async fn pending_stats(conn: &mut PgConnection) -> Result<(u64, Option<f64>)> {
+    let row = sqlx::query(
+        "SELECT (SELECT count(*) FROM command_queue WHERE state IN ('queued', 'not_now')) AS pending,
+                (SELECT extract(epoch FROM now() - queued_at)::float8 FROM command_queue
+                 WHERE state IN ('queued', 'not_now') ORDER BY queued_at LIMIT 1) AS oldest",
+    )
+    .fetch_one(conn)
+    .await?;
+    let pending: i64 = row.try_get("pending")?;
+    Ok((pending as u64, row.try_get("oldest")?))
 }

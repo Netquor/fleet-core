@@ -3,7 +3,7 @@ use crate::rules::{self, CertVerdict};
 use crate::{App, AppError, DeviceCert, Result};
 use fc_domain::{CheckIn, EnrollmentId, Event, EventKind, Identity, Resolved};
 use fc_store::enrollments::{self, AuthenticateInfo, TokenInfo};
-use fc_store::{cert_auth, events};
+use fc_store::cert_auth;
 
 /// What the device is told in answer to a check-in message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,21 +55,21 @@ impl App {
             CheckIn::TokenUpdate(t) => {
                 let sealed = t.unlock_token.as_deref().map(|u| self.inner.sealer.seal(u));
                 let info = TokenInfo { topic: &t.topic, token: &t.token, push_magic: &t.push_magic, unlock_token: sealed.as_deref() };
-                let mut tx = self.inner.pool.begin().await?;
+                let mut tx = self.begin().await?;
                 let tally = enrollments::token_update(&mut tx, &who, &info).await?;
                 let raw = if t.unlock_token.is_some() { None } else { Some(raw) };
                 let mut payload = serde_json::json!({ "first": tally == 1 });
                 with_params(&mut payload, cert);
-                events::append(&mut tx, &event(EventKind::TokenUpdate, id, payload, raw)).await?;
+                self.append_event(&mut tx, &event(EventKind::TokenUpdate, id, payload, raw)).await?;
                 tx.commit().await?;
                 Ok(CheckInReply::Empty)
             }
             CheckIn::CheckOut => {
-                let mut tx = self.inner.pool.begin().await?;
+                let mut tx = self.begin().await?;
                 if enrollments::checkout(&mut tx, id).await? {
                     let mut payload = serde_json::json!({});
                     with_params(&mut payload, cert);
-                    events::append(&mut tx, &event(EventKind::Checkout, id, payload, Some(raw))).await?;
+                    self.append_event(&mut tx, &event(EventKind::Checkout, id, payload, Some(raw))).await?;
                 }
                 tx.commit().await?;
                 // The device's certificates were deleted with the check-out.
@@ -78,19 +78,19 @@ impl App {
             }
             CheckIn::SetBootstrapToken { token } => {
                 let sealed = self.inner.sealer.seal(&token);
-                let mut tx = self.inner.pool.begin().await?;
+                let mut tx = self.begin().await?;
                 if !enrollments::set_bootstrap_token(&mut tx, id, &sealed).await? {
                     return Err(AppError::NotFound(format!("enrollment {id}")));
                 }
                 let mut payload = serde_json::json!({});
                 with_params(&mut payload, cert);
-                events::append(&mut tx, &event(EventKind::BootstrapToken, id, payload, None)).await?;
+                self.append_event(&mut tx, &event(EventKind::BootstrapToken, id, payload, None)).await?;
                 tx.commit().await?;
                 Ok(CheckInReply::Empty)
             }
             CheckIn::GetBootstrapToken => {
                 let sealed = {
-                    let mut c = self.inner.pool.acquire().await?;
+                    let mut c = self.acquire().await?;
                     enrollments::get_bootstrap_token(&mut c, id).await?
                 };
                 match sealed {
@@ -125,7 +125,7 @@ impl App {
         // recorded for one that does not.
         let own = if who.kind.is_device_channel() { self.check_own_certificate(cert).await? } else { None };
         let policies = self.policies();
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.begin().await?;
         if who.kind.is_device_channel() {
             lock_cert(&mut tx, cert.sha256).await?;
             let mut facts = cert_auth::facts(&mut tx, device, cert.sha256).await?;
@@ -152,7 +152,7 @@ impl App {
             }
         }
         with_params(&mut payload, cert);
-        events::append(&mut tx, &event(EventKind::Authenticate, &who.id, payload, Some(raw))).await?;
+        self.append_event(&mut tx, &event(EventKind::Authenticate, &who.id, payload, Some(raw))).await?;
         tx.commit().await?;
         self.forget_cached(device.as_str()).await;
         self.touch(&who.id);

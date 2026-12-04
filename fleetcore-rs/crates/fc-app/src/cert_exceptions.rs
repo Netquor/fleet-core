@@ -4,7 +4,6 @@ use crate::rules::clamp_limit;
 use crate::{App, AppError, DeviceCert, Result};
 use fc_domain::{EnrollmentId, Event, EventKind};
 use fc_store::cert_exceptions::{self as store, Decision, ExceptionReason, ExceptionState, Target};
-use fc_store::events;
 use serde_json::json;
 
 pub use fc_store::cert_exceptions::{CertException, Decision as ExceptionDecision, ExceptionReason as CertExceptionReason, ExceptionState as CertExceptionState};
@@ -48,7 +47,7 @@ impl App {
         }
         self.inner.exception_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let res = async {
-            let mut tx = self.inner.pool.begin().await?;
+            let mut tx = self.begin().await?;
             let recorded = store::record(&mut tx, device, cert.sha256, cert.subject.unwrap_or(CERT_SUBJECT_NOT_PROVIDED), reason, conflicts).await?;
             if let Some(r) = recorded.filter(|r| r.created) {
                 let payload = json!({
@@ -58,7 +57,7 @@ impl App {
                     "conflicts": conflicts.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
                     "cert_sha256": hex(cert.sha256),
                 });
-                events::append(&mut tx, &Event { kind: EventKind::CertException, enrollment_id: device.clone(), payload, raw: None }).await?;
+                self.append_event(&mut tx, &Event { kind: EventKind::CertException, enrollment_id: device.clone(), payload, raw: None }).await?;
             }
             tx.commit().await?;
             Ok::<_, AppError>(())
@@ -74,7 +73,7 @@ impl App {
     /// `after_id`. A `limit` of zero or less means 100; the most is 1 000.
     pub async fn list_cert_exceptions(&self, state: Option<ExceptionState>, limit: i64, after_id: Option<i64>) -> Result<Vec<CertException>> {
         let limit = if limit <= 0 { DEFAULT_PAGE } else { clamp_limit(limit, MAX_PAGE) };
-        let mut c = self.inner.pool.acquire().await?;
+        let mut c = self.acquire().await?;
         Ok(store::list(&mut c, state, limit, after_id).await?)
     }
 
@@ -90,7 +89,7 @@ impl App {
             DecideTarget::AllPending => &[],
         };
         let t = if matches!(target, DecideTarget::AllPending) { Target::AllPending } else { Target::Ids(ids) };
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.begin().await?;
         let d = store::decide(&mut tx, t, decision, note, actor).await?;
         if d.decided > 0 {
             let payload = json!({
@@ -102,7 +101,7 @@ impl App {
                 "actor": actor,
                 "note": note,
             });
-            events::append(&mut tx, &Event { kind: EventKind::CertException, enrollment_id: EnrollmentId(String::new()), payload, raw: None }).await?;
+            self.append_event(&mut tx, &Event { kind: EventKind::CertException, enrollment_id: EnrollmentId(String::new()), payload, raw: None }).await?;
         }
         tx.commit().await?;
         Ok((d.decided, d.unknown))

@@ -9,7 +9,7 @@ use crate::Shared;
 use fc_api::connectrpc::error::ConnectError;
 use fc_api::connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream};
 use fc_api::v1::*;
-use fc_app::{App, EventSignals};
+use fc_app::{App, EventSignals, StreamGuard};
 use fc_domain::event::EVENT_SHARDS;
 use fc_domain::EventKind;
 use futures::stream;
@@ -43,7 +43,10 @@ impl EventService for Events {
             .collect::<Result<Vec<_>, _>>()?;
         let cfg = &self.0.cfg;
         let max_batch = if req.max_batch == 0 { cfg.event_default_batch } else { req.max_batch.min(cfg.event_max_batch) }.max(1);
+        // Registered for the lag metrics from here until the stream is dropped (finished, failed or the client left).
+        let guard = self.0.app.metrics().open_stream(&req.consumer, req.shard as u16, after);
         let state = Tail {
+            guard,
             app: self.0.app.clone(),
             signals: self.0.app.event_signals(),
             stop: self.0.stop.subscribe(),
@@ -67,6 +70,8 @@ impl EventService for Events {
 
 /// Everything one open stream owns. It borrows nothing from the request.
 struct Tail {
+    /// Tells the metrics where this stream is, and leaves them when it is dropped.
+    guard: StreamGuard,
     app: App,
     signals: Arc<EventSignals>,
     stop: watch::Receiver<bool>,
@@ -100,6 +105,16 @@ fn tail(state: Tail) -> impl futures::Stream<Item = Result<EventBatch, ConnectEr
             tokio::pin!(notified);
 
             match st.app.read_events(st.shard, st.cursor, st.max_batch, &st.kinds).await {
+                // The database is busy or away for a moment: a reader of a long-lived stream waits and tries again, it does
+                // not end the stream (the consumer would only reconnect into the same trouble).
+                Err(fc_app::AppError::Unavailable(why)) => {
+                    tracing::warn!(shard = st.shard, error = %why, "event stream: the database is unavailable; trying again shortly");
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        _ = st.stop.changed() => return None,
+                    }
+                    continue;
+                }
                 Err(e) => {
                     st.failed = true;
                     return Some((Err(connect_err(e)), st));
@@ -109,6 +124,7 @@ fn tail(state: Tail) -> impl futures::Stream<Item = Result<EventBatch, ConnectEr
                     st.cursor = Some((last.txid, last.seq as i64));
                     st.rechecks = 0;
                     st.last_sent = Instant::now();
+                    st.guard.sent(rows.len(), st.cursor);
                     let batch = EventBatch { events: rows.into_iter().map(event).collect(), cursor: last.into(), ..Default::default() };
                     return Some((Ok(batch), st));
                 }
@@ -122,6 +138,7 @@ fn tail(state: Tail) -> impl futures::Stream<Item = Result<EventBatch, ConnectEr
                 _ = tokio::time::sleep(wait) => st.rechecks = st.rechecks.saturating_sub(1),
                 _ = tokio::time::sleep_until(heartbeat_at) => {
                     st.last_sent = Instant::now();
+                    st.guard.sent(0, st.cursor);
                     let cursor = st.cursor.map(|(txid, seq)| EventCursor { txid, seq: seq as u64, ..Default::default() });
                     return Some((Ok(EventBatch { cursor: cursor.into(), ..Default::default() }), st));
                 }

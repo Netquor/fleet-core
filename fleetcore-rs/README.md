@@ -67,6 +67,7 @@ Device endpoints (called by enrolled devices):
 | `GET` or `POST /scep` | SCEP (`operation=GetCACaps`, `GetCACert`, `PKIOperation`): how a device gets its certificate |
 | `GET /healthz` | Liveness: the process is up |
 | `GET /readyz` | Readiness: 200 when the database answers and the notification listener is connected; otherwise 503 with `database unavailable` or `notification listener not connected` |
+| `GET /metrics` | Prometheus text format. Needs the API key (Bearer or Basic) unless the setting `metrics.public` is on. See "Metrics" below |
 
 A device whose certificate is missing, not on record or refused is answered **400, never 401**. In the MDM protocol a 401 has meaning and may make a device unenroll, so NanoMDM answers 400 here and so do we. (The management API is different: a missing or wrong API key is 401 / `unauthenticated`.)
 
@@ -127,6 +128,96 @@ Measured on the build VM (16 cores, release build, PostgreSQL on the same machin
 | SCEP enrollments (PKIOperation: open, decide, issue, record, reply) | about 530 per second on one instance (p50 117 ms, p99 202 ms at 64 in flight) |
 | The rest of the load test (Authenticate, TokenUpdate, Idle, Acknowledged) over two instances | about 930 and 1,020 requests per second |
 
+## Metrics
+
+`GET /metrics` serves Prometheus' text format on the main listener. It needs the API key, as a Bearer token or as the Basic password, like the management API:
+
+```sh
+curl -sS -H "Authorization: Bearer $FLEETCORE_API_KEY" http://127.0.0.1:9000/metrics
+```
+
+For a scraper inside a private network that cannot send a key, turn the key off for this endpoint only: `metrics.public` true (default false). A Prometheus scrape job with the key looks like:
+
+```yaml
+scrape_configs:
+  - job_name: fleetcore
+    authorization: { type: Bearer, credentials: "<the API key>" }   # or credentials_file
+    static_configs: [{ targets: ["mdm-1:9000", "mdm-2:9000"] }]
+```
+
+Every instance has its own numbers; scrape each (the gauges of shared state agree on all of them). The library is `prometheus-client` (0.26): each instance owns a registry, there is no global recorder, so two instances in one process (the tests do this) keep separate numbers and `fc-domain` and `fc-store` record nothing. Label values are bounded: endpoints, outcomes, message types, event kinds and Connect codes are fixed sets; request types, consumer names and method names are cleaned and capped (128, 32 and 256 distinct values, then `other`). Nothing is labeled by device, enrollment, certificate or connection.
+
+| Metric (all prefixed `fleetcore_`) | Meaning |
+| --- | --- |
+| `device_requests_total{endpoint,outcome}`, `device_request_duration_seconds{endpoint,outcome}` | Device requests. `endpoint`: `checkin`, `command`, `enroll`, `scep`. `outcome`: `ok` (2xx), `refused` (4xx: malformed, certificate not accepted), `unavailable` (503: no connection in time, too many in flight, not set up), `error` (other 5xx). Buckets: 1 ms to 10 s |
+| `checkin_messages_total{message_type,outcome}`, `checkin_duration_seconds{message_type}` | Check-ins by Apple's `MessageType` |
+| `device_refusals_total{endpoint,reason}`, `device_requests_in_flight`, `device_requests_in_flight_limit` | Requests turned away at the door (`reason="in_flight"`), and the in-flight count against its limit |
+| `management_calls_total{service,method,code}`, `management_call_duration_seconds{service,method}`, `management_auth_failures_total` | Management API calls by Connect code (`ok` on success). A stream's duration is the time to its first response |
+| `db_pool_connections`, `db_pool_idle_connections`, `db_pool_in_use_connections`, `db_pool_max_connections` | The pool: held, idle, checked out, limit |
+| `db_acquire_wait_seconds{class}`, `db_acquire_timeouts_total{class}` | Time spent waiting for a connection, and waits that ran out of their budget. `class`: `device`, `api`, `background` |
+| `commands_pending`, `commands_oldest_pending_age_seconds` | Queue rows waiting for a device, and the age of the oldest. **Read from the database** (the partial indexes on pending rows) by the sampler, never counted in memory |
+| `commands_queued_total{request_type}`, `commands_handed_out_total{request_type}`, `commands_answered_total{request_type,status}` | The command flow (`status`: Acknowledged, Error, CommandFormatError, NotNow) |
+| `push_queue_depth`, `push_oldest_due_age_seconds` | Wake-ups waiting, and how long the oldest due one has been due (from the database) |
+| `push_wakeups_total{outcome}`, `push_apns_duration_seconds` | Wake-ups by outcome (`sent`, `invalid`, `retrying`, `dropped`), and the time APNs took per batch |
+| `events_appended_total{kind}` | Events written to the outbox by this instance (counted when written) |
+| `event_streams_open`, `events_sent_total{consumer}`, `event_batches_sent_total{consumer}`, `event_batch_size`, `event_heartbeats_total` | The event streams open on this instance and what they sent |
+| `event_shard_lag_seconds{shard,consumer}`, `event_shard_lag_events{shard,consumer}` | For every open stream: the age of the oldest event it has not been sent, and how many events it has not been sent (exact to 100,000, then "at least") |
+| `event_lag_seconds{consumer}`, `event_lag_events{consumer}` | The same per consumer: the maximum age and the total count over its shards. **Alert on this** |
+| `listener_connected`, `listener_reconnects_total` | The `LISTEN` connection (the certificate cache is used only while it is up) |
+| `auth_cache_hits_total`, `auth_cache_misses_total`, `auth_cache_entries` | The certificate authorization cache |
+| `settings_reloads_total` | Settings snapshot reloads |
+| `build_info{version,commit,built}` | Always 1; says which build this is |
+| `uptime_seconds`, `tokio_workers`, `tokio_alive_tasks`, `tokio_global_queue_depth`, `sampler_errors_total` | The process and its runtime |
+
+The gauges of shared state (queues, event lag) are read by a sampler every `metrics.sample_seconds` (default 15) on every instance, with no lease: the values describe state all instances share, so any instance gives the same answer. The lag of an event stream is measured from the cursor of the last batch handed to the client, so a client that reads slowly shows lag once the transport's buffers are full. A stream that closes takes its series with it; to notice a consumer that has gone away, alert on `event_lag_seconds` or on its series disappearing.
+
+## Build identity
+
+The binary knows which commit and time it was built from: `fleetcore --version` prints `fleetcore 0.1.0 (commit abc1234, built 2026-12-04T12:00:00Z)`, `SystemService/Version` returns `version`, `commit` and `built`, the start-up log line carries them, and `fleetcore_build_info` exports them. `crates/fleetcore/build.rs` takes them from `FLEETCORE_BUILD_COMMIT` and `FLEETCORE_BUILD_TIME` when set, otherwise from `git` (a short hash, plus `-dirty` when the tree has uncommitted changes) and the clock, and falls back to `unknown`. A build without `.git` (the Docker build, the build VM's copy) must be given them: `scripts/remote.sh` computes the commit locally and passes it, and the Dockerfile takes build arguments:
+
+```sh
+docker build --build-arg FLEETCORE_BUILD_COMMIT=$(git rev-parse --short HEAD) \
+             --build-arg FLEETCORE_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) .
+# or, with Compose: FLEETCORE_BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose up -d --build
+```
+
+## Overload
+
+An instance protects itself instead of queuing work it cannot do. These settings are live (no restart):
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `device.db_wait_ms` | 250 | The longest a device request waits for a database connection. Past it: 503 with `Retry-After` of 15 to 45 seconds (a different value each time, so refused devices do not return together) |
+| `api.db_wait_ms` | 2000 | The same for a management call; past it the call fails with Connect code `unavailable` |
+| `device.max_in_flight` | 0 | The most device requests one instance serves at once; past it a request is answered 503 with `Retry-After` before its body is read. 0 means eight times the pool |
+
+A refused request has done no work and holds nothing; refusals are counted (`device_refusals_total`, `db_acquire_timeouts_total`, `device_requests_total{outcome="unavailable"}`). See "Overload" in `ARCHITECTURE.md` for what is refused, when and why.
+
+## The 10,000-device run
+
+`crates/fleetcore/tests/e2e.rs` has an ignored test, `load_ten_thousand_devices`, that runs 10,000 simulated devices against two instances sharing one PostgreSQL database and judges the result by four marks: the oldest event the product has not handled is younger than 120 s; a command's round trip (from the API call to the product having handled its `command_result` event) has a p95 under 30 s; a device's Idle request has a p99 under 3 s; the error rate is near zero. It enrolls the devices the real way (a code, `/enroll`, SCEP against a 2048-bit test authority from the `test-util` feature, pre-generated device keys, then Authenticate and TokenUpdate), then runs these phases against a consumer that reads all 64 shards in parallel with a cost per event:
+
+1. **steady**: every device checks in every 30 s and is sent a command about once a minute (through the API, then push, then the device answers);
+2. **reconnect storm**: every device drops and comes back within 60 s, on a new connection (TokenUpdate and Idle);
+3. **calm**;
+4. **consumer stall**: the consumer stops reading for 60 s, then resumes;
+5. **recovery**, to see how fast the backlog drains.
+
+```sh
+scripts/remote.sh obs cargo test -p fleetcore --release -- --ignored --nocapture load_ten_thousand_devices
+```
+
+It takes about fifteen minutes. The result of the run on the build VM, what it found and what was changed because of it are in `ARCHITECTURE.md`, "Overload", "Measured: 10,000 devices". Tune it with environment variables placed before `cargo` in the command: `LOAD_DEVICES` (10000), `LOAD_CHECKIN_SECONDS` (30), `LOAD_COMMAND_SECONDS` (60), `LOAD_EVENT_COST_MS` (3), `LOAD_STEADY_SECONDS` (300), `LOAD_STORM_SECONDS` (60), `LOAD_CALM_SECONDS` (45), `LOAD_STALL_SECONDS` (60), `LOAD_RECOVERY_SECONDS` (90), `LOAD_NODE_THREADS` (8), `LOAD_NODE_CONNECTIONS` (30). The run raises the open-file limit itself and uses about 80 of PostgreSQL's connections (the default limit is 100).
+
+How to read the report:
+
+- The **per-phase table** is what the simulated devices saw: requests, requests per second, latency percentiles of all requests and the p99 of Idle, then `503` (requests refused for overload) and `errors` (anything that is not 200 or 503, and connection failures).
+- **COMMANDS** shows the round trip by the phase the command was enqueued in. Commands enqueued during the stall wait for the product by construction, so they are shown but not judged.
+- **EVENTS** shows, per phase, the age of the oldest event the product had not yet handled (sampled every 2 s from the database against the product's own stored cursors, so it counts events that were sent but not yet handled) and the backlog. After the stall it says how long the product took to catch up.
+- **THE MACHINE** gives CPU seconds per phase (the load generator, each instance, PostgreSQL) and PostgreSQL's own counters. Everything runs on one machine, so the load generator, both instances and PostgreSQL compete for the same cores: read the CPU table before blaming or crediting a latency. Client-side latencies include the load generator's own scheduling delay.
+- **THE SERVER'S OWN VIEW** is read from the instances' `/metrics`: peak pool use, peak in-flight requests, histogram percentiles measured inside the server, and the queue gauges.
+- **PASS MARKS** lists each mark as PASS or FAIL, and the test fails if one does.
+
 ## Configuration
 
 Only what the process needs before it can reach the database is an environment variable:
@@ -153,7 +244,7 @@ curl -sS -X POST http://127.0.0.1:9000/fleetcore.v1.SettingsService/Update \
   -d '{"changes":[{"key":"auth.duplicate_certificates","valueJson":"\"allow\""}]}'
 ```
 
-`SettingsService/Reset` with `{"keys":["..."]}` puts settings back to their defaults. The settings include `device.cert_source` (`signature` or `header`), `device.cert_header`, `device.max_body_bytes`, `push.enabled`, `push.apns_url`, `auth.require_own_certificates`, `auth.duplicate_certificates` and `auth.missing_certificate`, `server.public_url`, `enroll.organization`, `enroll.profile_identifier`, `enroll.sign_profiles`, `enroll.open`, `enroll.challenge_seconds`, `ca.common_name`, `ca.organization` (the last two are used once, when the authority is created), `ca.device_cert_days`, and `log.format` (read once at start: logs are text until the settings are loaded).
+`SettingsService/Reset` with `{"keys":["..."]}` puts settings back to their defaults. The settings include `device.cert_source` (`signature` or `header`), `device.cert_header`, `device.max_body_bytes`, `push.enabled`, `push.apns_url`, `auth.require_own_certificates`, `auth.duplicate_certificates` and `auth.missing_certificate`, `server.public_url`, `enroll.organization`, `enroll.profile_identifier`, `enroll.sign_profiles`, `enroll.open`, `enroll.challenge_seconds`, `ca.common_name`, `ca.organization` (the last two are used once, when the authority is created), `ca.device_cert_days`, `device.db_wait_ms`, `api.db_wait_ms`, `device.max_in_flight`, `metrics.public`, `metrics.sample_seconds` (the last five are described under "Metrics" and "Overload" below), and `log.format` (read once at start: logs are text until the settings are loaded).
 
 ### Certificate exceptions
 
@@ -174,5 +265,7 @@ curl -sS -X POST http://127.0.0.1:9000/fleetcore.v1.CertExceptionService/Decide 
 ### The event stream
 
 `EventService/Stream` stays open and sends batches of events. A batch may be empty: while nothing happens the server sends a heartbeat every 15 seconds, an `EventBatch` with no events and the cursor to resume from. Clients must accept it (it keeps load balancers from closing an idle connection) and may store its cursor.
+
+Name your consumer in `StreamEventsRequest.consumer` (a short name such as `fleet`: letters, digits, `.`, `-`, `_`; empty means `anonymous`). Every stream of one consumer shares the name, one per shard, and the metrics report how far behind each is (see "Metrics"). Name the consumer, never the connection.
 
 See the "Settings" and "Certificate exceptions" sections of `ARCHITECTURE.md`.

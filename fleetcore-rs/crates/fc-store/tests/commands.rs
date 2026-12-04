@@ -164,3 +164,28 @@ async fn summary_counts_pending_and_stale() {
     let (_, _, limited) = q::summary(&mut c, Some(Duration::from_secs(1800)), 1).await.unwrap();
     assert!(limited.len() <= 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_stats_count_pending_rows_and_age_the_oldest() {
+    let pool = pool().await;
+    let mut c = pool.acquire().await.unwrap();
+    let d = id(&uniq("stats"));
+    seed(&pool, std::slice::from_ref(&d)).await;
+    let (before, _) = q::pending_stats(&mut c).await.unwrap();
+    let cmd = command(&uniq("stat"));
+    q::enqueue(&mut c, &cmd, std::slice::from_ref(&d)).await.unwrap();
+    // Other tests share the table, so only what this one changed is asserted: one more pending row (at least), and an
+    // oldest row at least as old as the one made one hour old here.
+    sqlx::query("UPDATE command_queue SET queued_at = now() - interval '1 hour' WHERE enrollment_id = $1").bind(d.as_str()).execute(&mut *c).await.unwrap();
+    let (after, oldest) = q::pending_stats(&mut c).await.unwrap();
+    assert!(after >= 1, "{before} -> {after}");
+    assert!(oldest.expect("a row is pending") >= 3599.0, "{oldest:?}");
+    // Answered, the row leaves the pending set (the count itself is shared with the other tests running).
+    assert!(q::finish(&mut c, &d, &cmd.uuid, QueueState::Acknowledged, b"ok").await.unwrap());
+    let still: i64 = sqlx::query_scalar("SELECT count(*) FROM command_queue WHERE enrollment_id = $1 AND state IN ('queued', 'not_now')")
+        .bind(d.as_str())
+        .fetch_one(&mut *c)
+        .await
+        .unwrap();
+    assert_eq!(still, 0);
+}

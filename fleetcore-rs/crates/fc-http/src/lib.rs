@@ -29,6 +29,8 @@ pub enum BuildError {
 /// What every handler shares.
 pub(crate) struct Shared {
     pub app: App,
+    /// The same app for device requests: a wait for a database connection is bounded by `device.db_wait_ms`.
+    pub device: App,
     pub cfg: HttpConfig,
     /// SHA-256 of the API key: comparing digests keeps the comparison constant-time whatever the lengths.
     pub key_digest: [u8; 32],
@@ -60,6 +62,7 @@ pub fn build(app: App, cfg: HttpConfig) -> Result<Http, BuildError> {
     let (stop, _) = watch::channel(false);
     let shared = Arc::new(Shared {
         key_digest: Sha256::digest(cfg.api_key.as_bytes()).into(),
+        device: app.for_devices(),
         app,
         cfg,
         stop,
@@ -71,14 +74,30 @@ pub fn build(app: App, cfg: HttpConfig) -> Result<Http, BuildError> {
         .route("/scep", get(enroll::scep).post(enroll::scep))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
         .with_state(shared.clone())
         .fallback_service(api::connect_router(shared.clone()).into_axum_service())
+        // Layers added later are outer: the key is checked first, then the call is measured.
+        .layer(from_fn_with_state(shared.clone(), api::measure_calls))
         .layer(from_fn_with_state(shared.clone(), api::require_key));
     Ok(Http { router, shared })
 }
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+/// `GET /metrics`: Prometheus' text format. It needs the API key (Bearer or Basic, as the management API does) unless
+/// the `metrics.public` setting is on, which is for a scraper inside a private network.
+async fn metrics(State(s): State<Arc<Shared>>, headers: axum::http::HeaderMap) -> axum::response::Response {
+    use axum::http::header::{CONTENT_TYPE, WWW_AUTHENTICATE};
+    use axum::response::IntoResponse;
+    if !s.app.settings().metrics_public && !api::key_ok(&headers, &s.key_digest) {
+        let mut r = (StatusCode::UNAUTHORIZED, "a valid API key is required: send it as the HTTP Basic password or as `Authorization: Bearer <key>`\n").into_response();
+        r.headers_mut().insert(WWW_AUTHENTICATE, axum::http::HeaderValue::from_static("Basic realm=\"fleetcore\", Bearer"));
+        return r;
+    }
+    ([(CONTENT_TYPE, fc_app::metrics::CONTENT_TYPE)], s.app.render_metrics()).into_response()
 }
 
 /// Ready when the database answers a trivial query in time and the notification listener is connected. A

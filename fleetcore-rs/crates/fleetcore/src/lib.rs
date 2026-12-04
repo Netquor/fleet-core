@@ -19,12 +19,27 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
+/// The build this binary was made from; see `build.rs`.
+pub fn build_info() -> fc_app::BuildInfo {
+    fc_app::BuildInfo {
+        version: env!("CARGO_PKG_VERSION").into(),
+        commit: env!("FLEETCORE_BUILD_COMMIT").into(),
+        built: env!("FLEETCORE_BUILD_TIME").into(),
+    }
+}
+
 pub use config::{ConfigError, DbSettings, Settings};
 pub use logging::{LogFormat, Logging};
 pub use fc_store::PgPool;
 
-/// How long a request may wait for a database connection before the caller is told 503.
-const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest anything waits for a database connection: a ceiling above every budget a setting can give
+/// (`device.db_wait_ms` and `api.db_wait_ms` are bounded by the use cases, well before this).
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Connections kept open from the start (and as a floor).
+const MIN_CONNECTIONS: u32 = 8;
+/// A connection that has sat idle this long is checked before it is handed out; a busier one is trusted. Checking every
+/// connection on every acquire costs a round trip per request, which is more than a hot request's whole query.
+const PING_IDLE_AFTER: Duration = Duration::from_secs(10);
 /// In-flight requests get this long to finish when shutdown begins.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 
@@ -37,7 +52,22 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 pub async fn connect(db: &DbSettings) -> anyhow::Result<PgPool> {
     PgPoolOptions::new()
         .max_connections(db.max_connections.saturating_add(1))
+        // Connections are opened up front, not as the first requests ask: opening one takes tens of milliseconds, which is
+        // longer than a device request may wait for one (`device.db_wait_ms`).
+        .min_connections(db.max_connections.saturating_add(1).min(MIN_CONNECTIONS))
         .acquire_timeout(ACQUIRE_TIMEOUT)
+        // sqlx pings every idle connection it hands out unless told otherwise: one extra round trip per request.
+        // A connection that went bad while in use fails its query, and is dropped; one that sat idle is pinged.
+        .test_before_acquire(false)
+        .before_acquire(|conn, meta| {
+            Box::pin(async move {
+                use sqlx::Connection;
+                if meta.idle_for >= PING_IDLE_AFTER {
+                    conn.ping().await?;
+                }
+                Ok(true)
+            })
+        })
         .connect(&db.database_url)
         .await
         .context("cannot connect to the database: check DATABASE_URL and that PostgreSQL is running")
@@ -86,6 +116,9 @@ pub struct Options {
     pub app: Option<fc_app::Config>,
     /// Adjusts the HTTP tunables after the settings have been applied.
     pub http: Option<HttpTweak>,
+    /// Starts only the notification listener, not the workers (push, last-seen, housekeeping, re-push, sampler). For
+    /// tests that count what a request costs and must not hear the workers' own queries.
+    pub listener_only: bool,
     /// Replaces the authority's cryptography (tests inject a small-key factory). Default: [`authority::PkiFactory`],
     /// whose keys are always 4096 bits and which refuses a smaller stored one.
     pub authority: Option<Arc<dyn fc_app::ports::AuthorityFactory>>,
@@ -130,8 +163,9 @@ pub async fn assemble(pool: PgPool, settings: &Settings, opts: Options) -> anyho
     // Created by the first instance to get here; the others wait for it and load it. Nothing is served before it exists.
     app.set_authority_factory(opts.authority.unwrap_or_else(|| Arc::new(authority::PkiFactory)));
     app.ensure_authority().await.context("cannot create or load the certificate authority")?;
+    app.set_build_info(build_info());
     let http = fc_http::build(app.clone(), http_cfg).context("cannot build the HTTP server")?;
-    let background = app.spawn_background();
+    let background = if opts.listener_only { app.spawn_listener() } else { app.spawn_background() };
     Ok(Running { app, router: http.router.clone(), http, background, apns_watch })
 }
 
@@ -144,7 +178,8 @@ pub async fn serve(settings: Settings, logging: &Logging) -> anyhow::Result<()> 
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await
         .with_context(|| format!("cannot listen on {}: is the port in use? (FLEETCORE_LISTEN)", settings.listen))?;
-    tracing::info!(listen = %settings.listen, version = env!("CARGO_PKG_VERSION"), "fleetcore is up");
+    let build = build_info();
+    tracing::info!(listen = %settings.listen, version = %build.version, commit = %build.commit, built = %build.built, "fleetcore is up");
 
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let mut server = tokio::spawn({

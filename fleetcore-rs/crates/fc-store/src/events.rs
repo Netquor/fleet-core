@@ -48,6 +48,37 @@ pub async fn append(conn: &mut PgConnection, e: &Event) -> Result<(u64, i64)> {
     Ok((parse_txid(&txid)?, row.try_get("seq")?))
 }
 
+/// Writes an event in the caller's transaction and sends no notification. Returns `(txid, seq)`.
+///
+/// `pg_notify` inside a transaction makes PostgreSQL take a database-wide lock when the transaction commits and hold it
+/// until the commit is durable, so every transaction that notifies commits one after another. Under load that is the
+/// bottleneck of the whole system (every device request that writes an event waits in the queue for it). A caller that
+/// writes many events uses this and tells the readers itself, once for many events, with [`notify_shards`].
+pub async fn append_quiet(conn: &mut PgConnection, e: &Event) -> Result<(u64, i64)> {
+    let shard = shard_of(&e.enrollment_id) as i16;
+    let row = sqlx::query(
+        "INSERT INTO events (shard, kind, enrollment_id, payload, raw) VALUES ($1, $2, $3, $4, $5) RETURNING txid::text AS txid, seq",
+    )
+    .bind(shard)
+    .bind(e.kind.as_str())
+    .bind(e.enrollment_id.as_str())
+    .bind(&e.payload)
+    .bind(e.raw.as_deref())
+    .fetch_one(conn)
+    .await?;
+    let txid: String = row.try_get("txid")?;
+    Ok((parse_txid(&txid)?, row.try_get("seq")?))
+}
+
+/// Notifies the readers of these shards (one notification each) in a statement of its own.
+pub async fn notify_shards(conn: &mut PgConnection, shards: &[i16]) -> Result<()> {
+    if shards.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("SELECT pg_notify('fleetcore_events', s::text) FROM unnest($1::smallint[]) AS s").bind(shards).execute(conn).await?;
+    Ok(())
+}
+
 /// Events of one shard after the cursor, in `(txid, seq)` order, only from transactions that finished before the
 /// oldest one still running, so a transaction that commits late is never skipped. An empty `kinds` means all kinds.
 pub async fn read(
@@ -92,6 +123,27 @@ pub async fn read(
             })
         })
         .collect()
+}
+
+/// How far behind a reader of `shard` is whose cursor is `after`: the age in seconds of the first event it has not
+/// been sent (`None` when it is caught up) and how many events it has not been sent, counted up to `count_limit`
+/// (so a very long backlog costs a bounded scan). Unlike [`read`] this does not hold back events of transactions
+/// that are still running: a reader held back by one is behind, and the age says so.
+pub async fn lag(conn: &mut PgConnection, shard: u16, after: Option<(u64, i64)>, count_limit: i64) -> Result<(Option<f64>, u64)> {
+    let (txid, seq) = after.unwrap_or((0, i64::MIN));
+    let row = sqlx::query(
+        "SELECT (SELECT extract(epoch FROM now() - at)::float8 FROM events
+                 WHERE shard = $1 AND (txid, seq) > ($2::text::xid8, $3) ORDER BY txid, seq LIMIT 1) AS oldest,
+                (SELECT count(*) FROM (SELECT 1 FROM events WHERE shard = $1 AND (txid, seq) > ($2::text::xid8, $3) LIMIT $4) s) AS behind",
+    )
+    .bind(shard as i16)
+    .bind(txid.to_string())
+    .bind(seq)
+    .bind(count_limit)
+    .fetch_one(conn)
+    .await?;
+    let behind: i64 = row.try_get("behind")?;
+    Ok((row.try_get("oldest")?, behind as u64))
 }
 
 pub async fn get_cursor(conn: &mut PgConnection, consumer: &str, shard: u16) -> Result<Option<(u64, i64)>> {

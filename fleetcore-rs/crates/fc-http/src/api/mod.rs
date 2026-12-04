@@ -9,10 +9,12 @@ mod enrollment;
 mod enrollment_link;
 mod events;
 mod pushcert;
+mod measure;
 mod settings;
 mod system;
 
-pub(crate) use auth::require_key;
+pub(crate) use auth::{key_ok, require_key};
+pub(crate) use measure::measure_calls;
 
 use crate::Shared;
 use fc_api::connectrpc::Router;
@@ -30,5 +32,5 @@ pub(crate) fn connect_router(shared: Arc<Shared>) -> Router {
         .add_service(Arc::new(cert_exceptions::CertExceptions(shared.clone())))
         .add_service(Arc::new(enrollment_link::EnrollmentLinks(shared.clone())))
         .add_service(Arc::new(authority::Authorities(shared.clone())))
-        .add_service(Arc::new(system::System))
+        .add_service(Arc::new(system::System(shared.clone())))
 }

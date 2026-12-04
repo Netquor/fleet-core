@@ -11,11 +11,13 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use fc_app::settings::Settings;
-use fc_app::{AppError, CheckInReply, DeviceCert};
+use fc_app::{AppError, CheckInReply, DeviceCert, DeviceEndpoint, Metrics, Outcome, Refusal};
 use fc_domain::{CheckIn, Identity};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 
 const CHECKIN_TYPE: &str = "application/x-apple-aspen-mdm-checkin";
 
@@ -29,11 +31,57 @@ pub(crate) async fn mdm(State(s): State<Arc<Shared>>, headers: HeaderMap, RawQue
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.trim_start().as_bytes().get(..CHECKIN_TYPE.len()).is_some_and(|p| p.eq_ignore_ascii_case(CHECKIN_TYPE.as_bytes())));
-    handle(&s, &headers, query.as_deref(), body, checkin).await
+    let endpoint = if checkin { DeviceEndpoint::CheckIn } else { DeviceEndpoint::Command };
+    tracked(&s, endpoint, handle(&s, &headers, query.as_deref(), body, checkin)).await
 }
 
 pub(crate) async fn checkin(State(s): State<Arc<Shared>>, headers: HeaderMap, RawQuery(query): RawQuery, body: Body) -> Response {
-    handle(&s, &headers, query.as_deref(), body, true).await
+    tracked(&s, DeviceEndpoint::CheckIn, handle(&s, &headers, query.as_deref(), body, true)).await
+}
+
+/// What a device that is turned away is told to wait before it tries again: 15 to 45 seconds, a different one each
+/// time, so devices refused together do not come back together.
+const RETRY_AFTER_MIN: u64 = 15;
+const RETRY_AFTER_SPREAD: u64 = 31;
+
+pub(crate) fn retry_after() -> HeaderValue {
+    use std::hash::{BuildHasher, Hasher};
+    // A fresh `RandomState` is seeded randomly: all the randomness this needs.
+    let r = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    HeaderValue::from(RETRY_AFTER_MIN + r % RETRY_AFTER_SPREAD)
+}
+
+/// 503 with a jittered `Retry-After`: the answer to a device that cannot be served now.
+pub(crate) fn unavailable() -> Response {
+    let mut r = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    r.headers_mut().insert(RETRY_AFTER, retry_after());
+    r
+}
+
+/// Counts a request being served, so `device.max_in_flight` can be enforced and shown.
+struct InFlight<'a>(&'a Metrics);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight_exit();
+    }
+}
+
+/// Runs a device request under the in-flight limit and records it. Over the limit the request is answered 503
+/// before `work` is polled, so its body is never read and nothing is checked or fetched: a storm waits at the load
+/// balancer or on the devices instead of piling up in this process.
+pub(crate) async fn tracked<F: Future<Output = Response>>(s: &Shared, endpoint: DeviceEndpoint, work: F) -> Response {
+    let m: &Metrics = s.app.metrics();
+    let before = m.in_flight_enter();
+    let _in_flight = InFlight(m);
+    if before >= s.app.device_in_flight_limit() as i64 {
+        m.device_refused(endpoint, Refusal::InFlight);
+        return unavailable();
+    }
+    let started = Instant::now();
+    let response = work.await;
+    m.device_request(endpoint, Outcome::of_status(response.status().as_u16()), started.elapsed());
+    response
 }
 
 async fn handle(s: &Shared, headers: &HeaderMap, query: Option<&str>, body: Body, checkin: bool) -> Response {
@@ -73,10 +121,11 @@ async fn check_in(s: &Shared, body: &Bytes, cert: DeviceCert<'_>) -> Response {
         }
     };
     let message_type = msg.message_type();
+    let started = Instant::now();
     // Apple: a server that does not do UserAuthenticate answers 410 and the device stops asking. The other two
     // messages are simply not served yet.
     let unsupported = if matches!(msg, CheckIn::UserAuthenticate { .. }) { StatusCode::GONE } else { StatusCode::NOT_IMPLEMENTED };
-    match s.app.check_in(&identity, msg, body, cert).await {
+    let response = match s.device.check_in(&identity, msg, body, cert).await {
         Ok(CheckInReply::Empty) => {
             tracing::debug!(message_type, who = who(&identity), "check-in handled");
             StatusCode::OK.into_response()
@@ -87,7 +136,9 @@ async fn check_in(s: &Shared, body: &Bytes, cert: DeviceCert<'_>) -> Response {
             unsupported.into_response()
         }
         Err(e) => refuse(&e, message_type, &identity),
-    }
+    };
+    s.app.metrics().checkin_message(message_type, Outcome::of_status(response.status().as_u16()), started.elapsed());
+    response
 }
 
 async fn command_report(s: &Shared, body: &Bytes, cert: DeviceCert<'_>) -> Response {
@@ -98,7 +149,7 @@ async fn command_report(s: &Shared, body: &Bytes, cert: DeviceCert<'_>) -> Respo
             return StatusCode::BAD_REQUEST.into_response();
         }
     };
-    match s.app.command_report(&identity, report, cert).await {
+    match s.device.command_report(&identity, report, cert).await {
         Ok(Some(cmd)) => plist(cmd.payload),
         Ok(None) => StatusCode::OK.into_response(),
         Err(e) => refuse(&e, "CommandReport", &identity),
@@ -174,7 +225,7 @@ fn refuse(e: &AppError, message_type: &str, identity: &Identity) -> Response {
     }
     let mut r = status.into_response();
     if status == StatusCode::SERVICE_UNAVAILABLE {
-        r.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("30"));
+        r.headers_mut().insert(RETRY_AFTER, retry_after());
     }
     r
 }

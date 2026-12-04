@@ -198,3 +198,25 @@ async fn old_partitions_are_dropped() {
     let cleanup = Date::from_calendar_date(2001, Month::February, 1).unwrap().midnight().assume_utc();
     ev::drop_partitions_older_than(&mut c, cleanup).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lag_counts_what_a_reader_has_not_been_sent_and_ages_the_first_of_it() {
+    let _ddl = DDL.lock().await;
+    let pool = ready().await;
+    let who = uniq("lag");
+    let mut c = pool.acquire().await.unwrap();
+    let first = ev::append(&mut c, &event(EventKind::Idle, &who, 1)).await.unwrap();
+    ev::append(&mut c, &event(EventKind::Idle, &who, 2)).await.unwrap();
+    ev::append(&mut c, &event(EventKind::Idle, &who, 3)).await.unwrap();
+    let shard = shard_of(&id(&who));
+    // After the first, at least the other two are unsent (other tests write to the shard too), and the oldest of them
+    // is no older than the clock allows.
+    let (age, behind) = ev::lag(&mut c, shard, Some((first.0, first.1)), 1000).await.unwrap();
+    assert!(behind >= 2, "{behind}");
+    assert!(age.expect("something is unsent") >= 0.0);
+    // The count stops at its limit.
+    let (_, capped) = ev::lag(&mut c, shard, Some((first.0, first.1)), 1).await.unwrap();
+    assert_eq!(capped, 1);
+    // A cursor beyond everything: caught up.
+    assert_eq!(ev::lag(&mut c, shard, Some((i64::MAX as u64, 0)), 1000).await.unwrap(), (None, 0));
+}

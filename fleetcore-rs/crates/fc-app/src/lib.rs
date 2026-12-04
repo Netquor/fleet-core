@@ -13,6 +13,7 @@ mod event_signals;
 mod identity;
 mod listener;
 mod manage;
+pub mod metrics;
 pub mod ports;
 mod push_certs;
 mod report;
@@ -20,7 +21,8 @@ pub mod rules;
 pub mod settings;
 mod workers;
 
-pub use app::{App, DeviceCert};
+pub use app::{App, DbClass, DeviceCert};
+pub use metrics::{BuildInfo, DeviceEndpoint, Metrics, Outcome, Refusal, StreamGuard};
 pub use cert_exceptions::{CertException, CertExceptionReason, CertExceptionState, DecideTarget, ExceptionDecision, CERT_SUBJECT_NOT_PROVIDED};
 pub use checkin::CheckInReply;
 pub use coherence::ListenerStatus;

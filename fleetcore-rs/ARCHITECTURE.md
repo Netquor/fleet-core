@@ -33,7 +33,7 @@ fleetcore (bin: main wires everything)
 | --- | --- | --- |
 | `fc-domain` | `serde`, `serde_json`, `time`, `thiserror` | anything that does I/O; any other `fc-*` crate |
 | `fc-store` | `fc-domain`, `sqlx` | `fc-app`, `fc-http`, `fc-apple`, `fc-api`, `axum`, `plist` |
-| `fc-app` | `fc-domain`, `fc-store` | `axum`, `plist`, protobuf types, `reqwest`, `fc-http`, `fc-apple`, `fc-push`, `fc-api` |
+| `fc-app` | `fc-domain`, `fc-store`, `prometheus-client` (a data structure, no I/O) | `axum`, `plist`, protobuf types, `reqwest`, `fc-http`, `fc-apple`, `fc-push`, `fc-api` |
 | `fc-apple` | `fc-domain`, `plist`, `cms`, `x509-cert` | `sqlx`, `axum`, `fc-app`, `fc-store` |
 | `fc-push` | `fc-domain`, `fc-app` (for the port), an HTTP client | `sqlx`, `axum` |
 | `fc-pki` | RustCrypto crates | any other `fc-*` crate, `sqlx`, `axum`, async code |
@@ -69,7 +69,87 @@ A single native binary needs `DATABASE_URL` and nothing else; it runs its own mi
 - **`last_seen_at` is written in batches.** Each instance collects the enrollments it saw and flushes them every few seconds in one statement, so a check-in storm is not a write storm.
 - **Wake-ups go through `push_queue`**, drained with bounded concurrency over a pool of HTTP/2 connections to APNs, with jitter after an outage so a recovering system is not hit by everyone at once.
 - **The event log is partitioned by day.** Retention is dropping a partition. It is split into 64 shards by device, so a consumer handles shards in parallel while one device's events stay in order.
+- **The hot paths have a budget of statements, and a test holds them to it.** A TCP proxy between a test instance and PostgreSQL counts what the instance sends on the wire (`the_hot_paths_stay_within_their_statement_budget` in `crates/fleetcore/tests/e2e.rs`; it fails if a path grows). Measured on warm connections, per device request:
+
+  | Path | Statements | `BEGIN` + `COMMIT` | Round trips | Writes a commit |
+  | --- | --- | --- | --- | --- |
+  | An authorized Idle, nothing queued, no event due | **1** | 0 | 2 | no |
+  | An Idle that is handed a command | **1** | 0 | 2 | no |
+  | An Acknowledged that is handed the next command | **4** (lock the queue row, record the answer, write the event, take the next command) | 2 | 7 | yes |
+
+  Every statement is prepared once per connection (the test asserts zero `Parse`s). A round trip is a `Sync` or a simple query: each path costs one more than its statements and transaction control, because sqlx checks a connection each time it goes back to the pool and sqlx 0.8 has no switch for that. The pool used to ping a connection each time it handed one out as well (a third round trip on the one-statement paths); it now does so only for a connection that sat idle for 10 s. Three more rules came out of the 10,000-device run (see "Overload"): handing a command out is a read (`sent_at` is written in batches, like `last_seen_at`), so an Idle that is handed a command is not a commit; events do not `NOTIFY` from inside the transaction that writes them (a notifying transaction takes a database-wide lock at commit and holds it until its commit is durable, so every transaction that wrote an event committed one after another: it was 73% of what PostgreSQL's busy backends waited on); the instance announces new events once every 100 ms for all shards written meanwhile; and a stream of wake-ups is sent in batches (50 ms after the first), so a command costs about two commits (queue it, answer it) instead of five.
 - **Connections are bounded.** Each instance has a fixed pool (`FLEETCORE_DB_MAX_CONNECTIONS` for requests and workers, plus the one connection the process holds for `LISTEN`). With many instances put a pooler in front for requests, but note that `LISTEN` needs a session that lasts: the listener must reach PostgreSQL directly or through a pooler in session mode, never PgBouncer in transaction mode.
+
+## Observability
+
+`GET /metrics` (Prometheus text format, needs the API key unless `metrics.public`) is served by `fc-http` from `App::render_metrics`. The metrics library is **`prometheus-client`** (0.26, the current release when this was written), with **one registry per `App`**, not the `metrics` facade with a global recorder. Why: a global recorder is one per process, and the end-to-end tests (and the 10,000-device run) put two instances in one process and read each one's numbers separately; a per-instance registry also keeps the recording calls ordinary method calls on a struct that `fc-app` owns, with no hidden global state. Where recording happens:
+
+- **`fc-domain`** records nothing. It stays pure.
+- **`fc-store`** records nothing. It gained four read-only functions the sampler calls (`commands::pending_stats`, `push::queue_stats`, `events::lag`) and migration `0004`, a second partial index on pending queue rows ordered by queue time, so "age of the oldest pending command" is one index probe per partition (`min` over the existing index, ordered by enrollment, would read every pending row).
+- **`fc-app`** owns `Metrics` (`metrics.rs`) and records what only a use case knows: commands queued, handed out and answered, events appended, wake-ups by outcome, cache hits, settings reloads, the wait for a database connection.
+- **`fc-http`** records what only the edge knows: device requests by endpoint and outcome, check-ins by message type, management calls by service, method and Connect code, refusals at the door, and each open event stream's cursor (a stream registers with `Metrics::open_stream` and leaves it when dropped).
+
+Gauges that describe **shared state** are read from the database by a sampler on every instance every `metrics.sample_seconds`, under no lease: the pending-command count and the age of the oldest (from the partial indexes), the wake-up queue's depth and oldest due age, and, for every stream open on that instance, the lag of that consumer on that shard: the age of the first event after the stream's cursor and the count after it. A counter held in memory can drift (the previous system's queue gauge read 47,211 and never came down); a value read from the table cannot. Gauges of **this process** (pool, cache, listener, uptime) are read at scrape time.
+
+The build's identity (`fleetcore_build_info`, `SystemService/Version`, `--version`, the start-up log line) comes from `crates/fleetcore/build.rs`: the environment (`FLEETCORE_BUILD_COMMIT`, `FLEETCORE_BUILD_TIME`), otherwise `git`, otherwise `unknown`.
+
+## Overload
+
+An instance has a fixed number of database connections and a bounded amount of memory, so under more load than it can serve it must say no early and cheaply, to a caller that can try again later, instead of letting work pile up until everything is slow. The rules:
+
+| What | When | What the caller gets | Why |
+| --- | --- | --- | --- |
+| A device request | `device.max_in_flight` requests are already being served by this instance (default: eight times the pool) | 503, `Retry-After` of 15 to 45 s (jittered), before the body is read | A storm waits at the load balancer or on the devices, not as tasks, buffers and half-read bodies in this process. Nothing was checked, parsed or fetched |
+| A device request | No database connection came free within `device.db_wait_ms` (default 250 ms) | 503, `Retry-After` of 15 to 45 s | A device request is a single-digit number of milliseconds of database work. If a connection is not free within a few of those, the pool is saturated and waiting makes it worse. The wait is bounded at the use case, so a request that is refused has done nothing and holds nothing |
+| A management call | No connection within `api.db_wait_ms` (default 2 s) | Connect `unavailable` (HTTP 503) | A person or a product can wait longer than a device, but not forever |
+| A wake-up, a worker, the sampler | Wait up to 10 s for a connection | They try again on their own schedule | Background work never competes by failing: it is the work that gives way |
+
+Not refused: event streams (a slow consumer is held back by backpressure, one batch at a time, and costs the server a cursor), `/healthz`, `/readyz` and `/metrics` (the last needs no database to answer).
+
+How it is built. Every use case takes its connection through `App::acquire` / `App::begin`, which wraps `pool.acquire()` in a timeout: the budget is the caller's class (`DbClass::Device`, `Api`, `Background`), so the same use case serves a device with a 250 ms budget and the API with 2 s. `fc-http` serves device requests with `App::for_devices()`, a clone of the app whose class is `Device`; `fc-app` stays free of HTTP, and there is no second pool. The in-flight limit is a counter at the edge compared with the setting on every request, so a change applies at once. `Retry-After` is jittered so that devices refused together do not return together.
+
+Why 503: Apple's MDM client treats a 503 with `Retry-After` as "come back later" and does not unenroll; a 4xx may be read as the server rejecting the device (see "Certificate exceptions" for why a refused certificate is 400, never 401).
+
+What to watch: `fleetcore_db_acquire_timeouts_total` and `fleetcore_device_refusals_total` rising mean the instance is turning devices away; `fleetcore_db_pool_in_use_connections` at `fleetcore_db_pool_max_connections` and `fleetcore_db_acquire_wait_seconds` growing say why. The fix is more instances or a bigger pool (and PostgreSQL's own connection limit), not a longer wait.
+
+The pool also stopped checking every connection it hands out: sqlx pings an idle connection on each `acquire` by default, one extra round trip per request, which on a one-statement path doubled its cost. A connection is now pinged only if it was idle for 10 s or more (a connection that went bad while in use fails its own query and is dropped).
+
+### Measured: 10,000 devices
+
+`load_ten_thousand_devices` (README, "The 10,000-device run") on the build VM: 24 vCPUs, 40 GB, release build, **the load generator, both instances and PostgreSQL 16 on that one machine** (stock PostgreSQL configuration: `shared_buffers` 128 MB, `synchronous_commit` on, WAL on the VM's ext4 disk, which other people's builds share). That is not a production layout: the three programs compete for the same cores and the same disk, so the latencies are the simulated device's, measured on the same machine, and the disk's `fdatasync` (p50 2 ms, p99 350 to 400 ms, worst 0.9 to 1.3 s in the runs, probed ten times a second and printed in the report) is what a commit waits for. Load: each device checks in every 30 s and is sent a command about every 60 s (through the API, push, the device, the product), about 670 device requests a second plus 170 commands a second through the API; the product reads 64 shards in parallel at 3 ms per event and stores its cursor.
+
+The run in full (default phases, two instances of 8 threads and 30 connections each, `device.db_wait_ms` 250):
+
+| Phase | Requests/s | Request p50 / p95 / p99 | Idle p99 | 503 | Errors | Oldest unhandled event | Peak backlog |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Enrollment (20,000 check-ins at 64 in flight) | 1,092 | | | | | | |
+| Steady, 300 s | 667 | 0.9 / 123 / 285 ms | 252 ms | 4,512 | 0 | 2.5 s | 206 |
+| Reconnect storm, 60 s (every device on a new connection) | 1,000 | 1.7 / 109 / 252 ms | 252 ms | 1,297 | 0 | 1.1 s | 125 |
+| Calm, 45 s | 667 | 1.0 / 3.3 / 251 ms | 251 ms | 254 | 0 | 1.5 s | 56 |
+| Consumer stall, 60 s | 667 | 0.9 / 2.7 / 69 ms | 41 ms | 23 | 0 | 59.4 s | 12,471 |
+| Recovery, 90 s | 704 | 0.9 / 3.3 / 188 ms | 172 ms | 287 | 0 | 1.3 s | 38 |
+
+Enrollment through `/enroll`, SCEP (a 2048-bit test authority; device keys pre-generated, shared by 8; the device's own cryptography is not timed) and Authenticate and TokenUpdate ran at 669, 1,867 and 1,092 a second. The product caught up 1 s after the stall ended (backlog under 200 and the oldest unhandled event under 5 s); the backlog peak was 12,471 events. Command round trip (enqueue to the product having handled the `command_result` event): p50 271 ms, p95 1.04 s in the steady state, 0.70 s in the storm.
+
+| Pass mark | Result |
+| --- | --- |
+| Oldest undelivered event younger than 120 s | **pass**: 59.4 s at its worst, which is the 60 s stall; 2.5 s or less otherwise |
+| Command round trip p95 under 30 s | **pass**: 0.99 s (steady state and storm) |
+| Device Idle request p99 under 3 s | **pass**: 252 ms |
+| Error rate near zero | **0 errors, but not met as strictly counted**: 6,373 of 393,507 requests (1.6%) were refused with 503 and `Retry-After` because no connection came free in 250 ms. Those are the instance doing what "Overload" says; a device tries again 15 to 45 s later. They come in waves that line up with `fdatasync` stalls of the disk (worst 880 ms in this run): PostgreSQL's busy backends spent 81% of their time waiting on the WAL write lock. The same load with `device.db_wait_ms` 1000 refused 0.29% (and Idle p99 was 0.72 s). Two more runs of the same configuration refused 1.1% and 0.5%: how often depends on how the shared disk behaved that minute |
+
+What the first run found and what changed (the same run, before; the rest of this table is in the order the causes were found):
+
+| Finding | Evidence | Change | Effect |
+| --- | --- | --- | --- |
+| Every transaction that wrote an event waited in line for a database-wide lock | 72.7% of PostgreSQL's busy backends waiting on `Lock:object` (the lock `NOTIFY` takes at commit and holds until the commit is durable); 4.4% of requests refused | Events are written without `NOTIFY`; the instance announces the shards written every 100 ms in one statement of its own | `Lock:object` 73% to under 2%. (Alone it did not cut the refusals: the commits then queued on the log's write lock, 90% of the busy backends' wait, which is what the next two rows reduce) |
+| Three commits for each command that did not have to be | One flush of the log per `Idle` that handed out a command (`sent_at`), two per wake-up (a round for every enqueue) | `sent_at` is written in batches like `last_seen_at` (handing out is a read); the push worker waits 50 ms after being woken so one round covers many | About two commits a command (queue, answer) instead of five |
+| Cold pool | The first burst of requests got 503 while connections were still being opened | The pool opens 8 connections at start | |
+| Streams ended by a busy database | The product reconnected 156 times in a run | A stream waits and retries on `unavailable` instead of ending | 0 reconnects |
+
+Before and after, the same steady state, 10,000 devices: requests refused 4.41% to 1.62%; the pool's wait for a connection at p99 416 ms to 272 ms (p95 128 ms to 4.7 ms); the oldest pending command (peak) 87 s to 56 s; command round trip max in the steady state 56 s to 59 s (a command whose wake-up was refused waits for the device's next check-in). The disk is the limit now: PostgreSQL's log on this VM sustains roughly 1,000 flushes a second, the run asks for about 500 to 800 and stalls for up to a second now and then.
+
+What this does not show: a real disk (NVMe or a battery-backed controller) should not stall like this one, and with the instances, the load generator and PostgreSQL on separate machines the CPU numbers would look different; both instances used about 0.1 core each (26 CPU-seconds in 300 s) and PostgreSQL about 0.9 core, so CPU was not the limit.
 
 ## Settings
 
@@ -84,7 +164,7 @@ Only what the process needs before it can reach the database comes from the envi
 
 ## Staying in step across instances
 
-Each process holds one `LISTEN` connection, owned by `fc-app`'s listener task; the HTTP edge does not open another. The listener hears `fleetcore_invalidate`, `fleetcore_settings`, `fleetcore_authority` (the certificate authority was replaced: reload it), `fleetcore_events` (it wakes the open event streams of that shard through `App::event_signals`) and a periodic heartbeat that tells a quiet connection from a dead one. `/readyz` is 503 while this listener is not connected (and while the database does not answer), and says which. `LISTEN` needs a session that lasts, so the connection must reach PostgreSQL directly or through a pooler in session mode, not through PgBouncer in transaction mode.
+Each process holds one `LISTEN` connection, owned by `fc-app`'s listener task; the HTTP edge does not open another. The listener hears `fleetcore_invalidate`, `fleetcore_settings`, `fleetcore_authority` (the certificate authority was replaced: reload it), `fleetcore_events` (it wakes the open event streams of that shard through `App::event_signals`; the instances that write events send it from a worker, coalesced, not from inside the writing transaction) and a periodic heartbeat that tells a quiet connection from a dead one. `/readyz` is 503 while this listener is not connected (and while the database does not answer), and says which. `LISTEN` needs a session that lasts, so the connection must reach PostgreSQL directly or through a pooler in session mode, not through PgBouncer in transaction mode.
 
 Anything an instance caches from the database is dropped by notification, not left to expire. A transaction that revokes something (forgetting an enrollment, a check-out, a new Authenticate, a decision on a certificate exception) sends `NOTIFY fleetcore_invalidate` with the enrollment id; Postgres delivers it to every instance when the transaction commits, and each drops its cached entries for that enrollment. While an instance's listener connection is down it does not use the cache at all, and when the connection comes back it empties the cache and reloads settings. So the cache never decides anything the database would not, and a lost notification cannot leave a revoked device accepted. No broker is involved: Postgres is already the one thing every instance shares.
 
@@ -162,7 +242,7 @@ With the setting **off**, step (1) is skipped and the exception flow covers what
    - **2a:** certificate authority, SCEP, enrollment codes and profiles, the own-certificate rule, certificate revocation (done: see "Enrollment"), and Apple Business (Automated Device Enrollment), which another change adds next (`fc-dep` and `fc-apple`'s `ade.rs` exist and are not wired yet).
    - **2b:** ACME with attestation and account-driven enrollment (User Enrollment, account-driven device enrollment).
 3. **Desired state:** groups, blueprints and the reconciler, declarative management, applicability, Apple's schemas and releases.
-4. **Operations:** the JSON command API, workflows and the vault, Apps and Books, metrics, migration from the Go fleetcore.
+4. **Operations:** the JSON command API, workflows and the vault, Apps and Books, migration from the Go fleetcore. (Metrics and overload behavior are done: see "Observability" and "Overload".)
 
 ## Building and testing
 

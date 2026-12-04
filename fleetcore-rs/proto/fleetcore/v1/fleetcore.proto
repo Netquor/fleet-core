@@ -201,6 +201,10 @@ message StreamEventsRequest {
   uint32 max_batch = 3;
   // Only these kinds; empty: all.
   repeated string kinds = 4;
+  // Who is reading, for the lag metrics (`fleetcore_event_lag_seconds{consumer}`): a short name such as "fleet".
+  // Letters, digits, dot, dash and underscore, at most 64 characters; anything else is replaced. Empty: "anonymous".
+  // Name the consumer, not the connection: every stream of one consumer shares the name.
+  string consumer = 5;
 }
 
 message Event {
@@ -231,6 +235,10 @@ message VersionRequest {}
 
 message VersionResponse {
   string version = 1;
+  // The git commit the binary was built from (short hash, with "-dirty" when the tree was modified), or "unknown".
+  string commit = 2;
+  // When it was built (RFC 3339, UTC), or "unknown".
+  string built = 3;
 }
 
 // Settings are stored in the database and take effect on every instance within moments, without a restart

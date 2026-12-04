@@ -68,6 +68,7 @@ async fn session(app: &App, stop: &mut watch::Receiver<bool>, ever_connected: &m
     }
     if *ever_connected {
         app.inner.co.note_reconnect();
+        app.inner.metrics.listener_reconnected();
     }
     *ever_connected = true;
     *backoff = BACKOFF_FIRST;

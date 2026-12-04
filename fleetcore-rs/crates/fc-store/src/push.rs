@@ -167,3 +167,17 @@ pub async fn complete_pushes(conn: &mut PgConnection, ids: &[EnrollmentId]) -> R
     let r = sqlx::query("DELETE FROM push_queue WHERE enrollment_id = ANY($1)").bind(strs(ids)).execute(conn).await?;
     Ok(r.rows_affected())
 }
+
+/// The wake-up queue as a gauge reads it: how many wake-ups wait, and how long the oldest one that is already due has
+/// been due, in seconds (`None` when none is due). Read from the database on each call.
+pub async fn queue_stats(conn: &mut PgConnection) -> Result<(u64, Option<f64>)> {
+    let row = sqlx::query(
+        "SELECT (SELECT count(*) FROM push_queue) AS depth,
+                (SELECT extract(epoch FROM now() - not_before)::float8 FROM push_queue
+                 WHERE not_before <= now() ORDER BY not_before LIMIT 1) AS oldest_due",
+    )
+    .fetch_one(conn)
+    .await?;
+    let depth: i64 = row.try_get("depth")?;
+    Ok((depth as u64, row.try_get("oldest_due")?))
+}

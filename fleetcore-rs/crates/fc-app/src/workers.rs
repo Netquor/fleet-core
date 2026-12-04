@@ -17,6 +17,8 @@ const REPUSH_LEASE: &str = "repush";
 /// has just recovered is brought back in a trickle, not all at once.
 const REPUSH_SPREAD: Duration = Duration::from_secs(5);
 const REPUSH_PAUSE: Duration = Duration::from_millis(250);
+/// After being woken for new wake-ups the push worker waits this long, so a stream of them is sent in batches.
+const PUSH_COALESCE: Duration = Duration::from_millis(50);
 /// The sweeper never runs more often than this, whatever `push.repush_after_seconds` says.
 const REPUSH_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -80,7 +82,7 @@ impl App {
             return Ok(PushRound::default());
         }
         let (claimed, info) = {
-            let mut c = self.inner.pool.acquire().await?;
+            let mut c = self.acquire().await?;
             let claimed = push::claim_pushes(&mut c, s.push_batch, s.push_lease).await?;
             if claimed.is_empty() {
                 return Ok(PushRound::default());
@@ -97,7 +99,11 @@ impl App {
         let mut refused: Vec<(EnrollmentId, Vec<u8>)> = Vec::new();
         let mut retry: Vec<(EnrollmentId, Duration)> = Vec::new();
 
+        let apns_started = std::time::Instant::now();
         let outcomes = if info.is_empty() { Vec::new() } else { self.inner.pusher.push(&info).await };
+        if !info.is_empty() {
+            self.inner.metrics.apns_took(apns_started.elapsed());
+        }
         for (i, (id, target)) in info.iter().enumerate() {
             let outcome = outcomes.get(i).cloned().unwrap_or_else(|| PushOutcome::Failed("pusher gave no answer".into()));
             let tried = attempts.get(id).copied().unwrap_or(1);
@@ -124,7 +130,7 @@ impl App {
             }
         }
         round.retrying += retry.len();
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.begin().await?;
         if !refused.is_empty() {
             let marked: HashSet<EnrollmentId> = push::mark_push_invalid(&mut tx, &refused).await?.into_iter().collect();
             round.invalid = marked.len();
@@ -140,6 +146,11 @@ impl App {
         push::complete_pushes(&mut tx, &done).await?;
         push::reschedule_pushes(&mut tx, &retry).await?;
         tx.commit().await?;
+        let m = &self.inner.metrics;
+        m.wakeups("sent", round.sent);
+        m.wakeups("invalid", round.invalid);
+        m.wakeups("retrying", round.retrying);
+        m.wakeups("dropped", round.dropped);
         Ok(round)
     }
 
@@ -147,7 +158,7 @@ impl App {
     pub async fn housekeeping_round(&self) -> Result<Option<HousekeepingReport>> {
         let cfg = &self.inner.cfg;
         let s = self.settings();
-        let mut c = self.inner.pool.acquire().await?;
+        let mut c = self.acquire().await?;
         if !leases::try_acquire(&mut c, HOUSEKEEPING_LEASE, &cfg.holder_id, cfg.housekeeping_lease_ttl).await? {
             return Ok(None);
         }
@@ -181,13 +192,13 @@ impl App {
         loop {
             // Taking the lease again renews it, and tells us if another instance has taken over.
             {
-                let mut c = self.inner.pool.acquire().await?;
+                let mut c = self.acquire().await?;
                 if !leases::try_acquire(&mut c, REPUSH_LEASE, holder, ttl).await? {
                     return Ok(if report.batches == 0 { None } else { Some(report) });
                 }
             }
             let b = {
-                let mut c = self.inner.pool.acquire().await?;
+                let mut c = self.acquire().await?;
                 push::enqueue_stale(&mut c, &after, s.push_repush_after, s.push_batch, REPUSH_SPREAD).await?
             };
             report.batches += 1;
@@ -211,16 +222,19 @@ impl App {
         }
     }
 
-    /// Starts the notification listener, the last-seen flusher, the push worker, the housekeeping worker and the
-    /// re-push sweeper.
+    /// Starts the notification listener, the last-seen flusher, the push worker, the housekeeping worker, the
+    /// metrics sampler and the re-push sweeper.
     pub fn spawn_background(&self) -> Background {
         let (tx, rx) = watch::channel(false);
+        let app = self.for_background();
         let handles = vec![
-            tokio::spawn(listener::run(self.clone(), rx.clone())),
-            tokio::spawn(last_seen_loop(self.clone(), rx.clone())),
-            tokio::spawn(push_loop(self.clone(), rx.clone())),
-            tokio::spawn(housekeeping_loop(self.clone(), rx.clone())),
-            tokio::spawn(repush_loop(self.clone(), rx)),
+            tokio::spawn(listener::run(app.clone(), rx.clone())),
+            tokio::spawn(last_seen_loop(app.clone(), rx.clone())),
+            tokio::spawn(push_loop(app.clone(), rx.clone())),
+            tokio::spawn(housekeeping_loop(app.clone(), rx.clone())),
+            tokio::spawn(sampler_loop(app.clone(), rx.clone())),
+            tokio::spawn(event_notifier(app.clone(), rx.clone())),
+            tokio::spawn(repush_loop(app, rx)),
         ];
         Background { app: self.clone(), stop: tx, handles }
     }
@@ -229,7 +243,7 @@ impl App {
     /// that need instances to stay in step but must not run the workers.
     pub fn spawn_listener(&self) -> Background {
         let (tx, rx) = watch::channel(false);
-        Background { app: self.clone(), stop: tx, handles: vec![tokio::spawn(listener::run(self.clone(), rx))] }
+        Background { app: self.clone(), stop: tx, handles: vec![tokio::spawn(listener::run(self.for_background(), rx.clone())), tokio::spawn(event_notifier(self.for_background(), rx))] }
     }
 }
 
@@ -250,6 +264,9 @@ impl Background {
         }
         if let Err(e) = self.app.flush_last_seen().await {
             tracing::warn!(error = %e, "final last-seen flush failed");
+        }
+        if let Err(e) = self.app.flush_sent().await {
+            tracing::warn!(error = %e, "final sent-at flush failed");
         }
     }
 }
@@ -286,6 +303,9 @@ async fn last_seen_loop(app: App, mut rx: watch::Receiver<bool>) {
         if let Err(e) = app.flush_last_seen().await {
             tracing::warn!(error = %e, "last-seen flush failed; will retry");
         }
+        if let Err(e) = app.flush_sent().await {
+            tracing::warn!(error = %e, "sent-at flush failed; will retry");
+        }
     }
 }
 
@@ -302,10 +322,15 @@ async fn push_loop(app: App, mut rx: watch::Receiver<bool>) {
             continue;
         }
         let poll = app.inner.settings.load().push_poll_interval;
-        tokio::select! {
-            _ = tokio::time::sleep(jitter(poll)) => {}
-            _ = app.inner.push_wake.notified() => {}
-            r = rx.changed() => if r.is_err() { break },
+        let woken = tokio::select! {
+            _ = tokio::time::sleep(jitter(poll)) => false,
+            _ = app.inner.push_wake.notified() => true,
+            r = rx.changed() => if r.is_err() { break } else { false },
+        };
+        if woken {
+            // Commands queued one by one wake this worker one by one; waiting a moment makes one round, one claim and one
+            // settlement (two commits) cover all of them instead of two commits each.
+            tokio::time::sleep(PUSH_COALESCE).await;
         }
     }
 }
@@ -320,6 +345,68 @@ async fn housekeeping_loop(app: App, mut rx: watch::Receiver<bool>) {
         }
         let since = Instant::now();
         if wait_interval(&app, &mut rx, since, true, |s| s.housekeeping_interval).await {
+            break;
+        }
+    }
+}
+
+/// How long events written by this instance are held before the readers are told, so one notification covers every
+/// shard written in the meantime (each announcement is a commit of its own, which costs a flush of the log). A reader that wakes before its event is visible re-reads soon after (see the event
+/// stream), so this only has to be short.
+const EVENT_NOTIFY_COALESCE: Duration = Duration::from_millis(100);
+
+impl App {
+    /// Tells the readers of every shard written since the last call that there is something to read, in one statement
+    /// (Postgres delivers it to every instance's listener, this one included, which wakes its open streams). Returns
+    /// how many shards it announced. If it cannot, the shards stay marked for the next call.
+    pub async fn notify_events(&self) -> Result<usize> {
+        let mask = self.inner.dirty_shards.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if mask == 0 {
+            return Ok(0);
+        }
+        let shards: Vec<i16> = (0..64i16).filter(|s| mask & (1u64 << s) != 0).collect();
+        let sent = async {
+            let mut c = self.acquire().await?;
+            fc_store::events::notify_shards(&mut c, &shards).await?;
+            Ok::<_, crate::AppError>(())
+        }
+        .await;
+        match sent {
+            Ok(()) => Ok(shards.len()),
+            Err(e) => {
+                self.inner.dirty_shards.fetch_or(mask, std::sync::atomic::Ordering::AcqRel);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Announces new events to the readers, at most once every [`EVENT_NOTIFY_COALESCE`].
+async fn event_notifier(app: App, mut rx: watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            _ = app.inner.events_written.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            r = rx.changed() => if r.is_err() || *rx.borrow() { break },
+        }
+        tokio::time::sleep(EVENT_NOTIFY_COALESCE).await;
+        if let Err(e) = app.notify_events().await {
+            tracing::warn!(error = %e, "could not announce new events; readers see them at their next poll");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    // Whatever was written just before stopping.
+    let _ = app.notify_events().await;
+}
+
+/// Reads the shared state the metrics describe (queues, event lag) every `metrics.sample_seconds`, on every instance.
+async fn sampler_loop(app: App, mut rx: watch::Receiver<bool>) {
+    loop {
+        if let Err(e) = app.sample_metrics().await {
+            app.inner.metrics.sampler_failed();
+            tracing::warn!(error = %e, "metrics sampling failed; the gauges keep their last values");
+        }
+        if wait_interval(&app, &mut rx, Instant::now(), false, |s| s.metrics_sample).await {
             break;
         }
     }

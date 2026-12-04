@@ -72,7 +72,7 @@ impl App {
             return Err(AppError::Invalid("a command needs a uuid, a request type and a payload".into()));
         }
         let key = idempotency_key.map(|k| format!("enqueue:{k}"));
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.begin().await?;
         if let Some(k) = &key {
             if let Some(v) = idempotency::get(&mut tx, k).await? {
                 return EnqueueOutcome::from_json(&v);
@@ -89,12 +89,13 @@ impl App {
             if !idempotency::put(&mut tx, k, &outcome.to_json()).await? {
                 // A concurrent call with the same key committed first: undo ours and answer with theirs.
                 drop(tx);
-                let mut c = self.inner.pool.acquire().await?;
+                let mut c = self.acquire().await?;
                 let v = idempotency::get(&mut c, k).await?.ok_or_else(|| AppError::Internal("idempotency key vanished".into()))?;
                 return EnqueueOutcome::from_json(&v);
             }
         }
         tx.commit().await?;
+        self.inner.metrics.command_queued(&command.request_type, outcome.queued);
         if !no_push {
             self.inner.push_wake.notify_one();
         }
@@ -103,7 +104,7 @@ impl App {
 
     /// Queues wake-ups for the enrollments that can be pushed.
     pub async fn push(&self, ids: &[EnrollmentId]) -> Result<PushAccepted> {
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.begin().await?;
         let info = push::push_info(&mut tx, ids).await?;
         let ok: Vec<EnrollmentId> = info.into_iter().map(|(id, _)| id).collect();
         let have: HashSet<&EnrollmentId> = ok.iter().collect();
@@ -120,24 +121,24 @@ impl App {
 
     /// Newest first; page with `before` (the `seq` of the last entry of the previous page).
     pub async fn list_queue(&self, id: &EnrollmentId, limit: i64, before: Option<i64>, include_results: bool) -> Result<Vec<fc_store::commands::QueueEntry>> {
-        let mut c = self.inner.pool.acquire().await?;
+        let mut c = self.acquire().await?;
         Ok(commands::list(&mut c, id, clamp_limit(limit, MAX_PAGE), before, include_results).await?)
     }
 
     pub async fn queue_summary(&self, stale_after: Option<Duration>, stale_limit: i32) -> Result<QueueSummary> {
-        let mut c = self.inner.pool.acquire().await?;
+        let mut c = self.acquire().await?;
         let (pending, stale, stale_ids) = commands::summary(&mut c, stale_after, stale_limit.clamp(0, 1000)).await?;
         Ok(QueueSummary { pending, stale, stale_ids })
     }
 
     pub async fn get_enrollment(&self, id: &EnrollmentId) -> Result<enrollments::Enrollment> {
-        let mut c = self.inner.pool.acquire().await?;
+        let mut c = self.acquire().await?;
         enrollments::get(&mut c, id).await?.ok_or_else(|| AppError::NotFound(format!("enrollment {id}")))
     }
 
     /// Keyset paging by id: pass the last id of the previous page as `after`.
     pub async fn list_enrollments(&self, limit: i64, after: Option<&EnrollmentId>, enabled_only: bool, devices_only: bool) -> Result<Vec<enrollments::Enrollment>> {
-        let mut c = self.inner.pool.acquire().await?;
+        let mut c = self.acquire().await?;
         Ok(enrollments::list(&mut c, clamp_limit(limit, MAX_PAGE), after, enabled_only, devices_only).await?)
     }
 
@@ -146,11 +147,11 @@ impl App {
     /// once (this one immediately, the others when the notification the delete sent arrives).
     pub async fn forget_enrollment(&self, id: &EnrollmentId) -> Result<()> {
         let existed = {
-            let mut tx = self.inner.pool.begin().await?;
+            let mut tx = self.begin().await?;
             let existed = enrollments::forget(&mut tx, id).await?;
             if existed {
                 let e = Event { kind: EventKind::EnrollmentForgotten, enrollment_id: id.clone(), payload: json!({}), raw: None };
-                events::append(&mut tx, &e).await?;
+                self.append_event(&mut tx, &e).await?;
             }
             tx.commit().await?;
             existed
@@ -170,19 +171,19 @@ impl App {
             return Err(AppError::Invalid("a push certificate needs a topic, a certificate and a key".into()));
         }
         let cert = PushCert { topic: topic.to_owned(), cert_pem: cert_pem.to_owned(), key_sealed: self.inner.sealer.seal(key_pem.as_bytes()), not_after };
-        let mut c = self.inner.pool.acquire().await?;
+        let mut c = self.acquire().await?;
         Ok(push_certs::put(&mut c, &cert).await?)
     }
 
     /// The certificate of `topic`, or with `None` the only one stored (`Invalid` when there are several).
     pub async fn get_push_cert(&self, topic: Option<&str>) -> Result<PushCertInfo> {
-        let mut c = self.inner.pool.acquire().await?;
+        let mut c = self.acquire().await?;
         let cert = push_certs::get(&mut c, topic).await?.ok_or_else(|| AppError::NotFound("push certificate".into()))?;
         Ok(PushCertInfo { topic: cert.topic, cert_pem: cert.cert_pem, not_after: cert.not_after })
     }
 
     pub async fn delete_push_cert(&self, topic: &str) -> Result<()> {
-        let mut c = self.inner.pool.acquire().await?;
+        let mut c = self.acquire().await?;
         if push_certs::delete(&mut c, topic).await? {
             Ok(())
         } else {
@@ -195,7 +196,7 @@ impl App {
         if shard >= fc_domain::event::EVENT_SHARDS {
             return Err(AppError::Invalid(format!("shard must be below {}", fc_domain::event::EVENT_SHARDS)));
         }
-        let mut c = self.inner.pool.acquire().await?;
+        let mut c = self.acquire().await?;
         Ok(events::read(&mut c, shard, after, clamp_limit(limit, 5000), kinds).await?)
     }
 }

@@ -25,6 +25,11 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
+      # Identify the build (shown by `fleetcore --version`, SystemService/Version and fleetcore_build_info):
+      #   FLEETCORE_BUILD_COMMIT=$(git rev-parse --short HEAD) FLEETCORE_BUILD_TIME=$(date -u +%FT%TZ) docker compose up -d --build
+      args:
+        FLEETCORE_BUILD_COMMIT: ${FLEETCORE_BUILD_COMMIT:-unknown}
+        FLEETCORE_BUILD_TIME: ${FLEETCORE_BUILD_TIME:-}
     restart: unless-stopped
     depends_on:
       postgres:

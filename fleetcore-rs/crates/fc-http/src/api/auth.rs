@@ -19,6 +19,7 @@ pub(crate) async fn require_key(State(s): State<Arc<Shared>>, req: Request, next
     if !req.uri().path().starts_with(API_PREFIX) || key_ok(req.headers(), &s.key_digest) {
         return next.run(req).await;
     }
+    s.app.metrics().management_auth_failure();
     let mut r = ConnectError::unauthenticated(
         "a valid API key is required: send it as the HTTP Basic password or as `Authorization: Bearer <key>`",
     )
@@ -44,7 +45,7 @@ fn presented_key(headers: &HeaderMap) -> Option<Vec<u8>> {
     }
 }
 
-fn key_ok(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
+pub(crate) fn key_ok(headers: &HeaderMap, expected: &[u8; 32]) -> bool {
     match presented_key(headers) {
         Some(k) => ct_eq(&Sha256::digest(&k).into(), expected),
         None => false,

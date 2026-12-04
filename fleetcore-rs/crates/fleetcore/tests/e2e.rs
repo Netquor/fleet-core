@@ -53,10 +53,11 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 // Instances
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Records the wake-ups an instance sends.
+/// Records the wake-ups an instance sends, and passes them on to whoever plays the devices (the load test).
 #[derive(Default)]
 struct FakePusher {
     sent: Mutex<Vec<String>>,
+    forward: Mutex<Option<mpsc::UnboundedSender<String>>>,
 }
 
 impl FakePusher {
@@ -68,9 +69,15 @@ impl FakePusher {
 #[async_trait]
 impl Pusher for FakePusher {
     async fn push(&self, targets: &[(EnrollmentId, PushInfo)]) -> Vec<PushOutcome> {
-        let mut sent = self.sent.lock().unwrap();
-        for (id, _) in targets {
-            sent.push(id.0.clone());
+        if let Some(tx) = self.forward.lock().unwrap().as_ref() {
+            for (id, _) in targets {
+                let _ = tx.send(id.0.clone());
+            }
+        } else {
+            let mut sent = self.sent.lock().unwrap();
+            for (id, _) in targets {
+                sent.push(id.0.clone());
+            }
         }
         vec![PushOutcome::Sent; targets.len()]
     }
@@ -120,18 +127,54 @@ async fn start_node(event_poll: Duration) -> Node {
 /// `real_authority`: the production authority (RSA 4096, a few seconds to make the first time). Otherwise the
 /// authority is made with a 2048-bit key (`SmallKeyFactory`, which exists only in test builds), so tests do not wait.
 async fn start_node_with(event_poll: Duration, real_authority: bool) -> Node {
-    let pool = fleetcore::connect(&db()).await.unwrap();
+    start_node_opts(NodeOpts { event_poll, real_authority, ..Default::default() }).await
+}
+
+/// How a test wants an instance started.
+struct NodeOpts {
+    event_poll: Duration,
+    real_authority: bool,
+    /// Only the notification listener runs, not the workers: nothing but requests uses the database.
+    listener_only: bool,
+    /// The instance's pool (default: a new one of `db().max_connections`).
+    pool: Option<PgPool>,
+    /// Replaces the app's initial defaults (default: short push and last-seen intervals, so tests need not wait).
+    app: Option<fc_app::Config>,
+    /// Starts the instance on this runtime, so its threads are its own (the load test does this).
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+impl Default for NodeOpts {
+    fn default() -> Self {
+        Self { event_poll: Duration::from_secs(2), real_authority: false, listener_only: false, pool: None, app: None, runtime: None }
+    }
+}
+
+async fn start_node_opts(o: NodeOpts) -> Node {
+    match o.runtime.clone() {
+        Some(rt) => rt.spawn(start_node_inner(o)).await.unwrap(),
+        None => start_node_inner(o).await,
+    }
+}
+
+async fn start_node_inner(o: NodeOpts) -> Node {
+    let pool = match o.pool {
+        Some(p) => p,
+        None => fleetcore::connect(&db()).await.unwrap(),
+    };
     let pusher = Arc::new(FakePusher::default());
-    let app_cfg = fc_app::Config {
+    let app_cfg = o.app.unwrap_or_else(|| fc_app::Config {
         push_poll_interval: Duration::from_millis(100),
         last_seen_interval: Duration::from_millis(500),
         ..Default::default()
-    };
+    });
+    let event_poll = o.event_poll;
     let opts = Options {
         pusher: Some(pusher.clone()),
         app: Some(app_cfg),
         http: Some(Box::new(move |c| c.event_poll_interval = event_poll)),
-        authority: (!real_authority).then(|| Arc::new(fleetcore::authority::SmallKeyFactory { bits: 2048 }) as Arc<dyn fc_app::ports::AuthorityFactory>),
+        listener_only: o.listener_only,
+        authority: (!o.real_authority).then(|| Arc::new(fleetcore::authority::SmallKeyFactory { bits: 2048 }) as Arc<dyn fc_app::ports::AuthorityFactory>),
     };
     let running = fleetcore::assemble(pool, &settings(), opts).await.unwrap();
     // Until the listener is connected the instance would not cache certificates or hear about changes.
@@ -238,12 +281,18 @@ enum Msg {
 /// Opens an event stream in a task and forwards what it reads. The task owns the stream, so its type never has
 /// to be named; aborting the task closes the stream.
 fn open_stream(base: &str, shard: u32, after: Option<(u64, u64)>, kinds: &[&str]) -> (mpsc::Receiver<Msg>, JoinHandle<()>) {
+    open_stream_as(base, shard, after, kinds, "")
+}
+
+/// Like [`open_stream`], naming the consumer (what the lag metrics are labeled with).
+fn open_stream_as(base: &str, shard: u32, after: Option<(u64, u64)>, kinds: &[&str], consumer: &str) -> (mpsc::Receiver<Msg>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(256);
     let client = EventServiceClient::new(HttpClient::plaintext(), client_config(base, Some(API_KEY)));
     let req = StreamEventsRequest {
         shard,
         after: after.map(|(txid, seq)| EventCursor { txid, seq, ..Default::default() }).into(),
         kinds: kinds.iter().map(|k| (*k).to_owned()).collect(),
+        consumer: consumer.to_owned(),
         ..Default::default()
     };
     let task = tokio::spawn(async move {
@@ -1975,9 +2024,16 @@ async fn load_two_instances() {
         .map(|_| {
             let (http, base, code) = (http.clone(), a.base.clone(), m.code.clone());
             async move {
-                let (status, bytes) = get_profile(&http, &base, Some(&code)).await;
-                assert_eq!(status, 200);
-                bytes
+                // A burst can outrun a cold instance's connections: the answer is 503, and a device tries again.
+                for _ in 0..40 {
+                    let (status, bytes) = get_profile(&http, &base, Some(&code)).await;
+                    if status == 200 {
+                        return bytes;
+                    }
+                    assert_eq!(status, 503);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                panic!("no profile after 40 tries");
             }
         })
         .buffer_unordered(concurrency);
@@ -2146,4 +2202,1503 @@ async fn load_two_instances() {
     sqlx::query("DELETE FROM authority").execute(&pool).await.unwrap();
     a.stop().await;
     b.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `GET /metrics`, with the API key as a Bearer token when one is given.
+async fn scrape(http: &reqwest::Client, base: &str, key: Option<&str>) -> (u16, String) {
+    let mut r = http.get(format!("{base}/metrics"));
+    if let Some(k) = key {
+        r = r.header("Authorization", format!("Bearer {k}"));
+    }
+    let r = r.send().await.unwrap();
+    (r.status().as_u16(), r.text().await.unwrap())
+}
+
+/// The value of one series of the text format, named with its labels exactly as the exposition writes them.
+fn metric(text: &str, series: &str) -> Option<f64> {
+    text.lines().find_map(|l| l.strip_prefix(series).and_then(|rest| rest.strip_prefix(' ')).and_then(|v| v.trim().parse().ok()))
+}
+
+/// The sum of a metric over every series whose line starts with `prefix` (a name, and optionally the start of the labels).
+fn metric_sum(text: &str, prefix: &str) -> f64 {
+    text.lines()
+        .filter(|l| !l.starts_with('#') && l.starts_with(prefix))
+        .filter_map(|l| l.rsplit_once(' ').and_then(|(_, v)| v.parse::<f64>().ok()))
+        .sum()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_need_the_key_unless_public_and_say_what_happened() {
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    let a = start_node(Duration::from_secs(2)).await;
+    let http = http_client();
+    let api = Api::as_actor(&a.base, "e2e-metrics");
+
+    // The API key, Bearer or Basic, unless metrics.public says the network is the access control.
+    assert_eq!(scrape(&http, &a.base, None).await.0, 401);
+    assert_eq!(scrape(&http, &a.base, Some("not-the-key")).await.0, 401);
+    let basic = http.get(format!("{}/metrics", a.base)).basic_auth("scraper", Some(API_KEY)).send().await.unwrap();
+    assert_eq!(basic.status().as_u16(), 200);
+    assert!(basic.headers()["content-type"].to_str().unwrap().starts_with("text/plain"));
+    let (status, text) = scrape(&http, &a.base, Some(API_KEY)).await;
+    assert_eq!(status, 200);
+    assert_eq!(metric(&text, "fleetcore_listener_connected"), Some(1.0));
+    update(&api, vec![change("metrics.public", "true"), change("metrics.sample_seconds", "1")]).await;
+    assert_eq!(scrape(&http, &a.base, None).await.0, 200, "public: no key needed");
+    update(&api, vec![change("metrics.public", "false")]).await;
+    assert_eq!(scrape(&http, &a.base, None).await.0, 401);
+
+    // A device enrolls, is sent a command and answers it; a consumer reads the shard.
+    let ctx = Ctx::new(&a, &a).await;
+    let udid = format!("MET-{}", uuid::Uuid::new_v4().simple());
+    let device = new_device(&ctx, &udid).await;
+    let shard = fc_domain::event::shard_of(&EnrollmentId(udid.clone()));
+    let (_rx, _stream) = open_stream_as(&a.base, u32::from(shard), None, &[], "metrics-test");
+    enroll(&http, &a.base, &device).await;
+    let uuid = format!("MET-CMD-{}", uuid::Uuid::new_v4().simple());
+    api.commands
+        .enqueue(EnqueueRequest { command: command_plist(&uuid), enrollment_ids: vec![udid.clone()], no_push: true, ..Default::default() })
+        .await
+        .unwrap();
+    // Read from the database by the sampler, not counted in memory: one pending command, and it has a age.
+    eventually(Duration::from_secs(10), "the sampler seeing the pending command", || async {
+        let t = scrape(&http, &a.base, Some(API_KEY)).await.1;
+        metric(&t, "fleetcore_commands_pending").is_some_and(|v| v >= 1.0) && metric(&t, "fleetcore_commands_oldest_pending_age_seconds").is_some()
+    })
+    .await;
+    let (s, body) = send(&http, &a.base, &device.idle()).await;
+    assert_eq!(s, 200);
+    assert!(String::from_utf8_lossy(&body).contains(&uuid));
+    ok_empty(&http, &a.base, &device.acknowledged(&uuid), "Acknowledged").await;
+    // Something the API refuses, and a call without the key.
+    assert_eq!(code(api.enrollments.get(GetEnrollmentRequest { id: "no-such-device".into(), ..Default::default() }).await), ErrorCode::NotFound);
+    assert_eq!(code(Api::new(&a.base, Some("wrong-key")).system.version(VersionRequest::default()).await), ErrorCode::Unauthenticated);
+    let version = api.system.version(VersionRequest::default()).await.unwrap().into_owned();
+    assert!(!version.version.is_empty() && !version.commit.is_empty() && !version.built.is_empty(), "{version:?}");
+
+    // The consumer's lag is published for its open stream.
+    eventually(Duration::from_secs(10), "the sampler publishing the consumer's lag", || async {
+        let t = scrape(&http, &a.base, Some(API_KEY)).await.1;
+        metric(&t, "fleetcore_event_lag_seconds{consumer=\"metrics-test\"}").is_some() && metric(&t, &format!("fleetcore_event_shard_lag_seconds{{shard=\"{shard}\",consumer=\"metrics-test\"}}")).is_some()
+    })
+    .await;
+    // The command left the pending count (read again from the database).
+    eventually(Duration::from_secs(10), "the sampler seeing the command answered", || async {
+        let t = scrape(&http, &a.base, Some(API_KEY)).await.1;
+        let pending = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM command_queue WHERE state IN ('queued', 'not_now')").fetch_one(&pool).await.unwrap();
+        metric(&t, "fleetcore_commands_pending") == Some(pending as f64)
+    })
+    .await;
+
+    let (_, t) = scrape(&http, &a.base, Some(API_KEY)).await;
+    let want = [
+        "fleetcore_device_requests_total{endpoint=\"checkin\",outcome=\"ok\"}",
+        "fleetcore_device_requests_total{endpoint=\"command\",outcome=\"ok\"}",
+        "fleetcore_device_requests_total{endpoint=\"scep\",outcome=\"ok\"}",
+        "fleetcore_device_requests_total{endpoint=\"enroll\",outcome=\"ok\"}",
+        "fleetcore_checkin_messages_total{message_type=\"Authenticate\",outcome=\"ok\"}",
+        "fleetcore_checkin_messages_total{message_type=\"TokenUpdate\",outcome=\"ok\"}",
+        "fleetcore_commands_queued_total{request_type=\"DeviceInformation\"}",
+        "fleetcore_commands_handed_out_total{request_type=\"DeviceInformation\"}",
+        "fleetcore_commands_answered_total{request_type=\"DeviceInformation\",status=\"Acknowledged\"}",
+        "fleetcore_management_calls_total{service=\"CommandService\",method=\"Enqueue\",code=\"ok\"}",
+        "fleetcore_management_calls_total{service=\"EnrollmentService\",method=\"Get\",code=\"not_found\"}",
+        "fleetcore_management_auth_failures_total",
+        "fleetcore_events_appended_total{kind=\"command_result\"}",
+        "fleetcore_events_appended_total{kind=\"certificate_issued\"}",
+        "fleetcore_events_sent_total{consumer=\"metrics-test\"}",
+        "fleetcore_auth_cache_hits_total",
+        "fleetcore_auth_cache_misses_total",
+        "fleetcore_settings_reloads_total",
+        "fleetcore_push_queue_depth",
+        "fleetcore_push_oldest_due_age_seconds",
+        "fleetcore_event_streams_open",
+        "fleetcore_db_pool_connections",
+        "fleetcore_db_pool_idle_connections",
+        "fleetcore_db_pool_in_use_connections",
+        "fleetcore_db_pool_max_connections",
+        "fleetcore_uptime_seconds",
+        "fleetcore_tokio_workers",
+    ];
+    for series in want {
+        assert!(metric(&t, series).is_some_and(|v| v >= 0.0), "no {series} in:\n{t}");
+    }
+    assert!(t.contains(&format!("fleetcore_build_info{{version=\"{}\",commit=\"{}\",built=\"{}\"}} 1", version.version, version.commit, version.built)), "{t}");
+    assert!(t.contains("fleetcore_device_request_duration_seconds_bucket{endpoint=\"command\",outcome=\"ok\",le=\"0.001\"}"));
+    assert!(t.contains("fleetcore_db_acquire_wait_seconds_bucket{class=\"device\",le=\"0.0001\"}"));
+    assert_eq!(metric(&t, "fleetcore_event_streams_open"), Some(1.0));
+    assert!(metric_sum(&t, "fleetcore_device_requests_total{endpoint=\"command\"") >= 2.0);
+    // No label names a device, a certificate or a connection: the device's id appears nowhere in the exposition.
+    assert!(!t.contains(&udid), "a device id leaked into a label");
+    a.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Overload: a saturated pool refuses fast, and service comes back
+// ---------------------------------------------------------------------------------------------------------------
+
+/// What a device sees of a request: the status, how long it took, and the `Retry-After` it was given.
+async fn timed_send(http: &reqwest::Client, base: &str, p: &Prepared) -> (u16, Duration, Option<u64>) {
+    let content_type = if p.checkin { "application/x-apple-aspen-mdm-checkin" } else { "application/x-apple-aspen-mdm" };
+    let t = Instant::now();
+    let r = http
+        .put(url_of(base, "mdm", &p.query))
+        .header("Content-Type", content_type)
+        .header("Mdm-Signature", &p.sig)
+        .body(p.body.clone())
+        .send()
+        .await
+        .unwrap();
+    let (status, retry) = (r.status().as_u16(), r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()));
+    let _ = r.bytes().await;
+    (status, t.elapsed(), retry)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saturated_pool_refuses_device_requests_fast_and_service_returns() {
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    // A pool of two (plus the connection the listener holds), and two queries that hold both for a while.
+    let small = fleetcore::connect(&DbSettings { database_url: database_url(), max_connections: 2 }).await.unwrap();
+    let a = start_node_opts(NodeOpts { pool: Some(small), ..Default::default() }).await;
+    let http = http_client();
+    let api = Api::as_actor(&a.base, "e2e-overload");
+    let ctx = Ctx::new(&a, &a).await;
+    let udid = format!("OVL-{}", uuid::Uuid::new_v4().simple());
+    let device = new_device(&ctx, &udid).await;
+    enroll(&http, &a.base, &device).await;
+    assert_eq!(setting(&api, "device.db_wait_ms").await.value_json, "250");
+    assert_eq!(setting(&api, "device.max_in_flight").await.value_json, "0");
+    update(&api, vec![change("api.db_wait_ms", "400"), change("device.max_in_flight", "2")]).await;
+    let idle = device.idle();
+    assert_eq!(timed_send(&http, &a.base, &idle).await.0, 200, "healthy before");
+
+    let app_pool = a.running.app.pool().clone();
+    let holding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let holders: Vec<JoinHandle<()>> = (0..2)
+        .map(|_| {
+            let (p, holding) = (app_pool.clone(), holding.clone());
+            tokio::spawn(async move {
+                let mut c = p.acquire().await.unwrap();
+                holding.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                sqlx::query("SELECT pg_sleep(6)").execute(&mut *c).await.unwrap();
+            })
+        })
+        .collect();
+    eventually(Duration::from_secs(5), "both connections being held", || async { holding.load(std::sync::atomic::Ordering::SeqCst) == 2 }).await;
+
+    // One device request: no connection comes free within device.db_wait_ms (250 ms), so it is refused 503 with a
+    // Retry-After of 15 to 45 seconds. It waited for its budget and no longer.
+    let (status, took, retry) = timed_send(&http, &a.base, &idle).await;
+    assert_eq!(status, 503);
+    assert!(took >= Duration::from_millis(200) && took < Duration::from_millis(1500), "refused after {took:?}");
+    assert!(retry.is_some_and(|r| (15..=45).contains(&r)), "Retry-After {retry:?}");
+
+    // A management call is refused `unavailable` after api.db_wait_ms (400 ms).
+    let t = Instant::now();
+    assert_eq!(code(api.enrollments.get(GetEnrollmentRequest { id: udid.clone(), ..Default::default() }).await), ErrorCode::Unavailable);
+    let took = t.elapsed();
+    assert!(took >= Duration::from_millis(300) && took < Duration::from_millis(2000), "{took:?}");
+
+    // A storm: with device.max_in_flight at 2, eight at once; two wait for their budget, the rest are turned away at
+    // once, before their bodies are read. Every one is a 503 with a Retry-After, and the retry times differ.
+    let results = futures::future::join_all((0..8).map(|_| timed_send(&http, &a.base, &idle))).await;
+    assert!(results.iter().all(|(s, _, r)| *s == 503 && r.is_some_and(|r| (15..=45).contains(&r))), "{results:?}");
+    let quick = results.iter().filter(|(_, t, _)| *t < Duration::from_millis(150)).count();
+    assert!(quick >= 5, "{quick} of 8 were turned away at once: {results:?}");
+    let distinct: std::collections::HashSet<u64> = results.iter().filter_map(|r| r.2).collect();
+    assert!(distinct.len() >= 2, "Retry-After carries jitter: {results:?}");
+
+    // The refusals are counted, and the endpoint answers while the database cannot.
+    let (status, t) = scrape(&http, &a.base, Some(API_KEY)).await;
+    assert_eq!(status, 200);
+    assert!(metric(&t, "fleetcore_db_acquire_timeouts_total{class=\"device\"}").is_some_and(|v| v >= 1.0), "{t}");
+    assert!(metric(&t, "fleetcore_db_acquire_timeouts_total{class=\"api\"}").is_some_and(|v| v >= 1.0));
+    assert!(metric(&t, "fleetcore_device_refusals_total{endpoint=\"command\",reason=\"in_flight\"}").is_some_and(|v| v >= 5.0), "{t}");
+    assert!(metric(&t, "fleetcore_device_requests_total{endpoint=\"command\",outcome=\"unavailable\"}").is_some_and(|v| v >= 9.0));
+    assert_eq!(metric(&t, "fleetcore_db_pool_idle_connections"), Some(0.0));
+
+    // The queries finish; nothing was left holding a connection, and service is back at once.
+    for h in holders {
+        h.await.unwrap();
+    }
+    eventually(Duration::from_secs(5), "the device being served again", || async { timed_send(&http, &a.base, &idle).await.0 == 200 }).await;
+    assert!(api.enrollments.get(GetEnrollmentRequest { id: udid.clone(), ..Default::default() }).await.is_ok());
+    let (_, t) = scrape(&http, &a.base, Some(API_KEY)).await;
+    assert_eq!(metric(&t, "fleetcore_device_requests_in_flight"), Some(0.0), "every refused request left the in-flight count");
+    let app_pool = a.running.app.pool().clone();
+    eventually(Duration::from_secs(5), "every refused request having given its connection back", || async { app_pool.num_idle() >= 2 }).await;
+    a.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The hot-path budget: what the database is asked for, counted on the wire
+// ---------------------------------------------------------------------------------------------------------------
+
+/// What crossed a connection, counted from the PostgreSQL protocol messages the client sent.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Wire {
+    /// Extended-protocol `Execute`s plus simple `Query`s that are not transaction control: statements run.
+    statements: u64,
+    /// `BEGIN`, `COMMIT`, `ROLLBACK`.
+    control: u64,
+    /// Round trips: a `Sync` ends each extended-protocol exchange, and each simple `Query` is one by itself.
+    round_trips: u64,
+    /// `Parse`s: a statement the connection had not prepared yet. Zero once the connection is warm.
+    parses: u64,
+}
+
+impl std::ops::Sub for Wire {
+    type Output = Wire;
+    fn sub(self, o: Wire) -> Wire {
+        Wire { statements: self.statements - o.statements, control: self.control - o.control, round_trips: self.round_trips - o.round_trips, parses: self.parses - o.parses }
+    }
+}
+
+#[derive(Default)]
+struct WireConn {
+    /// This is the `LISTEN` session: it carries no requests and is left out.
+    listener: std::sync::atomic::AtomicBool,
+    executes: std::sync::atomic::AtomicU64,
+    simple: std::sync::atomic::AtomicU64,
+    control: std::sync::atomic::AtomicU64,
+    syncs: std::sync::atomic::AtomicU64,
+    parses: std::sync::atomic::AtomicU64,
+}
+
+/// A TCP proxy between the instance's pool and PostgreSQL that counts what the instance sends. It does not look at
+/// anything but message types and the text of simple queries.
+struct WireProxy {
+    conns: Arc<Mutex<Vec<Arc<WireConn>>>>,
+}
+
+fn cstr(payload: &[u8]) -> String {
+    let end = payload.iter().position(|b| *b == 0).unwrap_or(payload.len());
+    String::from_utf8_lossy(&payload[..end]).into_owned()
+}
+
+impl WireProxy {
+    /// Proxies to the server `database_url` names. Returns the proxy and the URL to give the pool.
+    async fn start(database_url: &str) -> (WireProxy, String) {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+        let (head, rest) = database_url.split_once('@').expect("DATABASE_URL has credentials");
+        let (hostport, tail) = rest.split_once('/').expect("DATABASE_URL names a database");
+        let target = if hostport.contains(':') { hostport.to_owned() } else { format!("{hostport}:5432") };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conns: Arc<Mutex<Vec<Arc<WireConn>>>> = Arc::default();
+        let registry = conns.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((client, _)) = listener.accept().await else { return };
+                let target = target.clone();
+                let counts = Arc::new(WireConn::default());
+                registry.lock().unwrap().push(counts.clone());
+                tokio::spawn(async move {
+                    let Ok(server) = TcpStream::connect(&target).await else { return };
+                    let (mut cr, mut cw) = client.into_split();
+                    let (mut sr, mut sw) = server.into_split();
+                    let back = tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut sr, &mut cw).await;
+                        let _ = cw.shutdown().await;
+                    });
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let (mut pending, mut started): (Vec<u8>, bool) = (Vec::new(), false);
+                    loop {
+                        use tokio::io::AsyncReadExt;
+                        let n = match cr.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        if sw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                        pending.extend_from_slice(&buf[..n]);
+                        loop {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            if !started {
+                                // The startup message has no type byte: a length (which counts itself), then the body.
+                                if pending.len() < 4 {
+                                    break;
+                                }
+                                let len = u32::from_be_bytes(pending[..4].try_into().unwrap()) as usize;
+                                if pending.len() < len {
+                                    break;
+                                }
+                                pending.drain(..len);
+                                started = true;
+                                continue;
+                            }
+                            if pending.len() < 5 {
+                                break;
+                            }
+                            let len = u32::from_be_bytes(pending[1..5].try_into().unwrap()) as usize;
+                            if pending.len() < 1 + len {
+                                break;
+                            }
+                            let (kind, payload) = (pending[0], &pending[5..1 + len]);
+                            match kind {
+                                b'Q' => {
+                                    let text = cstr(payload).trim_start().to_ascii_uppercase();
+                                    if text.starts_with("LISTEN") {
+                                        counts.listener.store(true, Relaxed);
+                                    }
+                                    counts.simple.fetch_add(1, Relaxed);
+                                    if ["BEGIN", "COMMIT", "ROLLBACK"].iter().any(|c| text.starts_with(c)) {
+                                        counts.control.fetch_add(1, Relaxed);
+                                    }
+                                }
+                                b'P' => {
+                                    // Parse: a statement name, then the text.
+                                    let name_end = payload.iter().position(|b| *b == 0).unwrap_or(0);
+                                    if cstr(&payload[name_end + 1..]).trim_start().to_ascii_uppercase().starts_with("LISTEN") {
+                                        counts.listener.store(true, Relaxed);
+                                    }
+                                    counts.parses.fetch_add(1, Relaxed);
+                                }
+                                b'E' => {
+                                    counts.executes.fetch_add(1, Relaxed);
+                                }
+                                b'S' => {
+                                    counts.syncs.fetch_add(1, Relaxed);
+                                }
+                                _ => {}
+                            }
+                            pending.drain(..1 + len);
+                        }
+                    }
+                    back.abort();
+                });
+            }
+        });
+        let sep = if tail.contains('?') { '&' } else { '?' };
+        (WireProxy { conns }, format!("{head}@{addr}/{tail}{sep}sslmode=disable"))
+    }
+
+    /// Everything counted so far on the connections that carry requests.
+    fn counts(&self) -> Wire {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut w = Wire::default();
+        for c in self.conns.lock().unwrap().iter().filter(|c| !c.listener.load(Relaxed)) {
+            let (e, q, ctl, s, p) = (c.executes.load(Relaxed), c.simple.load(Relaxed), c.control.load(Relaxed), c.syncs.load(Relaxed), c.parses.load(Relaxed));
+            w.statements += e + q - ctl;
+            w.control += ctl;
+            w.round_trips += s + q;
+            w.parses += p;
+        }
+        w
+    }
+}
+
+/// Statements and round trips the three hottest device paths may cost. They are the measured numbers: the test fails
+/// if a path grows. (They are in ARCHITECTURE.md, under "Sized for a million devices".)
+///
+/// A round trip is a `Sync` or a simple `Query` the instance sent. Every one of these paths pays one more than its
+/// statements and transaction control: sqlx checks a connection with a `Sync` each time it goes back to the pool
+/// (sqlx 0.8 has no switch for that one), and the pool no longer pings it again when it is handed out.
+const IDLE_BUDGET: Wire = Wire { statements: 1, control: 0, round_trips: 2, parses: 0 };
+const IDLE_WITH_COMMAND_BUDGET: Wire = Wire { statements: 1, control: 0, round_trips: 2, parses: 0 };
+const ACK_WITH_NEXT_BUDGET: Wire = Wire { statements: 4, control: 2, round_trips: 7, parses: 0 };
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hot_paths_stay_within_their_statement_budget() {
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    // Instance P reaches the database through the counting proxy and runs only its listener, so the only statements
+    // it sends are the ones its requests cause. Instance A is for setup: enrolling and queuing commands.
+    let (proxy, url) = WireProxy::start(&database_url()).await;
+    let counted = fleetcore::connect(&DbSettings { database_url: url, max_connections: 2 }).await.unwrap();
+    let a = start_node(Duration::from_secs(30)).await;
+    let p = start_node_opts(NodeOpts { pool: Some(counted), listener_only: true, ..Default::default() }).await;
+    let http = http_client();
+    let api = Api::as_actor(&a.base, "e2e-budget");
+    let ctx = Ctx::new(&a, &a).await;
+    let udid = format!("BUD-{}", uuid::Uuid::new_v4().simple());
+    let device = new_device(&ctx, &udid).await;
+    enroll(&http, &p.base, &device).await;
+    let queue = |n: usize| {
+        let (api, udid) = (&api, udid.clone());
+        async move {
+            let uuids: Vec<String> = (0..n).map(|_| format!("BUD-CMD-{}", uuid::Uuid::new_v4().simple())).collect();
+            for u in &uuids {
+                api.commands.enqueue(EnqueueRequest { command: command_plist(u), enrollment_ids: vec![udid.clone()], no_push: true, ..Default::default() }).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            uuids
+        }
+    };
+    let handed_out = |body: &[u8], uuid: &str| assert!(String::from_utf8_lossy(body).contains(uuid), "expected {uuid} in {}", String::from_utf8_lossy(body));
+
+    // Warm: both connections have prepared every statement, the certificate is cached, the idle event is written.
+    for _ in 0..8 {
+        let u = queue(2).await;
+        assert_eq!(send(&http, &p.base, &device.idle()).await.0, 200);
+        let (_, body) = send(&http, &p.base, &device.idle()).await;
+        handed_out(&body, &u[0]);
+        let (_, body) = send(&http, &p.base, &device.acknowledged(&u[0])).await;
+        handed_out(&body, &u[1]);
+        ok_empty(&http, &p.base, &device.acknowledged(&u[1]), "last ack").await;
+    }
+
+    // Measure each path seven times. The listener's heartbeat (a query every ten seconds) can land in a window and only
+    // ever adds to it, so the cost of a path is the smallest window; a path that grows grows in every window.
+    let (mut idle, mut idle_cmd, mut ack_next) = (Vec::new(), Vec::new(), Vec::new());
+    // The announcement of new events (one statement, a few milliseconds after they were written) is not a device
+    // request's cost, so each window opens after the last one's has gone out.
+    let settle = || tokio::time::sleep(Duration::from_millis(150));
+    for _ in 0..7 {
+        settle().await;
+        // 1. An authorized Idle with nothing queued and no event due.
+        let before = proxy.counts();
+        let (s, body) = send(&http, &p.base, &device.idle()).await;
+        idle.push(proxy.counts() - before);
+        assert_eq!((s, body.len()), (200, 0));
+        // 2. An Idle that is handed a command, and 3. the Acknowledged that is handed the next one.
+        let u = queue(2).await;
+        settle().await;
+        let before = proxy.counts();
+        let (s, body) = send(&http, &p.base, &device.idle()).await;
+        idle_cmd.push(proxy.counts() - before);
+        assert_eq!(s, 200);
+        handed_out(&body, &u[0]);
+        settle().await;
+        let before = proxy.counts();
+        let (s, body) = send(&http, &p.base, &device.acknowledged(&u[0])).await;
+        ack_next.push(proxy.counts() - before);
+        assert_eq!(s, 200);
+        handed_out(&body, &u[1]);
+        ok_empty(&http, &p.base, &device.acknowledged(&u[1]), "last ack").await;
+    }
+    let cheapest = |v: &[Wire]| Wire {
+        statements: v.iter().map(|w| w.statements).min().unwrap(),
+        control: v.iter().map(|w| w.control).min().unwrap(),
+        round_trips: v.iter().map(|w| w.round_trips).min().unwrap(),
+        parses: v.iter().map(|w| w.parses).min().unwrap(),
+    };
+    let (i, ic, an) = (cheapest(&idle), cheapest(&idle_cmd), cheapest(&ack_next));
+    println!("HOT PATH BUDGET (smallest of 7; statements / BEGIN+COMMIT / round trips / parses):");
+    println!("  authorized Idle, nothing queued, no event due : {} / {} / {} / {}", i.statements, i.control, i.round_trips, i.parses);
+    println!("  Idle that hands out a command                 : {} / {} / {} / {}", ic.statements, ic.control, ic.round_trips, ic.parses);
+    println!("  Acknowledged that hands out the next command  : {} / {} / {} / {}", an.statements, an.control, an.round_trips, an.parses);
+    for (name, got, budget) in [("an Idle with nothing to do", i, IDLE_BUDGET), ("an Idle that hands out a command", ic, IDLE_WITH_COMMAND_BUDGET), ("an Acknowledged that hands out the next", an, ACK_WITH_NEXT_BUDGET)] {
+        assert!(
+            got.statements <= budget.statements && got.control <= budget.control && got.round_trips <= budget.round_trips && got.parses <= budget.parses,
+            "{name} costs {got:?}; the budget is {budget:?}"
+        );
+    }
+    a.stop().await;
+    p.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The 10,000-device run
+//
+// Two instances on their own runtimes, one PostgreSQL database, a fleet of simulated devices, and a consumer that plays
+// the product: it reads all 64 shards of the event stream, pays a simulated cost per event and stores its cursor. The
+// run is measured against the pass marks the previous system failed:
+//   1. the oldest event the consumer has not handled is younger than 120 s,
+//   2. a command's round trip (enqueue to the consumer having handled its command_result event) has a p95 under 30 s,
+//   3. a device's Idle request has a p99 under 3 s,
+//   4. the error rate is near zero.
+// ---------------------------------------------------------------------------------------------------------------
+
+const PRODUCT: &str = "load-product";
+const SHARD_COUNT: u16 = 64;
+
+const PHASE_NAMES: [&str; 6] = ["enrollment", "steady", "reconnect storm", "calm", "consumer stall", "recovery"];
+const ENROLL: u8 = 0;
+const STEADY: u8 = 1;
+const STORM: u8 = 2;
+const STALL: u8 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Idle,
+    Ack,
+    CheckIn,
+}
+
+struct Sample {
+    phase: u8,
+    kind: Kind,
+    micros: u32,
+    /// 0: no answer (connection failure or timeout).
+    status: u16,
+}
+
+#[derive(Default)]
+struct Recorder {
+    samples: Mutex<Vec<Sample>>,
+    phase: std::sync::atomic::AtomicU8,
+}
+
+impl Recorder {
+    fn phase(&self) -> u8 {
+        self.phase.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn record(&self, kind: Kind, started: Instant, status: u16) {
+        let micros = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
+        self.samples.lock().unwrap().push(Sample { phase: self.phase(), kind, micros, status });
+    }
+}
+
+/// xorshift: all the randomness a simulation needs.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// Where each command is on its way, from the API call to the consumer having handled its result.
+#[derive(Default)]
+struct Tracker {
+    enqueued: Mutex<std::collections::HashMap<String, (Instant, u8)>>,
+    /// (phase of the enqueue, round trip).
+    round_trips: Mutex<Vec<(u8, Duration)>>,
+    /// (phase, how long the Enqueue call took).
+    api_calls: Mutex<Vec<(u8, Duration)>>,
+    api_errors: std::sync::atomic::AtomicU64,
+    commands_sent: std::sync::atomic::AtomicU64,
+}
+
+/// The product's side: its cursors, what it has handled, and a switch to stall it.
+struct Product {
+    cursors: Mutex<Vec<Option<(u64, i64)>>>,
+    handled_events: std::sync::atomic::AtomicU64,
+    reconnects: std::sync::atomic::AtomicU64,
+    pause: tokio::sync::watch::Sender<bool>,
+}
+
+impl Product {
+    fn cursor(&self, shard: u16) -> Option<(u64, i64)> {
+        self.cursors.lock().unwrap()[usize::from(shard)]
+    }
+}
+
+/// The simulated devices: what they are, and the two HTTP clients they use (one keeps connections, one never does).
+struct Fleet {
+    nodes: Vec<String>,
+    sims: Vec<Sim>,
+    token: Vec<Prepared>,
+    idle: Vec<Prepared>,
+    index: std::collections::HashMap<String, usize>,
+    pooled: reqwest::Client,
+    fresh: reqwest::Client,
+    rec: Recorder,
+}
+
+fn command_uuid_of(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    let rest = &text[text.find("<key>CommandUUID</key><string>")? + "<key>CommandUUID</key><string>".len()..];
+    Some(rest[..rest.find("</string>")?].to_owned())
+}
+
+impl Fleet {
+    async fn call(&self, client: &reqwest::Client, node: usize, p: &Prepared, kind: Kind) -> (u16, Vec<u8>) {
+        let content_type = if p.checkin { "application/x-apple-aspen-mdm-checkin" } else { "application/x-apple-aspen-mdm" };
+        let t = Instant::now();
+        let sent = client
+            .put(url_of(&self.nodes[node], "mdm", &p.query))
+            .header("Content-Type", content_type)
+            .header("Mdm-Signature", &p.sig)
+            .body(p.body.clone())
+            .send()
+            .await;
+        match sent {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                let body = r.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+                self.rec.record(kind, t, status);
+                (status, body)
+            }
+            Err(_) => {
+                self.rec.record(kind, t, 0);
+                (0, Vec::new())
+            }
+        }
+    }
+
+    /// A device coming in: an Idle, and for each command it is handed, the Acknowledged that fetches the next.
+    async fn session(self: &Arc<Self>, client: &reqwest::Client, i: usize, rng: &mut Rng) {
+        let node = rng.below(self.nodes.len() as u64) as usize;
+        let (mut status, mut body) = self.call(client, node, &self.idle[i], Kind::Idle).await;
+        let mut rounds = 0;
+        while status == 200 && !body.is_empty() && rounds < 20 {
+            rounds += 1;
+            let Some(uuid) = command_uuid_of(&body) else { break };
+            let fleet = self.clone();
+            let ack = tokio::task::spawn_blocking(move || fleet.sims[i].acknowledged(&uuid)).await.unwrap();
+            (status, body) = self.call(client, node, &ack, Kind::Ack).await;
+        }
+    }
+}
+
+/// A device that checks in every `every` (give or take a fifth), starting at a random point of the first interval.
+async fn device_loop(fleet: Arc<Fleet>, i: usize, every: Duration) {
+    let mut rng = Rng::new(i as u64 + 1);
+    tokio::time::sleep(every.mul_f64(rng.unit())).await;
+    loop {
+        fleet.session(&fleet.pooled, i, &mut rng).await;
+        tokio::time::sleep(every.mul_f64(0.8 + 0.4 * rng.unit())).await;
+    }
+}
+
+/// A wake-up reaches a device: after a delay for APNs and the device, it checks in.
+async fn push_dispatcher(fleet: Arc<Fleet>, mut woken: mpsc::UnboundedReceiver<String>) {
+    let mut n = 0u64;
+    while let Some(udid) = woken.recv().await {
+        let Some(&i) = fleet.index.get(&udid) else { continue };
+        n += 1;
+        let fleet = fleet.clone();
+        tokio::spawn(async move {
+            let mut rng = Rng::new(n.wrapping_mul(7919) + i as u64);
+            tokio::time::sleep(Duration::from_millis(40 + rng.below(250))).await;
+            fleet.session(&fleet.pooled, i, &mut rng).await;
+        });
+    }
+}
+
+/// Commands, at `rate` a second, each for a random device, through the management API of a random instance.
+async fn command_generator(fleet: Arc<Fleet>, apis: Arc<Vec<Api>>, tracker: Arc<Tracker>, run: String, rate: f64) {
+    let mut rng = Rng::new(0xC0FFEE);
+    let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / rate));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+    let mut n = 0u64;
+    loop {
+        tick.tick().await;
+        n += 1;
+        let i = rng.below(fleet.sims.len() as u64) as usize;
+        let node = rng.below(apis.len() as u64) as usize;
+        let uuid = format!("LOAD-{run}-{n}");
+        let (apis, tracker, fleet, udid) = (apis.clone(), tracker.clone(), fleet.clone(), fleet.sims[i].udid.clone());
+        tokio::spawn(async move {
+            let phase = fleet.rec.phase();
+            let started = Instant::now();
+            tracker.enqueued.lock().unwrap().insert(uuid.clone(), (started, phase));
+            let sent = apis[node]
+                .commands
+                .enqueue(EnqueueRequest { command: command_plist(&uuid), enrollment_ids: vec![udid], no_push: false, ..Default::default() })
+                .await;
+            match sent {
+                Ok(_) => {
+                    tracker.api_calls.lock().unwrap().push((phase, started.elapsed()));
+                    tracker.commands_sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(_) => {
+                    tracker.enqueued.lock().unwrap().remove(&uuid);
+                    tracker.api_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+    }
+}
+
+/// One shard of the product: reads its stream, pays `cost` per event, stores its cursor, and reads on. A stall stops it
+/// reading (so the server's stream is held back) and handling.
+async fn consume_shard(shard: u16, base: String, cost: Duration, product: Arc<Product>, tracker: Arc<Tracker>, pool: PgPool, mut pause: tokio::sync::watch::Receiver<bool>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    loop {
+        let after = product.cursor(shard);
+        let client = EventServiceClient::new(HttpClient::plaintext(), client_config(&base, Some(API_KEY)));
+        let req = StreamEventsRequest {
+            shard: u32::from(shard),
+            after: after.map(|(txid, seq)| EventCursor { txid, seq: seq as u64, ..Default::default() }).into(),
+            max_batch: 500,
+            consumer: PRODUCT.to_owned(),
+            ..Default::default()
+        };
+        let mut stream = match client.stream(req).await {
+            Ok(s) => s,
+            Err(_) => {
+                product.reconnects.fetch_add(1, Relaxed);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
+        loop {
+            while *pause.borrow() {
+                if pause.changed().await.is_err() {
+                    return;
+                }
+            }
+            let batch = match stream.message().await {
+                Ok(Some(view)) => view.to_owned_message(),
+                _ => break,
+            };
+            while *pause.borrow() {
+                if pause.changed().await.is_err() {
+                    return;
+                }
+            }
+            let n = batch.events.len();
+            if n == 0 {
+                continue;
+            }
+            for e in &batch.events {
+                if e.kind == "command_result" {
+                    if let Some(uuid) = serde_json::from_str::<serde_json::Value>(&e.payload_json).ok().and_then(|v| v["command_uuid"].as_str().map(str::to_owned)) {
+                        let mut enq = tracker.enqueued.lock().unwrap();
+                        if let Some((at, phase)) = enq.remove(&uuid) {
+                            drop(enq);
+                            tracker.round_trips.lock().unwrap().push((phase, at.elapsed()));
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(cost * n as u32).await;
+            let cursor = (batch.cursor.txid, batch.cursor.seq as i64);
+            // The product keeps its cursor in its own database and can always replay a batch (delivery is at least once), so
+            // its commit does not wait for the disk. (Here it shares the machine's one disk with fleetcore, whose commits
+            // do wait; a durable cursor commit per batch would be 150 to 250 more fsyncs a second competing with them.)
+            if let Ok(mut tx) = pool.begin().await {
+                let _ = sqlx::query("SET LOCAL synchronous_commit = off").execute(&mut *tx).await;
+                let _ = fc_store::events::set_cursor(&mut tx, PRODUCT, shard, cursor).await;
+                let _ = tx.commit().await;
+            }
+            product.cursors.lock().unwrap()[usize::from(shard)] = Some(cursor);
+            product.handled_events.fetch_add(n as u64, Relaxed);
+        }
+        product.reconnects.fetch_add(1, Relaxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// What the machine spent, read from /proc: seconds of CPU of this process (all of it), of each instance's runtime
+/// threads, and of every PostgreSQL process.
+#[derive(Clone, Default, Debug)]
+struct Cpu {
+    process: f64,
+    node_a: f64,
+    node_b: f64,
+    postgres: f64,
+}
+
+fn proc_ticks(stat: &str) -> Option<(String, f64)> {
+    let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+    let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    // After the name: state, ppid, pgrp, session, tty, tpgid, flags, minflt, cminflt, majflt, cmajflt, utime, stime.
+    let ticks = rest.get(11)?.parse::<f64>().ok()? + rest.get(12)?.parse::<f64>().ok()?;
+    Some((stat[open + 1..close].to_owned(), ticks / 100.0))
+}
+
+fn cpu_now() -> Cpu {
+    let mut c = Cpu::default();
+    if let Ok(s) = std::fs::read_to_string("/proc/self/stat") {
+        c.process = proc_ticks(&s).map_or(0.0, |t| t.1);
+    }
+    if let Ok(dir) = std::fs::read_dir("/proc/self/task") {
+        for e in dir.flatten() {
+            if let Some((name, secs)) = std::fs::read_to_string(e.path().join("stat")).ok().and_then(|s| proc_ticks(&s)) {
+                if name.starts_with("node-a") {
+                    c.node_a += secs;
+                } else if name.starts_with("node-b") {
+                    c.node_b += secs;
+                }
+            }
+        }
+    }
+    if let Ok(dir) = std::fs::read_dir("/proc") {
+        for e in dir.flatten() {
+            if e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                if let Some((name, secs)) = std::fs::read_to_string(e.path().join("stat")).ok().and_then(|s| proc_ticks(&s)) {
+                    if name == "postgres" {
+                        c.postgres += secs;
+                    }
+                }
+            }
+        }
+    }
+    c
+}
+
+#[derive(Clone, Default, Debug)]
+struct DbStats {
+    commits: i64,
+    inserted: i64,
+    updated: i64,
+    deleted: i64,
+    blocks_read: i64,
+    events: i64,
+    wal_bytes: i64,
+    wal_full_page_images: i64,
+    wal_syncs: i64,
+    checkpoints: i64,
+}
+
+async fn db_stats(pool: &PgPool) -> DbStats {
+    let r = sqlx::query(
+        "SELECT xact_commit, tup_inserted, tup_updated, tup_deleted, blks_read,
+                (SELECT count(*) FROM events) AS events,
+                (SELECT wal_bytes::bigint FROM pg_stat_wal) AS wal_bytes, (SELECT wal_fpi FROM pg_stat_wal) AS wal_fpi,
+                (SELECT wal_sync FROM pg_stat_wal) AS wal_sync,
+                (SELECT checkpoints_timed + checkpoints_req FROM pg_stat_bgwriter) AS checkpoints
+         FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    use sqlx::Row;
+    DbStats {
+        commits: r.get("xact_commit"),
+        inserted: r.get("tup_inserted"),
+        updated: r.get("tup_updated"),
+        deleted: r.get("tup_deleted"),
+        blocks_read: r.get("blks_read"),
+        events: r.get("events"),
+        wal_bytes: r.get("wal_bytes"),
+        wal_full_page_images: r.get("wal_fpi"),
+        wal_syncs: r.get("wal_sync"),
+        checkpoints: r.get("checkpoints"),
+    }
+}
+
+struct Mark {
+    at: Instant,
+    cpu: Cpu,
+    db: DbStats,
+}
+
+/// One look at the backlog: events the product has not handled, and how old the oldest of them is.
+#[derive(Clone, Copy)]
+struct BacklogSample {
+    at: Instant,
+    phase: u8,
+    backlog: u64,
+    oldest_age: f64,
+}
+
+/// The server's own view, from the two instances' /metrics, at its highest during the run.
+#[derive(Default, Debug)]
+struct Peaks {
+    pool_in_use: f64,
+    in_flight: f64,
+    sent_lag_seconds: f64,
+    commands_pending: f64,
+    oldest_pending_age: f64,
+    push_depth: f64,
+    push_oldest_due: f64,
+    alive_tasks: f64,
+    active_connections: i64,
+}
+
+fn histogram(texts: &[String], name: &str, labels: &str) -> Vec<(f64, f64)> {
+    let prefix = format!("{name}_bucket{{{labels},le=\"");
+    let mut acc: Vec<(f64, f64)> = Vec::new();
+    for t in texts {
+        for l in t.lines() {
+            if let Some(rest) = l.strip_prefix(&prefix) {
+                let (le, tail) = rest.split_once('"').unwrap();
+                let le = if le == "+Inf" { f64::INFINITY } else { le.parse().unwrap() };
+                let v: f64 = tail.rsplit_once(' ').unwrap().1.parse().unwrap();
+                match acc.iter_mut().find(|(b, _)| *b == le) {
+                    Some(e) => e.1 += v,
+                    None => acc.push((le, v)),
+                }
+            }
+        }
+    }
+    acc.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    acc
+}
+
+/// The quantile of a cumulative histogram, interpolated inside its bucket as Prometheus does.
+fn quantile(buckets: &[(f64, f64)], q: f64) -> Option<f64> {
+    let total = buckets.last()?.1;
+    if total == 0.0 {
+        return None;
+    }
+    let rank = q * total;
+    let mut prev = (0.0, 0.0);
+    for &(le, count) in buckets {
+        if count >= rank {
+            if le.is_infinite() {
+                return Some(prev.0);
+            }
+            let span = count - prev.1;
+            return Some(if span <= 0.0 { le } else { prev.0 + (le - prev.0) * (rank - prev.1) / span });
+        }
+        prev = (le, count);
+    }
+    None
+}
+
+fn pct(sorted: &[Duration], p: f64) -> Option<Duration> {
+    (!sorted.is_empty()).then(|| percentile(sorted, p))
+}
+
+fn show(d: Option<Duration>) -> String {
+    d.map_or_else(|| "-".to_owned(), |d| if d.as_secs() >= 1 { format!("{:.2} s", d.as_secs_f64()) } else { format!("{:.1} ms", d.as_secs_f64() * 1000.0) })
+}
+
+fn raise_open_files() {
+    // SAFETY: plain system calls on a struct we own.
+    unsafe {
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+            lim.rlim_cur = lim.rlim_max.min(200_000);
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+                println!("could not raise the open-file limit; the run may fail on connections");
+            }
+        }
+    }
+}
+
+fn runtime(name: &str, threads: usize) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(threads).thread_name(name).enable_all().build().unwrap()
+}
+
+/// The run. Settings (environment variables, defaults in brackets): `LOAD_DEVICES` [10000], `LOAD_CHECKIN_SECONDS` [30]
+/// (each device checks in this often), `LOAD_COMMAND_SECONDS` [60] (each device is sent a command this often, on
+/// average), `LOAD_EVENT_COST_MS` [3] (what the product spends per event), `LOAD_STEADY_SECONDS` [300],
+/// `LOAD_STORM_SECONDS` [60], `LOAD_CALM_SECONDS` [45], `LOAD_STALL_SECONDS` [60], `LOAD_RECOVERY_SECONDS` [90],
+/// `LOAD_NODE_THREADS` [8], `LOAD_DEVICE_DB_WAIT_MS` [the setting's default, 250], `LOAD_NODE_CONNECTIONS` [30] (each instance's pool; PostgreSQL's limit is 100 connections for everything).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "10,000-device run: cargo test -p fleetcore --release -- --ignored --nocapture load_ten_thousand_devices"]
+async fn load_ten_thousand_devices() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let devices = env_number("LOAD_DEVICES", 10_000);
+    let checkin_every = Duration::from_secs(env_number("LOAD_CHECKIN_SECONDS", 30) as u64);
+    let command_every = env_number("LOAD_COMMAND_SECONDS", 60) as f64;
+    let cost = Duration::from_millis(env_number("LOAD_EVENT_COST_MS", 3) as u64);
+    let phases_secs = [
+        0,
+        env_number("LOAD_STEADY_SECONDS", 300),
+        env_number("LOAD_STORM_SECONDS", 60),
+        env_number("LOAD_CALM_SECONDS", 45),
+        env_number("LOAD_STALL_SECONDS", 60),
+        env_number("LOAD_RECOVERY_SECONDS", 90),
+    ];
+    let node_threads = env_number("LOAD_NODE_THREADS", 8);
+    let node_conns = env_number("LOAD_NODE_CONNECTIONS", 30) as u32;
+    raise_open_files();
+
+    let _serial = SERIAL.lock().await;
+    let pool = fleetcore::connect(&DbSettings { database_url: database_url(), max_connections: 6 }).await.unwrap();
+    fleetcore::migrate(&pool).await.unwrap();
+    fresh_state(&pool).await;
+    sqlx::query("DELETE FROM events").execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM event_cursors").execute(&pool).await.unwrap();
+    // The small authority (RSA 2048, test builds only) is made by the first instance and kept for the next run.
+    sqlx::query("DELETE FROM authority").execute(&pool).await.unwrap();
+
+    // ---- the instances: each on a runtime of its own, so its threads can be told apart ----
+    let (rt_a, rt_b) = (runtime("node-a", node_threads), runtime("node-b", node_threads));
+    let opts = |rt: &tokio::runtime::Runtime| NodeOpts { runtime: Some(rt.handle().clone()), app: Some(fc_app::Config::default()), ..Default::default() };
+    let conns = DbSettings { database_url: database_url(), max_connections: node_conns };
+    let (pool_a, pool_b) = (fleetcore::connect(&conns).await.unwrap(), fleetcore::connect(&conns).await.unwrap());
+    let (a, b) = tokio::join!(
+        start_node_opts(NodeOpts { pool: Some(pool_a), ..opts(&rt_a) }),
+        start_node_opts(NodeOpts { pool: Some(pool_b), ..opts(&rt_b) })
+    );
+    let nodes = vec![a.base.clone(), b.base.clone()];
+    let (woken_tx, woken_rx) = mpsc::unbounded_channel::<String>();
+    for n in [&a, &b] {
+        *n.pusher.forward.lock().unwrap() = Some(woken_tx.clone());
+    }
+    println!("LOAD: two instances up ({node_threads} threads and {node_conns} connections each); the machine has {} cores", std::thread::available_parallelism().map_or(0, |n| n.get()));
+
+    let rec_phase = |fleet: &Fleet, p: u8| fleet.rec.phase.store(p, Relaxed);
+    let tracker = Arc::new(Tracker::default());
+    let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
+    let product = Arc::new(Product {
+        cursors: Mutex::new(vec![None; usize::from(SHARD_COUNT)]),
+        handled_events: Default::default(),
+        reconnects: Default::default(),
+        pause: pause_tx,
+    });
+    let mut tasks: Vec<JoinHandle<()>> = Vec::new();
+    let consumer_pool = fleetcore::connect(&DbSettings { database_url: database_url(), max_connections: 4 }).await.unwrap();
+    for shard in 0..SHARD_COUNT {
+        tasks.push(tokio::spawn(consume_shard(shard, nodes[usize::from(shard) % 2].clone(), cost, product.clone(), tracker.clone(), consumer_pool.clone(), pause_rx.clone())));
+    }
+
+    // ---- enrollment: the real way, through a small authority and pre-generated device keys ----
+    // In the timings: GET /enroll, the SCEP exchange (the instance's work), Authenticate and TokenUpdate. Not in them:
+    // the device's own cryptography (reading the profile, building and opening SCEP messages, signing requests), and
+    // key generation (eight keys, made once, shared by the devices).
+    let ctx = Ctx::new(&a, &b).await;
+    if let Ok(ms) = std::env::var("LOAD_DEVICE_DB_WAIT_MS") {
+        update(&Api::as_actor(&a.base, "load"), vec![change("device.db_wait_ms", &ms)]).await;
+        println!("LOAD: device.db_wait_ms set to {ms}");
+    }
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let http = http_client();
+    // Under the pool's size on each instance: a burst that outruns it is refused with 503 (that is the point of
+    // `device.db_wait_ms`), and enrollment is not what this run measures.
+    let concurrency = 64;
+    let keys: Vec<&'static rsa::RsaPrivateKey> = (0..8).map(device_key).collect();
+    let pairs: Vec<Arc<KeyPair>> = {
+        use rsa::pkcs8::EncodePrivateKey;
+        keys.iter().map(|k| rsa_key(&k.to_pkcs8_pem(Default::default()).unwrap())).collect()
+    };
+    let m = mint(&ctx.api_b, "", u32::try_from(devices).unwrap(), 0).await;
+    let started = Instant::now();
+    let mut profiles: Vec<Vec<u8>> = Vec::with_capacity(devices);
+    let mut out = futures::stream::iter(0..devices)
+        .map(|i| {
+            let (http, base, code) = (http.clone(), nodes[i % 2].clone(), m.code.clone());
+            async move {
+                // A burst can outrun a cold instance's connections: the answer is 503, and a device tries again.
+                for _ in 0..40 {
+                    let (status, bytes) = get_profile(&http, &base, Some(&code)).await;
+                    if status == 200 {
+                        return bytes;
+                    }
+                    assert_eq!(status, 503);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                panic!("no profile after 40 tries");
+            }
+        })
+        .buffer_unordered(concurrency);
+    while let Some(p) = out.next().await {
+        profiles.push(p);
+    }
+    drop(out);
+    let profile_secs = started.elapsed().as_secs_f64();
+    println!("LOAD: enrollment 1/4: {devices} profiles in {profile_secs:.1} s = {:.0}/s", devices as f64 / profile_secs);
+
+    let mut jobs = Vec::with_capacity(devices);
+    for (i, bytes) in profiles.into_iter().enumerate() {
+        let (ca_der, udid, key) = (ctx.ca_der.clone(), format!("LOAD-{run}-{i:05}"), keys[i % 8]);
+        jobs.push(tokio::task::spawn_blocking(move || {
+            let challenge = parse_profile(&bytes, &ca_der, true).challenge;
+            let throwaway = scep_client::self_signed(key, &udid);
+            let sent = scep_message(&ca_der, &ScepReq { signer_cert: &throwaway, signer_key: key, csr_key: key, cn: &udid, challenge: Some(&challenge), message_type: "19" });
+            (udid, throwaway, sent)
+        }));
+    }
+    let mut messages = Vec::with_capacity(devices);
+    for j in jobs {
+        messages.push(j.await.unwrap());
+    }
+    let started = Instant::now();
+    let mut replies: Vec<(usize, Vec<u8>)> = Vec::with_capacity(devices);
+    let mut out = futures::stream::iter(messages.iter().enumerate())
+        .map(|(i, (_, _, sent))| {
+            let (http, url, body) = (http.clone(), format!("{}/scep?operation=PKIOperation", nodes[i % 2]), sent.message.clone());
+            async move {
+                for _ in 0..40 {
+                    let r = http.post(&url).header("Content-Type", "application/x-pki-message").body(body.clone()).send().await.unwrap();
+                    if r.status().as_u16() == 200 {
+                        return (i, r.bytes().await.unwrap().to_vec());
+                    }
+                    assert_eq!(r.status().as_u16(), 503);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                panic!("no SCEP answer after 40 tries");
+            }
+        })
+        .buffer_unordered(concurrency);
+    while let Some(r) = out.next().await {
+        replies.push(r);
+    }
+    drop(out);
+    let scep_secs = started.elapsed().as_secs_f64();
+    println!("LOAD: enrollment 2/4: {devices} SCEP exchanges in {scep_secs:.1} s = {:.0}/s", devices as f64 / scep_secs);
+
+    let mut by_index: Vec<Option<Vec<u8>>> = vec![None; devices];
+    for (i, reply) in replies {
+        by_index[i] = Some(reply);
+    }
+    let mut jobs = Vec::with_capacity(devices);
+    for (i, ((udid, throwaway, sent), reply)) in messages.into_iter().zip(by_index).enumerate() {
+        let (ca_der, pair, key, reply) = (ctx.ca_der.clone(), pairs[i % 8].clone(), keys[i % 8], reply.expect("every device was answered"));
+        jobs.push(tokio::task::spawn_blocking(move || {
+            let answer = scep_answer(&reply, &ca_der, &sent, &ScepReq { signer_cert: &throwaway, signer_key: key, csr_key: key, cn: &udid, challenge: None, message_type: "19" });
+            let sim = Sim::with_cert(pair, &udid, &answer.granted(), "");
+            let (auth, token, idle) = (sim.authenticate(), sim.token_update(&[7; 32]), sim.idle());
+            (sim, auth, token, idle)
+        }));
+    }
+    let (mut sims, mut auths, mut tokens, mut idles) = (Vec::with_capacity(devices), Vec::with_capacity(devices), Vec::with_capacity(devices), Vec::with_capacity(devices));
+    for j in jobs {
+        let (sim, auth, token, idle) = j.await.unwrap();
+        sims.push(sim);
+        auths.push(auth);
+        tokens.push(token);
+        idles.push(idle);
+    }
+    println!("LOAD: enrollment 3/4: the devices have their certificates and signed their requests");
+
+    let pooled = reqwest::Client::builder().no_proxy().pool_max_idle_per_host(4096).pool_idle_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(60)).build().unwrap();
+    let fresh = reqwest::Client::builder().no_proxy().pool_max_idle_per_host(0).timeout(Duration::from_secs(60)).build().unwrap();
+    let index = sims.iter().enumerate().map(|(i, s)| (s.udid.clone(), i)).collect();
+    let fleet = Arc::new(Fleet { nodes: nodes.clone(), sims, token: tokens, idle: idles, index, pooled, fresh, rec: Recorder::default() });
+    rec_phase(&fleet, ENROLL);
+    let t_enroll = Instant::now();
+    let mut out = futures::stream::iter(0..devices)
+        .map(|i| {
+            let fleet = fleet.clone();
+            let auth = auths[i].clone();
+            async move {
+                for (node, p) in [(i % 2, &auth), ((i + 1) % 2, &fleet.token[i])] {
+                    let mut tries = 0;
+                    loop {
+                        let (s, _) = fleet.call(&fleet.pooled, node, p, Kind::CheckIn).await;
+                        tries += 1;
+                        if s == 200 {
+                            break;
+                        }
+                        assert!(s == 503 && tries < 30, "enrolling device {i}: status {s} after {tries} tries");
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
+        })
+        .buffer_unordered(concurrency);
+    while out.next().await.is_some() {}
+    drop(out);
+    let checkin_secs = t_enroll.elapsed().as_secs_f64();
+    println!("LOAD: enrollment 4/4: {} Authenticate + TokenUpdate in {checkin_secs:.1} s = {:.0}/s", devices * 2, (devices * 2) as f64 / checkin_secs);
+    drop(auths);
+    let enrollment_secs = [profile_secs, scep_secs, checkin_secs];
+
+    // ---- the steady state and what is thrown at it ----
+    let apis = Arc::new(vec![Api::new(&nodes[0], Some(API_KEY)), Api::new(&nodes[1], Some(API_KEY))]);
+    let marks: Arc<Mutex<Vec<Mark>>> = Arc::default();
+    let mark = |marks: &Mutex<Vec<Mark>>, db: DbStats| {
+        marks.lock().unwrap().push(Mark { at: Instant::now(), cpu: cpu_now(), db });
+    };
+    let backlog: Arc<Mutex<Vec<BacklogSample>>> = Arc::default();
+    let peaks: Arc<Mutex<Peaks>> = Arc::default();
+    {
+        let (fleet, product, backlog, peaks, pool, nodes, http) = (fleet.clone(), product.clone(), backlog.clone(), peaks.clone(), pool.clone(), nodes.clone(), http.clone());
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let (mut total, mut oldest) = (0u64, 0f64);
+                if let Ok(mut c) = pool.acquire().await {
+                    for shard in 0..SHARD_COUNT {
+                        if let Ok((age, behind)) = fc_store::events::lag(&mut c, shard, product.cursor(shard), 10_000_000).await {
+                            total += behind;
+                            oldest = oldest.max(age.unwrap_or(0.0));
+                        }
+                    }
+                }
+                backlog.lock().unwrap().push(BacklogSample { at: Instant::now(), phase: fleet.rec.phase(), backlog: total, oldest_age: oldest });
+                let active: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' AND pid <> pg_backend_pid()")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap_or(0);
+                {
+                    let mut p = peaks.lock().unwrap();
+                    p.active_connections = p.active_connections.max(active);
+                }
+                for n in &nodes {
+                    let (_, t) = scrape(&http, n, Some(API_KEY)).await;
+                    let get = |series: &str| metric(&t, series).unwrap_or(0.0);
+                    let mut p = peaks.lock().unwrap();
+                    p.pool_in_use = p.pool_in_use.max(get("fleetcore_db_pool_in_use_connections"));
+                    p.in_flight = p.in_flight.max(get("fleetcore_device_requests_in_flight"));
+                    p.sent_lag_seconds = p.sent_lag_seconds.max(get(&format!("fleetcore_event_lag_seconds{{consumer=\"{PRODUCT}\"}}")));
+                    p.commands_pending = p.commands_pending.max(get("fleetcore_commands_pending"));
+                    p.oldest_pending_age = p.oldest_pending_age.max(get("fleetcore_commands_oldest_pending_age_seconds"));
+                    p.push_depth = p.push_depth.max(get("fleetcore_push_queue_depth"));
+                    p.push_oldest_due = p.push_oldest_due.max(get("fleetcore_push_oldest_due_age_seconds"));
+                    p.alive_tasks = p.alive_tasks.max(get("fleetcore_tokio_alive_tasks"));
+                }
+            }
+        }));
+    }
+    // What PostgreSQL's busy backends were waiting for, sampled five times a second: where the time goes when it does
+    // not go to CPU.
+    let waits: Arc<Mutex<(u64, std::collections::HashMap<String, u64>)>> = Arc::default();
+    {
+        let (pool, waits) = (pool.clone(), waits.clone());
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let rows: Vec<(String, i64)> = sqlx::query_as(
+                    "SELECT coalesce(wait_event_type || ':' || wait_event, CASE state WHEN 'active' THEN 'running (on CPU)' ELSE state END), count(*)
+                     FROM pg_stat_activity
+                     WHERE datname = current_database() AND pid <> pg_backend_pid() AND state IN ('active', 'idle in transaction')
+                     GROUP BY 1",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default();
+                let mut w = waits.lock().unwrap();
+                w.0 += 1;
+                for (k, n) in rows {
+                    *w.1.entry(k).or_default() += n as u64;
+                }
+            }
+        }));
+    }
+    // How long the machine's disk takes to make a small write durable, probed ten times a second on the same filesystem
+    // as PostgreSQL's log: if it stalls, every commit of every database on the machine stalls with it.
+    let fsyncs: Arc<Mutex<Vec<(u8, Duration)>>> = Arc::default();
+    {
+        let (fsyncs, fleet) = (fsyncs.clone(), fleet.clone());
+        tasks.push(tokio::spawn(async move {
+            let path = std::env::temp_dir().join(format!("fleetcore-fsync-probe-{}", std::process::id()));
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let (path, phase) = (path.clone(), fleet.rec.phase());
+                let took = tokio::task::spawn_blocking(move || {
+                    use std::io::Write;
+                    let started = Instant::now();
+                    let mut f = std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(&path).ok()?;
+                    f.write_all(&[7u8; 8192]).ok()?;
+                    f.sync_data().ok()?;
+                    Some(started.elapsed())
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(t) = took {
+                    fsyncs.lock().unwrap().push((phase, t));
+                }
+            }
+        }));
+    }
+    let run_tag = run.clone();
+    tasks.push(tokio::spawn(push_dispatcher(fleet.clone(), woken_rx)));
+    for i in 0..devices {
+        tasks.push(tokio::spawn(device_loop(fleet.clone(), i, checkin_every)));
+    }
+    tasks.push(tokio::spawn(command_generator(fleet.clone(), apis.clone(), tracker.clone(), run_tag, devices as f64 / command_every)));
+
+    mark(&marks, db_stats(&pool).await);
+    let mut stall_started: Option<Instant> = None;
+    let mut stall_ended: Option<Instant> = None;
+    for phase in 1..=5u8 {
+        rec_phase(&fleet, phase);
+        println!("LOAD: phase {} begins ({} s)", PHASE_NAMES[usize::from(phase)], phases_secs[usize::from(phase)]);
+        match phase {
+            STORM => {
+                // Every device drops its connection and comes back within the phase: a new connection, a TokenUpdate, an Idle.
+                for i in 0..devices {
+                    let fleet = fleet.clone();
+                    let spread = phases_secs[usize::from(STORM)] as f64;
+                    tasks.push(tokio::spawn(async move {
+                        let mut rng = Rng::new(0xABCD + i as u64);
+                        tokio::time::sleep(Duration::from_secs_f64(spread * 0.95 * rng.unit())).await;
+                        let node = rng.below(2) as usize;
+                        let _ = fleet.call(&fleet.fresh, node, &fleet.token[i], Kind::CheckIn).await;
+                        fleet.session(&fleet.fresh, i, &mut rng).await;
+                    }));
+                }
+            }
+            STALL => {
+                product.pause.send(true).unwrap();
+                stall_started = Some(Instant::now());
+            }
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_secs(phases_secs[usize::from(phase)] as u64)).await;
+        if phase == STALL {
+            product.pause.send(false).unwrap();
+            stall_ended = Some(Instant::now());
+        }
+        mark(&marks, db_stats(&pool).await);
+    }
+    // Let the last commands finish their trip.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for t in &tasks {
+        t.abort();
+    }
+
+    // ---- the report ----
+    let texts = [scrape(&http, &nodes[0], Some(API_KEY)).await.1, scrape(&http, &nodes[1], Some(API_KEY)).await.1];
+    let samples = std::mem::take(&mut *fleet.rec.samples.lock().unwrap());
+    let marks: Vec<Mark> = std::mem::take(&mut *marks.lock().unwrap());
+    let backlog = backlog.lock().unwrap().clone();
+    let round_trips = tracker.round_trips.lock().unwrap().clone();
+    let api_calls = tracker.api_calls.lock().unwrap().clone();
+    let durations = |f: &dyn Fn(&Sample) -> bool| -> Vec<Duration> {
+        let mut v: Vec<Duration> = samples.iter().filter(|s| f(s)).map(|s| Duration::from_micros(u64::from(s.micros))).collect();
+        v.sort();
+        v
+    };
+    println!();
+    println!("================ LOAD REPORT: {devices} simulated devices, 2 instances, 1 PostgreSQL, one machine ================");
+    println!("Everything shares {} cores: the load generator ({} threads), instance A and B ({node_threads} threads each) and PostgreSQL.", std::thread::available_parallelism().map_or(0, |n| n.get()), 8);
+    println!("Latencies are what the simulated device saw (client side, on the same machine); the server's own view follows.");
+    println!("Device: check-in every {checkin_every:?}; a command per device every {command_every} s on average (sent through the API, woken through push, answered, handled by the product); product cost {cost:?} per event.");
+    println!();
+    println!("ENROLLMENT: /enroll {:.0}/s, SCEP {:.0}/s (RSA 2048 test authority, device keys pre-generated, device-side cryptography not timed), Authenticate+TokenUpdate {:.0}/s",
+        devices as f64 / enrollment_secs[0], devices as f64 / enrollment_secs[1], (devices * 2) as f64 / enrollment_secs[2]);
+    println!();
+    println!("{:<16} {:>6} {:>9} {:>8} {:>9} {:>9} {:>9} {:>9} {:>6} {:>6}", "phase", "secs", "requests", "req/s", "p50", "p95", "p99", "Idle p99", "503", "errors");
+    let mut totals = (0usize, 0usize, 0usize);
+    let mut post_idle: Vec<Duration> = Vec::new();
+    for p in 1..=5u8 {
+        let all = durations(&|s| s.phase == p);
+        let idle = durations(&|s| s.phase == p && s.kind == Kind::Idle);
+        let refused = samples.iter().filter(|s| s.phase == p && s.status == 503).count();
+        let errors = samples.iter().filter(|s| s.phase == p && s.status != 200 && s.status != 503).count();
+        let secs = marks[usize::from(p)].at.duration_since(marks[usize::from(p) - 1].at).as_secs_f64();
+        println!(
+            "{:<16} {:>6.0} {:>9} {:>8.0} {:>9} {:>9} {:>9} {:>9} {:>6} {:>6}",
+            PHASE_NAMES[usize::from(p)], secs, all.len(), all.len() as f64 / secs, show(pct(&all, 0.5)), show(pct(&all, 0.95)), show(pct(&all, 0.99)), show(pct(&idle, 0.99)), refused, errors
+        );
+        totals = (totals.0 + all.len(), totals.1 + refused, totals.2 + errors);
+        post_idle.extend(idle);
+    }
+    post_idle.sort();
+    println!("{:<16} {:>6} {:>9} {:>8} {:>9} {:>9} {:>9} {:>9} {:>6} {:>6}", "all but enrollment", "", totals.0, "", "", "", "", show(pct(&post_idle, 0.99)), totals.1, totals.2);
+    let enroll_requests = samples.iter().filter(|s| s.phase == ENROLL).count();
+    println!("(enrollment phase: {enroll_requests} Authenticate/TokenUpdate requests at concurrency {concurrency})");
+    println!();
+    println!("COMMANDS (enqueue to the product having handled its command_result), by the phase the command was enqueued in:");
+    println!("{:<16} {:>9} {:>9} {:>9} {:>9} {:>9}   {:>12}", "phase", "commands", "p50", "p95", "max", "API p99", "unfinished");
+    let mut normal: Vec<Duration> = Vec::new();
+    for p in 1..=5u8 {
+        let mut v: Vec<Duration> = round_trips.iter().filter(|(ph, _)| *ph == p).map(|r| r.1).collect();
+        v.sort();
+        let mut api: Vec<Duration> = api_calls.iter().filter(|(ph, _)| *ph == p).map(|r| r.1).collect();
+        api.sort();
+        let unfinished = api.len() - v.len().min(api.len());
+        println!("{:<16} {:>9} {:>9} {:>9} {:>9} {:>9}   {:>12}", PHASE_NAMES[usize::from(p)], api.len(), show(pct(&v, 0.5)), show(pct(&v, 0.95)), show(v.last().copied()), show(pct(&api, 0.99)), unfinished);
+        if p == STEADY || p == STORM {
+            normal.extend(v);
+        }
+    }
+    normal.sort();
+    println!("(commands enqueued while the product is stalled wait for it by construction, so they are shown but not judged)");
+    println!();
+    println!("EVENTS (the product: {} shards in parallel, {cost:?} per event, cursor stored per batch): oldest event not yet handled, and backlog", SHARD_COUNT);
+    println!("{:<16} {:>12} {:>14} {:>16}", "phase", "max age", "peak backlog", "events appended");
+    let mut worst_age = 0f64;
+    for p in 0..=5u8 {
+        let in_phase: Vec<&BacklogSample> = backlog.iter().filter(|s| s.phase == p).collect();
+        let age = in_phase.iter().map(|s| s.oldest_age).fold(0.0, f64::max);
+        let peak = in_phase.iter().map(|s| s.backlog).max().unwrap_or(0);
+        let appended = if p == 0 { marks[0].db.events } else { marks[usize::from(p)].db.events - marks[usize::from(p) - 1].db.events };
+        println!("{:<16} {:>10.1} s {:>14} {:>16}", PHASE_NAMES[usize::from(p)], age, peak, appended);
+        if p >= STEADY {
+            worst_age = worst_age.max(age);
+        }
+    }
+    let peak_backlog = backlog.iter().map(|s| s.backlog).max().unwrap_or(0);
+    let drain = match (stall_started, stall_ended) {
+        (Some(_), Some(end)) => backlog.iter().find(|s| s.at > end && s.backlog <= 200 && s.oldest_age < 5.0).map(|s| s.at.duration_since(end)),
+        _ => None,
+    };
+    println!("backlog peak {peak_backlog} events; after the {} s stall the product caught up (backlog under 200 and oldest under 5 s) in {}", phases_secs[usize::from(STALL)], drain.map_or_else(|| "more than the recovery phase".to_owned(), |d| format!("{:.0} s", d.as_secs_f64())));
+    println!("the product handled {} events, reconnected its streams {} times", product.handled_events.load(Relaxed), product.reconnects.load(Relaxed));
+    println!();
+    println!("THE MACHINE (per phase: CPU seconds of the load generator + clients / instance A / instance B / PostgreSQL, and PostgreSQL's own counters):");
+    println!("{:<16} {:>9} {:>9} {:>9} {:>9}   {:>10} {:>10} {:>10} {:>10} {:>9}", "phase", "loadgen", "inst A", "inst B", "postgres", "commits", "inserts", "updates", "deletes", "blk reads");
+    for p in 1..=5usize {
+        let (x, y) = (&marks[p], &marks[p - 1]);
+        let gen = (x.cpu.process - y.cpu.process) - (x.cpu.node_a - y.cpu.node_a) - (x.cpu.node_b - y.cpu.node_b);
+        println!(
+            "{:<16} {:>9.0} {:>9.0} {:>9.0} {:>9.0}   {:>10} {:>10} {:>10} {:>10} {:>9}",
+            PHASE_NAMES[p], gen, x.cpu.node_a - y.cpu.node_a, x.cpu.node_b - y.cpu.node_b, x.cpu.postgres - y.cpu.postgres,
+            x.db.commits - y.db.commits, x.db.inserted - y.db.inserted, x.db.updated - y.db.updated, x.db.deleted - y.db.deleted, x.db.blocks_read - y.db.blocks_read
+        );
+    }
+    {
+        let f = fsyncs.lock().unwrap();
+        let mut all: Vec<Duration> = f.iter().map(|x| x.1).collect();
+        all.sort();
+        println!(
+            "DISK: a probe wrote 8 kB and fdatasync'ed it {} times (ten a second) on the filesystem PostgreSQL's log is on: p50 {}, p99 {}, max {}; {} took over 100 ms, {} over 500 ms",
+            all.len(), show(pct(&all, 0.5)), show(pct(&all, 0.99)), show(all.last().copied()), all.iter().filter(|d| **d > Duration::from_millis(100)).count(), all.iter().filter(|d| **d > Duration::from_millis(500)).count()
+        );
+        for p in 1..=5u8 {
+            let worst = f.iter().filter(|x| x.0 == p).map(|x| x.1).max();
+            println!("  {:<16} worst fdatasync {}", PHASE_NAMES[usize::from(p)], show(worst));
+        }
+    }
+    println!("PostgreSQL's write-ahead log per phase: MB written / full-page images / flushes (fsyncs) / checkpoints started:");
+    for p in 1..=5usize {
+        let (x, y) = (&marks[p].db, &marks[p - 1].db);
+        println!("  {:<16} {:>8.1} MB {:>9} {:>9} {:>4}", PHASE_NAMES[p], (x.wal_bytes - y.wal_bytes) as f64 / 1e6, x.wal_full_page_images - y.wal_full_page_images, x.wal_syncs - y.wal_syncs, x.checkpoints - y.checkpoints);
+    }
+    {
+        let p = peaks.lock().unwrap();
+        println!("(CPU seconds are summed over threads; a runtime's blocking threads are not in an instance's column, so the load generator's includes them.)");
+        println!();
+        println!("THE SERVER'S OWN VIEW (/metrics of both instances):");
+        println!("  pool in use, peak: {:.0} of {} (+1 for LISTEN); device requests in flight, peak: {:.0}; busiest PostgreSQL: {} active backends at once; async tasks alive, peak: {:.0} per instance", p.pool_in_use, node_conns, p.in_flight, p.active_connections, p.alive_tasks);
+        println!("  sent-lag of the consumer (oldest event not yet sent to it), peak: {:.1} s; commands pending, peak: {:.0}, oldest pending, peak: {:.1} s; wake-ups queued, peak: {:.0}, oldest due, peak: {:.1} s", p.sent_lag_seconds, p.commands_pending, p.oldest_pending_age, p.push_depth, p.push_oldest_due);
+    }
+    {
+        let w = waits.lock().unwrap();
+        let mut v: Vec<(&String, &u64)> = w.1.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1));
+        let total: u64 = v.iter().map(|x| *x.1).sum();
+        println!("  PostgreSQL's busy backends (active or idle in transaction), by what they were doing, sampled every 200 ms ({} samples, {:.1} busy backends on average):", w.0, total as f64 / w.0.max(1) as f64);
+        for (k, n) in v.iter().take(10) {
+            println!("    {:>5.1}%  {k}", **n as f64 * 100.0 / total.max(1) as f64);
+        }
+    }
+    for (label, name, labels) in [
+        ("command (ok)", "fleetcore_device_request_duration_seconds", "endpoint=\"command\",outcome=\"ok\""),
+        ("check-in (ok)", "fleetcore_device_request_duration_seconds", "endpoint=\"checkin\",outcome=\"ok\""),
+        ("wait for a connection (device)", "fleetcore_db_acquire_wait_seconds", "class=\"device\""),
+        ("wait for a connection (background)", "fleetcore_db_acquire_wait_seconds", "class=\"background\""),
+    ] {
+        let h = histogram(&texts, name, labels);
+        let q = |p: f64| quantile(&h, p).map_or_else(|| "-".to_owned(), |v| format!("{:.1} ms", v * 1000.0));
+        println!("  {label:<36} p50 {:>9}  p95 {:>9}  p99 {:>9}  ({} observations, whole run, both instances)", q(0.5), q(0.95), q(0.99), h.last().map_or(0.0, |b| b.1));
+    }
+    let sum = |series: &str| texts.iter().map(|t| metric_sum(t, series)).sum::<f64>().max(0.0);
+    println!("  acquire timeouts: device {:.0}, api {:.0}, background {:.0}; refused in flight: {:.0}; settings reloads: {:.0}; listener reconnects: {:.0}",
+        sum("fleetcore_db_acquire_timeouts_total{class=\"device\"}"), sum("fleetcore_db_acquire_timeouts_total{class=\"api\"}"), sum("fleetcore_db_acquire_timeouts_total{class=\"background\"}"),
+        sum("fleetcore_device_refusals_total"), sum("fleetcore_settings_reloads_total"), sum("fleetcore_listener_reconnects_total"));
+    let (batches, sent) = (sum("fleetcore_event_batches_sent_total"), sum("fleetcore_events_sent_total"));
+    println!("  events sent {sent:.0} in {batches:.0} batches (mean {:.1} per batch)", if batches > 0.0 { sent / batches } else { 0.0 });
+    println!("  API: {} Enqueue calls failed", tracker.api_errors.load(Relaxed));
+    println!();
+
+    // ---- the pass marks ----
+    let idle_p99 = pct(&post_idle, 0.99);
+    let rtt_p95 = pct(&normal, 0.95);
+    let error_rate = (totals.1 + totals.2) as f64 / totals.0.max(1) as f64;
+    let verdicts = [
+        ("oldest event the product has not handled is younger than 120 s", worst_age < 120.0, format!("{worst_age:.1} s at its worst (steady, storm, calm, stall, recovery)")),
+        ("command round trip p95 under 30 s (steady state and storm)", rtt_p95.is_some_and(|d| d < Duration::from_secs(30)), format!("p95 {}", show(rtt_p95))),
+        ("device Idle request p99 under 3 s", idle_p99.is_some_and(|d| d < Duration::from_secs(3)), format!("p99 {}", show(idle_p99))),
+        ("error rate near zero (503 refusals count as errors; under 0.1%)", error_rate < 0.001 && totals.2 == 0, format!("{} errors and {} refusals in {} requests = {:.4}%", totals.2, totals.1, totals.0, error_rate * 100.0)),
+    ];
+    println!("PASS MARKS:");
+    for (what, ok, detail) in &verdicts {
+        println!("  [{}] {what}: {detail}", if *ok { "PASS" } else { "FAIL" });
+    }
+    println!("================================================================================================");
+
+    for n in [&a, &b] {
+        n.running.close_streams();
+    }
+    drop(consumer_pool);
+    a.stop().await;
+    b.stop().await;
+    rt_a.shutdown_background();
+    rt_b.shutdown_background();
+    sqlx::query("DELETE FROM authority").execute(&pool).await.unwrap();
+    assert!(verdicts.iter().all(|v| v.1), "a pass mark failed: see the report above");
 }

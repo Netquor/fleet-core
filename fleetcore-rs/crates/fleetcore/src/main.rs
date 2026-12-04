@@ -73,7 +73,8 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("-V" | "--version") => {
-            println!("fleetcore {}", env!("CARGO_PKG_VERSION"));
+            let b = fleetcore::build_info();
+            println!("fleetcore {} (commit {}, built {})", b.version, b.commit, b.built);
             ExitCode::SUCCESS
         }
         Some(other) => fail(format!("unknown command {other:?}\n\n{USAGE}")),

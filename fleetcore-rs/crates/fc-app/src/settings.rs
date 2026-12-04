@@ -12,7 +12,6 @@ use crate::rules::CertPolicy;
 use crate::{App, AppError, Config, Result};
 use fc_domain::{EnrollmentId, Event, EventKind};
 use fc_store::settings::{self as store, StoredSetting};
-use fc_store::events;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -278,6 +277,44 @@ pub static DEFINITIONS: &[SettingDef] = &[
         1_073_741_824,
         "The largest device request body accepted, in bytes.",
     ),
+    SettingDef::int(
+        "device.db_wait_ms",
+        250,
+        1,
+        30_000,
+        "The longest a device request waits for a database connection, in milliseconds. A request that cannot get one in time \
+         is refused at once with 503 and a Retry-After of 15 to 45 seconds, so a storm queues at the load balancer or on the \
+         devices instead of inside the process. (The pool itself gives up after 30 seconds.)",
+    ),
+    SettingDef::int(
+        "api.db_wait_ms",
+        2000,
+        1,
+        30_000,
+        "The longest a management call waits for a database connection, in milliseconds, before it is refused with `unavailable`.",
+    ),
+    SettingDef::int(
+        "device.max_in_flight",
+        0,
+        0,
+        1_000_000,
+        "The most device requests one instance serves at once. Beyond it a request is answered 503 with a Retry-After of 15 to 45 \
+         seconds before its body is read. 0: eight times the instance's connection pool.",
+    ),
+    SettingDef::boolean(
+        "metrics.public",
+        false,
+        "Serve GET /metrics without the API key, for a scraper inside a private network. Off: /metrics needs the key, as the \
+         management API does.",
+    ),
+    SettingDef::seconds(
+        "metrics.sample_seconds",
+        15,
+        1,
+        3600,
+        "How often each instance reads the command queue, the wake-up queue and the lag of its open event streams from the \
+         database for the metrics.",
+    ),
     SettingDef::text("server.public_url", "", "The address devices use to reach this server, for example https://mdm.example.com (scheme, host and optional port; no path). Enrollment profiles are built from it, and enrollment refuses until it is set. Devices need https; http is for a trial.")
         .empty_ok()
         .checked(public_url),
@@ -400,6 +437,16 @@ pub struct Settings {
     pub housekeeping_interval: Duration,
     /// `idempotency.retention_days`
     pub idempotency_retention: Duration,
+    /// `device.db_wait_ms`
+    pub device_db_wait: Duration,
+    /// `api.db_wait_ms`
+    pub api_db_wait: Duration,
+    /// `device.max_in_flight`; 0 means derived from the pool (see `App::device_in_flight_limit`).
+    pub device_max_in_flight: u32,
+    /// `metrics.public`
+    pub metrics_public: bool,
+    /// `metrics.sample_seconds`
+    pub metrics_sample: Duration,
     cert_source: String,
     cert_header: String,
     push_enabled: bool,
@@ -455,6 +502,11 @@ impl Settings {
             push_repush_after: dur("push.repush_after_seconds", Duration::from_secs(3600), 1),
             housekeeping_interval: dur("housekeeping.interval_seconds", cfg.housekeeping_interval, 1),
             idempotency_retention: dur("idempotency.retention_days", cfg.idempotency_retention, 86_400),
+            device_db_wait: Duration::from_millis(int("device.db_wait_ms").max(1) as u64),
+            api_db_wait: Duration::from_millis(int("api.db_wait_ms").max(1) as u64),
+            device_max_in_flight: int("device.max_in_flight").clamp(0, 1_000_000) as u32,
+            metrics_public: values["metrics.public"].as_bool().unwrap_or(false),
+            metrics_sample: Duration::from_secs(int("metrics.sample_seconds").max(1) as u64),
             cert_source: text("device.cert_source"),
             cert_header: text("device.cert_header"),
             push_enabled: values["push.enabled"].as_bool().unwrap_or(true),
@@ -595,7 +647,7 @@ impl App {
     /// `fleetcore_settings` notification; call it once before serving when no listener runs.
     pub async fn reload_settings(&self) -> Result<()> {
         let stored = {
-            let mut c = self.inner.pool.acquire().await?;
+            let mut c = self.acquire().await?;
             store::load_all(&mut c).await?
         };
         let new = Arc::new(Settings::build(&self.inner.cfg, &stored));
@@ -606,6 +658,7 @@ impl App {
         }
         self.inner.settings_loaded.store(true, Ordering::Release);
         self.inner.settings_version.send_modify(|v| *v += 1);
+        self.inner.metrics.settings_reloaded();
         Ok(())
     }
 
@@ -620,7 +673,7 @@ impl App {
     /// Every setting whose key starts with `prefix` (empty: all), read from the database.
     pub async fn list_settings(&self, prefix: &str) -> Result<Vec<SettingInfo>> {
         let stored = {
-            let mut c = self.inner.pool.acquire().await?;
+            let mut c = self.acquire().await?;
             store::load_all(&mut c).await?
         };
         Ok(infos(&self.inner.cfg, &stored, prefix))
@@ -642,9 +695,9 @@ impl App {
             let values: serde_json::Map<String, Value> =
                 changes.iter().filter(|(k, _)| definition(k).is_some_and(|d| !d.sensitive)).map(|(k, v)| (k.clone(), v.clone())).collect();
             let keys: Vec<&str> = changes.iter().map(|(k, _)| k.as_str()).collect();
-            let mut tx = self.inner.pool.begin().await?;
+            let mut tx = self.begin().await?;
             store::upsert_many(&mut tx, changes, actor).await?;
-            events::append(&mut tx, &event(json!({ "action": "updated", "keys": keys, "actor": actor, "values": values }))).await?;
+            self.append_event(&mut tx, &event(json!({ "action": "updated", "keys": keys, "actor": actor, "values": values }))).await?;
             tx.commit().await?;
             self.reload_settings().await?;
         }
@@ -660,10 +713,10 @@ impl App {
         for key in keys {
             definition(key).ok_or_else(|| AppError::Invalid(format!("unknown setting {key}")))?;
         }
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.begin().await?;
         let removed = store::delete_many(&mut tx, keys).await?;
         if removed > 0 {
-            events::append(&mut tx, &event(json!({ "action": "reset", "keys": keys, "actor": actor }))).await?;
+            self.append_event(&mut tx, &event(json!({ "action": "reset", "keys": keys, "actor": actor }))).await?;
         }
         tx.commit().await?;
         if removed > 0 {

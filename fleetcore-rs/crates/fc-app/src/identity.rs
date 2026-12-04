@@ -13,7 +13,7 @@ use fc_domain::link::{self, LinkState, Params};
 use fc_domain::{EnrollmentId, EnrollmentMode, EnrollmentProfile, Event, EventKind, ScepSettings};
 use fc_store::certs::{self, CertState, NewCert};
 use fc_store::links::{self, NewLink as StoreNewLink};
-use fc_store::{authority as store_authority, events, push_certs};
+use fc_store::{authority as store_authority, push_certs};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -146,7 +146,7 @@ impl App {
     pub(crate) async fn reload_authority(&self) -> Result<bool> {
         let Some(factory) = self.inner.authority_factory.get().cloned() else { return Ok(false) };
         let stored = {
-            let mut c = self.inner.pool.acquire().await?;
+            let mut c = self.acquire().await?;
             store_authority::get(&mut c).await?
         };
         let Some(st) = stored else { return Ok(false) };
@@ -175,7 +175,7 @@ impl App {
         let s = self.settings();
         let subject = CaSubject { common_name: s.text("ca.common_name").to_owned(), organization: s.text("ca.organization").to_owned() };
 
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.begin().await?;
         store_authority::lock_for_creation(&mut tx, CREATE_WAIT_SECS).await?;
         if let Some(st) = store_authority::get(&mut tx).await? {
             // Another instance made it while this one waited.
@@ -201,7 +201,7 @@ impl App {
             "not_after": holder.port.not_after().unix_timestamp(),
             "created_by": self.inner.cfg.holder_id,
         });
-        events::append(&mut tx, &Event { kind: EventKind::AuthorityCreated, enrollment_id: EnrollmentId(String::new()), payload, raw: None }).await?;
+        self.append_event(&mut tx, &Event { kind: EventKind::AuthorityCreated, enrollment_id: EnrollmentId(String::new()), payload, raw: None }).await?;
         tx.commit().await?;
         // `created_at` is the database's; the loaded copy is replaced by the first notification-driven reload.
         self.inner.authority.store(Some(Arc::new(holder)));
@@ -239,7 +239,7 @@ impl App {
         }
         let id = uuid::Uuid::now_v7().to_string();
         let code = random_token(2);
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.begin().await?;
         let l = links::create(
             &mut tx,
             &StoreNewLink { id: &id, code: &code, mode: &n.mode, params: &n.params, max_uses: max_uses as i32, expires_in_secs: secs(ttl), created_by: actor, note: &n.note },
@@ -249,7 +249,7 @@ impl App {
             "link_id": l.id, "mode": n.mode, "params": n.params, "max_uses": l.max_uses,
             "expires_at": l.expires_at.unix_timestamp(), "actor": actor, "note": n.note,
         });
-        events::append(&mut tx, &Event { kind: EventKind::EnrollmentLinkMinted, enrollment_id: EnrollmentId(String::new()), payload, raw: None }).await?;
+        self.append_event(&mut tx, &Event { kind: EventKind::EnrollmentLinkMinted, enrollment_id: EnrollmentId(String::new()), payload, raw: None }).await?;
         tx.commit().await?;
         self.ensure_settings().await?;
         let public = self.settings().public_url().to_owned();
@@ -260,18 +260,18 @@ impl App {
     /// Oldest first; page with the last id of the previous page as `after`. A `limit` of zero or less means 100.
     pub async fn list_links(&self, state: Option<LinkState>, limit: i64, after: Option<&str>) -> Result<Vec<EnrollmentLink>> {
         let limit = if limit <= 0 { DEFAULT_PAGE } else { crate::rules::clamp_limit(limit, MAX_PAGE) };
-        let mut c = self.inner.pool.acquire().await?;
+        let mut c = self.acquire().await?;
         Ok(links::list(&mut c, state, limit, after).await?)
     }
 
     /// Revokes a code and its unused challenges. Returns false when it was revoked before; `NotFound` when there is
     /// no such code.
     pub async fn revoke_link(&self, id: &str, actor: &str) -> Result<bool> {
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.begin().await?;
         let fresh = links::revoke(&mut tx, id, actor).await?.ok_or_else(|| AppError::NotFound(format!("enrollment link {id}")))?;
         if fresh {
             let payload = json!({ "link_id": id, "actor": actor });
-            events::append(&mut tx, &Event { kind: EventKind::EnrollmentLinkRevoked, enrollment_id: EnrollmentId(String::new()), payload, raw: None }).await?;
+            self.append_event(&mut tx, &Event { kind: EventKind::EnrollmentLinkRevoked, enrollment_id: EnrollmentId(String::new()), payload, raw: None }).await?;
         }
         tx.commit().await?;
         Ok(fresh)
@@ -292,7 +292,7 @@ impl App {
         }
         let ca = self.authority_port()?;
         let topic = {
-            let mut c = self.inner.pool.acquire().await?;
+            let mut c = self.acquire().await?;
             match push_certs::get(&mut c, None).await {
                 Ok(Some(p)) => p.topic,
                 Ok(None) => return Err(AppError::NotConfigured("enrollment is not set up: store the push certificate first (PushCertService/Put)".into())),
@@ -310,7 +310,7 @@ impl App {
         };
         let challenge = random_token(2);
         let challenge_secs = s.get_i64("enroll.challenge_seconds").unwrap_or(86_400) as f64;
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.begin().await?;
         let handed = match code {
             Some(c) => links::take_use(&mut tx, c, &challenge, challenge_secs).await?.ok_or_else(|| AppError::NotFound("enrollment code".into()))?,
             None => {
@@ -399,7 +399,7 @@ impl App {
         let Some(challenge) = req.challenge.as_deref().filter(|c| !c.is_empty()) else {
             return Ok(Err((ScepFail::BadRequest, "the request carries no challenge")));
         };
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.begin().await?;
         let Some(consumed) = links::consume_challenge(&mut tx, challenge).await? else {
             return Ok(Err((ScepFail::BadRequest, "the challenge is not valid")));
         };
@@ -421,7 +421,7 @@ impl App {
     /// issued, on record, not revoked and not expired, and the request must keep its name.
     async fn scep_renew(&self, ca: &Arc<dyn Authority>, req: &Arc<ScepRequest>, days: u32) -> Result<std::result::Result<IssuedCertificate, (ScepFail, &'static str)>> {
         let old = {
-            let mut c = self.inner.pool.acquire().await?;
+            let mut c = self.acquire().await?;
             certs::get_by_sha(&mut c, &req.signer_sha256).await?
         };
         let Some(old) = old else { return Ok(Err((ScepFail::BadCertId, "the signing certificate is not one this authority issued"))) };
@@ -438,7 +438,7 @@ impl App {
         if blocking(move || c.issued_by_us(&der, now)).await?.is_err() {
             return Ok(Err((ScepFail::BadCertId, "the signing certificate does not verify against this authority")));
         }
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.begin().await?;
         let (c, r) = (ca.clone(), req.clone());
         let cert = match blocking(move || c.issue(&r, days, now)).await? {
             Ok(c) => c,
@@ -486,7 +486,7 @@ impl App {
         // A device puts its UDID in the common name (`%HardwareUUID%`): it is a hint for whoever reads the event, not
         // what binds the certificate to a device (see `check_own_certificate`).
         let e = Event { kind: EventKind::CertificateIssued, enrollment_id: EnrollmentId(cn), payload, raw: None };
-        events::append(tx, &e).await?;
+        self.append_event(tx, &e).await?;
         Ok(())
     }
 
@@ -497,7 +497,7 @@ impl App {
     /// Issued certificates, oldest first; page with the `seq` of the last row of the previous page as `after`.
     pub async fn list_certificates(&self, filter: &CertFilter<'_>, limit: i64, after: Option<i64>) -> Result<Vec<IssuedCert>> {
         let limit = if limit <= 0 { DEFAULT_PAGE } else { crate::rules::clamp_limit(limit, MAX_PAGE) };
-        let mut c = self.inner.pool.acquire().await?;
+        let mut c = self.acquire().await?;
         Ok(certs::list(&mut c, filter, limit, after).await?)
     }
 
@@ -512,7 +512,7 @@ impl App {
         let target = match target {
             RevokeTarget::Serial(s) => {
                 upper = s.trim().to_ascii_uppercase();
-                let mut c = self.inner.pool.acquire().await?;
+                let mut c = self.acquire().await?;
                 if certs::get_by_serial(&mut c, &upper).await?.is_none() {
                     return Err(AppError::NotFound(format!("certificate {upper}")));
                 }
@@ -520,7 +520,7 @@ impl App {
             }
             other => other,
         };
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.begin().await?;
         let r = certs::revoke(&mut tx, target, note, actor).await?;
         if !r.serials.is_empty() {
             let (kind, value, enrollment) = match target {
@@ -530,7 +530,7 @@ impl App {
             };
             let shown: Vec<&String> = r.serials.iter().take(100).collect();
             let payload = json!({ "by": kind, "value": value, "count": r.serials.len(), "serials": shown, "actor": actor, "note": note });
-            events::append(&mut tx, &Event { kind: EventKind::CertificateRevoked, enrollment_id: EnrollmentId(enrollment), payload, raw: None }).await?;
+            self.append_event(&mut tx, &Event { kind: EventKind::CertificateRevoked, enrollment_id: EnrollmentId(enrollment), payload, raw: None }).await?;
         }
         tx.commit().await?;
         for d in &r.devices {
@@ -560,7 +560,7 @@ impl App {
         let (port, der, now) = (holder.port.clone(), der.to_vec(), self.inner.clock.now());
         blocking(move || port.issued_by_us(&der, now)).await?.map_err(|_| refuse("this certificate was not issued by this server's authority"))?;
         let row = {
-            let mut c = self.inner.pool.acquire().await?;
+            let mut c = self.acquire().await?;
             certs::get_by_sha(&mut c, cert.sha256).await?
         };
         match row {

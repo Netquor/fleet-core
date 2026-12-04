@@ -4,11 +4,12 @@
 //!
 //! Nothing here logs the code, the query string or a SCEP message: the code and the challenge are secrets.
 
-use crate::device::{read_body, status_of};
+use crate::device::{read_body, retry_after, status_of, tracked};
 use crate::Shared;
 use axum::body::Body;
 use axum::extract::{RawQuery, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
+use fc_app::DeviceEndpoint;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::engine::general_purpose::STANDARD;
@@ -32,8 +33,12 @@ fn query_map(q: Option<&str>) -> HashMap<String, String> {
 
 /// `GET /enroll?code=...`. An unknown, expired, used-up or revoked code is the same bare 404.
 pub(crate) async fn enroll(State(s): State<Arc<Shared>>, RawQuery(query): RawQuery) -> Response {
+    tracked(&s, DeviceEndpoint::Enroll, enroll_profile(&s, query)).await
+}
+
+async fn enroll_profile(s: &Shared, query: Option<String>) -> Response {
     let params = query_map(query.as_deref());
-    match profile_bytes(&s.app, params.get("code").map(String::as_str)).await {
+    match profile_bytes(&s.device, params.get("code").map(String::as_str)).await {
         Ok((bytes, _, _)) => (
             [
                 (CONTENT_TYPE, HeaderValue::from_static(fc_apple::MOBILECONFIG_CONTENT_TYPE)),
@@ -52,7 +57,7 @@ pub(crate) async fn enroll(State(s): State<Arc<Shared>>, RawQuery(query): RawQue
         Err(e) => {
             let status = status_of(&e);
             tracing::warn!(status = status.as_u16(), error = %e, "enrollment profile failed");
-            status.into_response()
+            with_retry_after(status.into_response())
         }
     }
 }
@@ -65,20 +70,32 @@ fn text(status: StatusCode, content_type: &'static str, body: impl Into<axum::bo
 /// base64 in the `message` parameter of a GET. A refused request is answered with a failure CertRep and HTTP 200, as
 /// SCEP wants; HTTP errors are only for what is not SCEP at all.
 pub(crate) async fn scep(State(s): State<Arc<Shared>>, method: Method, RawQuery(query): RawQuery, headers: HeaderMap, body: Body) -> Response {
+    tracked(&s, DeviceEndpoint::Scep, scep_request(&s, method, query, headers, body)).await
+}
+
+/// A 503 tells a device when to come back.
+fn with_retry_after(mut r: Response) -> Response {
+    if r.status() == StatusCode::SERVICE_UNAVAILABLE {
+        r.headers_mut().insert(RETRY_AFTER, retry_after());
+    }
+    r
+}
+
+async fn scep_request(s: &Shared, method: Method, query: Option<String>, headers: HeaderMap, body: Body) -> Response {
     let params = query_map(query.as_deref());
     let fail = |e: AppError| -> Response {
         let status = status_of(&e);
         if status.is_server_error() {
             tracing::warn!(status = status.as_u16(), error = %e, "SCEP request failed");
         }
-        status.into_response()
+        with_retry_after(status.into_response())
     };
     match params.get("operation").map(String::as_str) {
-        Some("GetCACaps") => match s.app.scep_capabilities() {
+        Some("GetCACaps") => match s.device.scep_capabilities() {
             Ok(c) => text(StatusCode::OK, "text/plain", c),
             Err(e) => fail(e),
         },
-        Some("GetCACert") => match s.app.scep_ca_certificate() {
+        Some("GetCACert") => match s.device.scep_ca_certificate() {
             Ok(der) => text(StatusCode::OK, "application/x-x509-ca-cert", der),
             Err(e) => fail(e),
         },
@@ -98,7 +115,7 @@ pub(crate) async fn scep(State(s): State<Arc<Shared>>, method: Method, RawQuery(
             if message.is_empty() {
                 return StatusCode::BAD_REQUEST.into_response();
             }
-            match s.app.scep_pki_operation(message).await {
+            match s.device.scep_pki_operation(message).await {
                 Ok(reply) => text(StatusCode::OK, "application/x-pki-message", reply),
                 Err(e) => fail(e),
             }

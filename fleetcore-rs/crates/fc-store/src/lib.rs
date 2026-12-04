@@ -27,8 +27,12 @@ pub use sqlx::{PgConnection, PgPool};
 use std::time::Duration;
 
 /// Runs the embedded migrations. Several instances may start at once: sqlx serializes them with an advisory lock.
+/// Runs the migrations, then makes sure today's event partition exists (and the next two days'), so the first
+/// event an instance writes at start has a day partition to land in rather than `events_default`.
 pub async fn migrate(pool: &PgPool) -> Result<()> {
     sqlx::migrate!("./migrations").run(pool).await?;
+    let mut c = pool.acquire().await?;
+    events::ensure_partitions(&mut c, time::OffsetDateTime::now_utc(), 2).await?;
     Ok(())
 }
 

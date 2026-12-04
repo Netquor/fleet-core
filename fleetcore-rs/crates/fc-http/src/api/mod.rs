@@ -1,5 +1,6 @@
 //! The management API: the generated Connect services over [`fc_app::App`].
 
+mod apple_business;
 mod auth;
 mod authority;
 mod cert_exceptions;
@@ -32,5 +33,6 @@ pub(crate) fn connect_router(shared: Arc<Shared>) -> Router {
         .add_service(Arc::new(cert_exceptions::CertExceptions(shared.clone())))
         .add_service(Arc::new(enrollment_link::EnrollmentLinks(shared.clone())))
         .add_service(Arc::new(authority::Authorities(shared.clone())))
+        .add_service(Arc::new(apple_business::AppleBusiness(shared.clone())))
         .add_service(Arc::new(system::System(shared.clone())))
 }

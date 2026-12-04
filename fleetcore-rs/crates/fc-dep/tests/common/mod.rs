@@ -73,6 +73,8 @@ pub struct Inner {
     pub retry_after_seconds: Option<u64>,
     /// Sent instead of the generated `/session` answer, with the session token it names made valid.
     pub session_body: Option<(String, String)>,
+    /// `/session` answers this status and body instead of checking the signature.
+    pub session_refusal: Option<(u16, String)>,
 }
 
 pub struct Mock {
@@ -234,6 +236,9 @@ fn respond(i: &mut Inner, r: &Rec, forced: Option<Forced>) -> Reply {
     if r.path == "/session" {
         if let Some(bad) = check_common(r) {
             return bad;
+        }
+        if let Some((status, body)) = i.session_refusal.clone() {
+            return reply(status, body);
         }
         return match verify_oauth(i, r) {
             Ok(()) => {
@@ -426,6 +431,7 @@ pub async fn mock_with(secrets: [&'static str; 4]) -> Mock {
         throttle: HashMap::new(),
         retry_after_seconds: None,
         session_body: None,
+        session_refusal: None,
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

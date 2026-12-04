@@ -3,6 +3,7 @@
 //! Use cases take domain types and return domain types. They never see HTTP, plists, protobuf or APNs: the edge
 //! crates translate. Postgres is the one detail used directly (through `fc-store`), by decision: see ARCHITECTURE.md.
 
+mod ade;
 mod app;
 mod cert_exceptions;
 mod checkin;
@@ -21,6 +22,7 @@ pub mod rules;
 pub mod settings;
 mod workers;
 
+pub use ade::{AdeDeviceFilter, AdeDeviceRow, AdeProfile, AdeTokenInfo, AssignRow, SyncOutcome, SyncReport, MAX_SERIALS_PER_REQUEST};
 pub use app::{App, DbClass, DeviceCert};
 pub use metrics::{BuildInfo, DeviceEndpoint, Metrics, Outcome, Refusal, StreamGuard};
 pub use cert_exceptions::{CertException, CertExceptionReason, CertExceptionState, DecideTarget, ExceptionDecision, CERT_SUBJECT_NOT_PROVIDED};

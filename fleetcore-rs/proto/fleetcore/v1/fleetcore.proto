@@ -546,3 +546,310 @@ message RevokeCertificatesResponse {
   uint32 revoked = 1;
   repeated string serials = 2;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Apple Business (Automated Device Enrollment). One instance may hold several server tokens, one for each Apple
+// Business "MDM server", each with a name. The sync, the profiles and the devices belong to a token.
+// ---------------------------------------------------------------------------------------------------------------
+
+service AppleBusinessService {
+  // Makes a key pair for a new server token and returns the token with its public certificate (certificate_pem): upload
+  // that to Apple Business, download the server token it offers (a .p7m file) and store it with PutToken.
+  rpc CreateToken(CreateAdeTokenRequest) returns (AdeToken);
+  // Opens the .p7m file with the token's key (or its replacement key), checks it, and stores it sealed. Replaces a token
+  // stored before and starts a sync. Whether Apple accepts it shows in the token's sync state.
+  rpc PutToken(PutAdeTokenRequest) returns (AdeToken);
+  // Makes a replacement key pair (next_certificate_pem) for when the token's key must change: upload it to Apple Business,
+  // download the token it offers and store that with PutToken, which then makes the new key the token's key.
+  rpc RotateToken(RotateAdeTokenRequest) returns (AdeToken);
+  rpc GetToken(GetAdeTokenRequest) returns (AdeToken);
+  // Every token with its expiry, the organization Apple says it belongs to, and how its last sync went.
+  rpc ListTokens(ListAdeTokensRequest) returns (ListAdeTokensResponse);
+  // Deletes the token with its profiles and devices (not at Apple).
+  rpc DeleteToken(DeleteAdeTokenRequest) returns (DeleteAdeTokenResponse);
+  // Asks Apple for the token's account now, to show who it belongs to and to prove the token works.
+  rpc RefreshAccount(RefreshAdeAccountRequest) returns (AdeToken);
+  // Sets (or with an empty profile_id clears) the profile that is assigned to devices newly listed with none.
+  rpc SetDefaultProfile(SetAdeDefaultProfileRequest) returns (AdeToken);
+  // Asks for a sync of the token as soon as an instance can run one (within seconds). Returns at once.
+  rpc SyncNow(SyncAdeNowRequest) returns (AdeToken);
+
+  // Stores a profile for a token and defines it with Apple. Apple refusing the definition is an error; an unknown
+  // outcome or a failure that may pass leaves the profile stored with its define_state saying so.
+  rpc CreateProfile(CreateAdeProfileRequest) returns (AdeProfile);
+  // Defines the profile with Apple again: after an unknown outcome or a failure, or with new settings (Apple has no call
+  // to change a profile, so this is a new profile on Apple's side; devices need assigning again).
+  rpc RedefineProfile(RedefineAdeProfileRequest) returns (AdeProfile);
+  rpc GetProfile(GetAdeProfileRequest) returns (AdeProfile);
+  rpc ListProfiles(ListAdeProfilesRequest) returns (ListAdeProfilesResponse);
+  // Deletes a profile from fleetcore. Refused while devices still have it assigned or pending.
+  rpc DeleteProfile(DeleteAdeProfileRequest) returns (DeleteAdeProfileResponse);
+  // Assigns a profile to devices, in batches of 1000, and returns the result for each serial number.
+  rpc AssignProfile(AssignAdeProfileRequest) returns (AssignAdeProfileResponse);
+  // Removes the profile from devices at Apple (one that already took it keeps it until it is wiped).
+  rpc RemoveProfile(RemoveAdeProfileRequest) returns (AssignAdeProfileResponse);
+
+  rpc ListDevices(ListAdeDevicesRequest) returns (ListAdeDevicesResponse);
+  rpc GetDevice(GetAdeDeviceRequest) returns (AdeDevice);
+}
+
+enum AdeSyncState {
+  ADE_SYNC_STATE_UNSPECIFIED = 0;
+  // No sync has run since the token was stored.
+  ADE_SYNC_STATE_NEVER = 1;
+  ADE_SYNC_STATE_OK = 2;
+  // Apple rejected the server token: it is expired, revoked or replaced. Upload a new one.
+  ADE_SYNC_STATE_TOKEN_REJECTED = 3;
+  // An administrator must accept Apple's terms and conditions in Apple Business.
+  ADE_SYNC_STATE_TERMS_NOT_SIGNED = 4;
+  ADE_SYNC_STATE_ACCESS_DENIED = 5;
+  // Apple Business could not be reached; the sync is tried again.
+  ADE_SYNC_STATE_UNAVAILABLE = 6;
+  ADE_SYNC_STATE_ERROR = 7;
+}
+
+enum AdeTokenExpiry {
+  ADE_TOKEN_EXPIRY_UNSPECIFIED = 0;
+  // The token carries no date.
+  ADE_TOKEN_EXPIRY_UNKNOWN = 1;
+  ADE_TOKEN_EXPIRY_VALID = 2;
+  // Within ade.expiry_warning_days of expiring.
+  ADE_TOKEN_EXPIRY_EXPIRING = 3;
+  ADE_TOKEN_EXPIRY_EXPIRED = 4;
+}
+
+enum AdeDefineState {
+  ADE_DEFINE_STATE_UNSPECIFIED = 0;
+  // Not defined with Apple yet, or its definition did not go through and can be retried.
+  ADE_DEFINE_STATE_PENDING = 1;
+  ADE_DEFINE_STATE_DEFINED = 2;
+  // A definition call may or may not have created the profile at Apple. The next attempt defines it again; an unused
+  // duplicate may remain at Apple, which costs nothing.
+  ADE_DEFINE_STATE_UNKNOWN = 3;
+}
+
+// The organization and MDM server Apple says a token belongs to.
+message AdeAccount {
+  string server_name = 1;
+  string server_uuid = 2;
+  string admin_id = 3;
+  string org_name = 4;
+  string org_email = 5;
+  string org_phone = 6;
+  string org_address = 7;
+  string org_id = 8;
+  // edu, org or tvprovider.
+  string org_type = 9;
+}
+
+message AdeToken {
+  string id = 1;
+  string name = 2;
+  // The certificate to upload to Apple Business.
+  string certificate_pem = 3;
+  // A replacement certificate, while one waits for its token (RotateToken).
+  string next_certificate_pem = 4;
+  // False until the server token is stored.
+  bool has_token = 5;
+  google.protobuf.Timestamp expires_at = 6;
+  AdeTokenExpiry expiry = 7;
+  AdeAccount account = 8;
+  google.protobuf.Timestamp account_checked_at = 9;
+  string default_profile_id = 10;
+  bool auto_assign = 11;
+  AdeSyncState sync_state = 12;
+  string sync_message = 13;
+  // What a person should do about the sync state, when there is something to do ("terms need accepting").
+  string sync_advice = 14;
+  google.protobuf.Timestamp last_sync_started_at = 15;
+  google.protobuf.Timestamp last_sync_at = 16;
+  google.protobuf.Timestamp last_sync_ok_at = 17;
+  // Devices written by the last successful sync.
+  int64 last_sync_changes = 18;
+  google.protobuf.Timestamp sync_requested_at = 19;
+  google.protobuf.Timestamp created_at = 20;
+  string created_by = 21;
+}
+
+message CreateAdeTokenRequest {
+  // What the operator calls the Apple Business MDM server. Unique.
+  string name = 1;
+}
+
+message PutAdeTokenRequest {
+  string token_id = 1;
+  // The .p7m file Apple Business offers (S/MIME text or DER), as downloaded.
+  bytes file = 2;
+}
+
+message RotateAdeTokenRequest {
+  string token_id = 1;
+}
+
+message GetAdeTokenRequest {
+  string token_id = 1;
+}
+
+message ListAdeTokensRequest {}
+
+message ListAdeTokensResponse {
+  repeated AdeToken tokens = 1;
+}
+
+message DeleteAdeTokenRequest {
+  string token_id = 1;
+}
+
+message DeleteAdeTokenResponse {}
+
+message RefreshAdeAccountRequest {
+  string token_id = 1;
+}
+
+message SetAdeDefaultProfileRequest {
+  string token_id = 1;
+  // Empty clears the default.
+  string profile_id = 2;
+  // Assign the default to newly listed devices that have no profile (the ade.auto_assign setting is the master switch).
+  bool auto_assign = 3;
+}
+
+message SyncAdeNowRequest {
+  string token_id = 1;
+}
+
+message AdeProfile {
+  string id = 1;
+  string token_id = 2;
+  string name = 3;
+  // The settings of Apple's Define a Profile call other than name and url, as a JSON object (see CreateAdeProfileRequest).
+  string settings_json = 4;
+  // Apple's uuid of the profile, once defined.
+  string apple_uuid = 5;
+  AdeDefineState define_state = 6;
+  uint32 define_attempts = 7;
+  google.protobuf.Timestamp define_attempted_at = 8;
+  string define_message = 9;
+  // The address devices of this profile are sent to (server.public_url must be set).
+  string enrollment_url = 10;
+  google.protobuf.Timestamp created_at = 11;
+  string created_by = 12;
+  google.protobuf.Timestamp updated_at = 13;
+}
+
+message CreateAdeProfileRequest {
+  string token_id = 1;
+  // 1 to 125 characters, unique for the token.
+  string name = 2;
+  // A JSON object with any of: allow_pairing, is_supervised, is_multi_user, is_mandatory, await_device_configured,
+  // is_mdm_removable (false only with is_supervised), is_return_to_service, do_not_use_profile_from_backup,
+  // support_phone_number, support_email_address, org_magic, department, language, region, configuration_web_url,
+  // auto_advance_setup, skip_setup_items (array of Setup Assistant panes), anchor_certs, supervising_host_certs (arrays of
+  // base64 DER). Unset keys are not sent, so Apple's defaults apply. The URL is fleetcore's.
+  string settings_json = 3;
+}
+
+message RedefineAdeProfileRequest {
+  string profile_id = 1;
+  // New settings; empty keeps the stored ones.
+  string settings_json = 2;
+}
+
+message GetAdeProfileRequest {
+  string profile_id = 1;
+}
+
+message ListAdeProfilesRequest {
+  // Empty: every token.
+  string token_id = 1;
+  uint32 limit = 2;
+  string page_token = 3;
+}
+
+message ListAdeProfilesResponse {
+  repeated AdeProfile profiles = 1;
+  string next_page_token = 2;
+}
+
+message DeleteAdeProfileRequest {
+  string profile_id = 1;
+}
+
+message DeleteAdeProfileResponse {}
+
+message AssignAdeProfileRequest {
+  string profile_id = 1;
+  // At most 50000 serial numbers; they are sent to Apple 1000 at a time.
+  repeated string serials = 2;
+}
+
+message RemoveAdeProfileRequest {
+  string token_id = 1;
+  repeated string serials = 2;
+}
+
+message AdeAssignment {
+  string serial = 1;
+  // success, throttled, failed, not_accessible, removed or not_found (the token's list does not hold the serial number).
+  string result = 2;
+  string message = 3;
+}
+
+message AssignAdeProfileResponse {
+  repeated AdeAssignment assignments = 1;
+}
+
+message AdeDevice {
+  string token_id = 1;
+  string serial = 2;
+  string model = 3;
+  string description = 4;
+  string color = 5;
+  string asset_tag = 6;
+  string device_family = 7;
+  string os = 8;
+  // Apple's word: empty, assigned, pushed or removed.
+  string profile_status = 9;
+  // Apple's uuid of the profile on the device.
+  string profile_uuid = 10;
+  google.protobuf.Timestamp profile_assigned_at = 11;
+  google.protobuf.Timestamp profile_pushed_at = 12;
+  google.protobuf.Timestamp device_assigned_at = 13;
+  string device_assigned_by = 14;
+  // added, modified or deleted; empty after a full fetch.
+  string op_type = 15;
+  google.protobuf.Timestamp op_date = 16;
+  // The profile fleetcore wants on the device (an AdeProfile id), and what happened when it asked Apple.
+  string desired_profile_id = 17;
+  // pending, success, throttled, failed, not_accessible or removed; empty when nothing was asked.
+  string assign_state = 18;
+  string assign_message = 19;
+  google.protobuf.Timestamp assign_at = 20;
+  google.protobuf.Timestamp assign_retry_at = 21;
+  google.protobuf.Timestamp first_seen_at = 22;
+  google.protobuf.Timestamp updated_at = 23;
+}
+
+message ListAdeDevicesRequest {
+  // Empty: every token.
+  string token_id = 1;
+  // Apple's profile status: the word empty (no profile), assigned, pushed or removed. Unset: any.
+  string profile_status = 2;
+  // Serial numbers that start with this (case does not matter).
+  string serial_prefix = 3;
+  // Include devices Apple no longer lists.
+  bool include_deleted = 4;
+  uint32 limit = 5;
+  string page_token = 6;
+}
+
+message ListAdeDevicesResponse {
+  repeated AdeDevice devices = 1;
+  string next_page_token = 2;
+}
+
+message GetAdeDeviceRequest {
+  // Needed only when several tokens list the serial number.
+  string token_id = 1;
+  string serial = 2;
+}

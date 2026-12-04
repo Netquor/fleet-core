@@ -10,10 +10,11 @@ fleetcore is an Apple MDM server in one binary, on one PostgreSQL database. One 
 | --- | --- |
 | `fc-domain` | Entities and rules as pure functions; no I/O |
 | `fc-store` | SQL on PostgreSQL (sqlx, runtime queries) |
-| `fc-app` | Use cases and ports (`Pusher`, `Clock`, `Sealer`) |
+| `fc-app` | Use cases and ports (`Pusher`, `Clock`, `Sealer`, `Authority`, `AppleBusiness`) |
 | `fc-apple` | Apple wire formats: plists, `Mdm-Signature`, certificates |
 | `fc-pki` | The certificate authority's cryptography: CA, issuing, SCEP, CMS (pure functions) |
 | `fc-push` | APNs client, implements `fc-app::ports::Pusher` |
+| `fc-dep` | Apple Business (Automated Device Enrollment) HTTP client; the binary adapts it to `fc-app::ports::AppleBusiness` |
 | `fc-api` | Code generated from `proto/fleetcore/v1` for Rust (Connect) |
 | `fc-http` | Device endpoints (axum) and the Connect management API |
 | `fleetcore` | The binary; wires the crates together |
@@ -64,6 +65,7 @@ Device endpoints (called by enrolled devices):
 | `PUT` or `POST /mdm` | MDM check-in and command responses |
 | `PUT` or `POST /checkin` | MDM check-in (Authenticate, TokenUpdate, CheckOut) |
 | `GET /enroll?code=...` | The enrollment profile for a code (no API key; the code is the authorization). 404 for an unknown, expired, used-up or revoked code |
+| `POST /enroll/ade/{profile}` | What a device in Setup Assistant posts (its machine info, signed by its Apple-issued certificate); answers the MDM enrollment profile. Every refusal is 400. See "Apple Business" below |
 | `GET` or `POST /scep` | SCEP (`operation=GetCACaps`, `GetCACert`, `PKIOperation`): how a device gets its certificate |
 | `GET /healthz` | Liveness: the process is up |
 | `GET /readyz` | Readiness: 200 when the database answers and the notification listener is connected; otherwise 503 with `database unavailable` or `notification listener not connected` |
@@ -116,6 +118,44 @@ By default an Authenticate is accepted only from a certificate this authority is
 
 `crates/fleetcore/tests/interop/enroll.sh` does the walkthrough with `curl` and Go's reference SCEP client against the built binary (`scripts/remote.sh <name> bash crates/fleetcore/tests/interop/enroll.sh`).
 
+## Apple Business (Automated Device Enrollment)
+
+A device the organization bought, assigned to this server in Apple Business, enrolls itself in Setup Assistant. One instance may hold several server tokens (one for each Apple Business "MDM server"), each with a name; `AppleBusinessService` manages them. Nothing here needs configuration beyond `server.public_url`, the push certificate and a token.
+
+```sh
+# 1. A key pair. Upload the returned certificatePem to Apple Business (Preferences, your MDM server), and download the
+#    server token it offers: a .p7m file.
+call AppleBusinessService/CreateToken '{"name":"School district"}'      # -> {"id":"...","certificatePem":"-----BEGIN CERTIFICATE-----..."}
+# 2. Store the file (base64 in JSON). It is opened with the token's key, checked, and stored sealed. A sync starts at once.
+call AppleBusinessService/PutToken "{\"tokenId\":\"<id>\",\"file\":\"$(base64 < token.p7m | tr -d '\n')\"}"
+call AppleBusinessService/ListTokens '{}'    # expiry, the organization Apple says it belongs to, the sync state and what to do about it
+# 3. A profile: what Setup Assistant does, and (through server.public_url) where the device enrolls. Apple has no call
+#    to change a profile: RedefineProfile with new settings makes a new one on Apple's side.
+call AppleBusinessService/CreateProfile '{"tokenId":"<id>","name":"Lab Macs","settingsJson":"{\"is_supervised\":true,\"await_device_configured\":true,\"skip_setup_items\":[\"Passcode\"]}"}'
+call AppleBusinessService/AssignProfile '{"profileId":"<profile>","serials":["C02XYZ123"]}'      # 1000 to a call at Apple; a result for each serial
+call AppleBusinessService/SetDefaultProfile '{"tokenId":"<id>","profileId":"<profile>","autoAssign":true}'   # for devices newly listed with none
+call AppleBusinessService/ListDevices '{"tokenId":"<id>","serialPrefix":"C02","profileStatus":"empty"}'     # keyset-paged
+call AppleBusinessService/SyncNow '{"tokenId":"<id>"}'     # returns at once; an instance syncs within seconds
+# Renewing needs nothing special (store the new .p7m); replacing the key does: RotateToken, upload nextCertificatePem, PutToken.
+```
+
+The sync runs on every instance under a lease for each token, so one instance syncs a token at a time and a crashed one's work is taken over from the last stored cursor. The first run fetches the whole list, later ones fetch what changed; a page is written, with its events and the cursor, in one transaction and a fixed number of statements (`unnest`), however large the page. When Apple gives up on a cursor (it keeps them seven days) the run fetches the whole list again and marks what is no longer listed as deleted. Events (see `ARCHITECTURE.md`, "Apple Business"): `ade_device_added`, `ade_device_modified`, `ade_device_deleted` (the serial number is the event's `enrollment_id`), `ade_sync_state`, `ade_token_*`, `ade_profile_defined`, `ade_profiles_assigned`, `ade_enrollment_started`.
+
+A sync that cannot go on says why in the token's `syncState` and `syncAdvice` (`terms_not_signed`: "Apple's terms and conditions need accepting"; `token_rejected`: upload a new token), not as "unauthorized".
+
+Settings (`SettingsService`, prefix `ade.`):
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `ade.sync_interval_seconds` | 900 | How often each token is synced (30 s to a day; Apple keeps cursors for seven days) |
+| `ade.page_size` | 1000 | Devices per page asked of Apple (1 to 1000) |
+| `ade.auto_assign` | true | Master switch over every token's default profile |
+| `ade.unknown_serials` | `refuse` | A device in Setup Assistant whose serial number the token's list does not hold: `refuse` (400) or `allow` |
+| `ade.expiry_warning_days` | 30 | A token expiring within this is announced with `ade_token_expiring`, daily, until replaced |
+| `ade.api_url` | `https://mdmenrollment.apple.com` | Apple's API; change it only to reach a test server |
+| `ade.rate_limit_per_second` | 1 | Calls per second to Apple per token (burst of five first). Apple documents no limit |
+| `ade.trust_roots_pem` | empty | PEM roots the device certificate must chain to; empty is Apple's root, built in. For tests with devices that are not Apple's |
+
 ### What enrollment costs
 
 Measured on the build VM (16 cores, release build, PostgreSQL on the same machine, the real RSA 4096 authority; `cargo test -p fleetcore --release -- --ignored --nocapture load_two_instances`, 2,000 devices, 64 requests in flight, every request to one instance, the device's own cryptography outside the clock):
@@ -149,7 +189,7 @@ Every instance has its own numbers; scrape each (the gauges of shared state agre
 
 | Metric (all prefixed `fleetcore_`) | Meaning |
 | --- | --- |
-| `device_requests_total{endpoint,outcome}`, `device_request_duration_seconds{endpoint,outcome}` | Device requests. `endpoint`: `checkin`, `command`, `enroll`, `scep`. `outcome`: `ok` (2xx), `refused` (4xx: malformed, certificate not accepted), `unavailable` (503: no connection in time, too many in flight, not set up), `error` (other 5xx). Buckets: 1 ms to 10 s |
+| `device_requests_total{endpoint,outcome}`, `device_request_duration_seconds{endpoint,outcome}` | Device requests. `endpoint`: `checkin`, `command`, `enroll`, `enroll_ade`, `scep`. `outcome`: `ok` (2xx), `refused` (4xx: malformed, certificate not accepted), `unavailable` (503: no connection in time, too many in flight, not set up), `error` (other 5xx). Buckets: 1 ms to 10 s |
 | `checkin_messages_total{message_type,outcome}`, `checkin_duration_seconds{message_type}` | Check-ins by Apple's `MessageType` |
 | `device_refusals_total{endpoint,reason}`, `device_requests_in_flight`, `device_requests_in_flight_limit` | Requests turned away at the door (`reason="in_flight"`), and the in-flight count against its limit |
 | `management_calls_total{service,method,code}`, `management_call_duration_seconds{service,method}`, `management_auth_failures_total` | Management API calls by Connect code (`ok` on success). A stream's duration is the time to its first response |
@@ -163,6 +203,10 @@ Every instance has its own numbers; scrape each (the gauges of shared state agre
 | `event_streams_open`, `events_sent_total{consumer}`, `event_batches_sent_total{consumer}`, `event_batch_size`, `event_heartbeats_total` | The event streams open on this instance and what they sent |
 | `event_shard_lag_seconds{shard,consumer}`, `event_shard_lag_events{shard,consumer}` | For every open stream: the age of the oldest event it has not been sent, and how many events it has not been sent (exact to 100,000, then "at least") |
 | `event_lag_seconds{consumer}`, `event_lag_events{consumer}` | The same per consumer: the maximum age and the total count over its shards. **Alert on this** |
+| `ade_tokens`, `ade_token_expiry_seconds` | Apple Business server tokens stored, and the seconds until the soonest expires (negative once one has; 0 when there is none, so read `ade_tokens` with it). **Read from the database.** `ade_token_expiry_announcements_total` counts the `ade_token_expiring` events this instance wrote |
+| `ade_sync_runs_total{outcome}`, `ade_sync_duration_seconds` | Sync runs of a server token by outcome: `ok`, `busy` (another instance or task holds the token's lease), `token_rejected`, `terms_not_signed`, `access_denied`, `unavailable` (Apple not reached), `error` |
+| `ade_sync_pages_total{phase}`, `ade_devices_written_total{change}`, `ade_cursor_restarts_total` | Pages received (`fetch` or `sync`), devices written (`added`, `modified`, `deleted`), and syncs that started over because Apple gave up on the cursor |
+| `ade_assignments_total{outcome}`, `ade_profile_defines_total{outcome}`, `ade_enrollments_total{outcome}` | Devices an assign call settled (`success`, `failed`, `not_accessible`, `throttled`, `removed`, `not_found`); attempts to define a profile with Apple (`defined`, `unknown`, `refused`, `failed`); requests of devices in Setup Assistant (`issued`, `unknown_serial`, `invalid`) |
 | `listener_connected`, `listener_reconnects_total` | The `LISTEN` connection (the certificate cache is used only while it is up) |
 | `auth_cache_hits_total`, `auth_cache_misses_total`, `auth_cache_entries` | The certificate authorization cache |
 | `settings_reloads_total` | Settings snapshot reloads |

@@ -3,6 +3,7 @@
 //! This crate is the innermost circle. It has no I/O and depends on no other fleetcore crate. Everything here is a
 //! plain type or a pure function, so it is tested without Postgres, HTTP or a device.
 
+pub mod ade;
 pub mod checkin;
 pub mod command;
 pub mod enroll;

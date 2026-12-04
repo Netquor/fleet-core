@@ -21,6 +21,7 @@ test-util = ["fc-pki/test-util"]
 [dependencies]
 fc-app.workspace = true
 fc-apple.workspace = true
+fc-dep.workspace = true
 fc-pki.workspace = true
 fc-http.workspace = true
 fc-push.workspace = true

@@ -35,6 +35,26 @@ pub enum EventKind {
     CertificateIssued,
     /// Issued certificates were revoked.
     CertificateRevoked,
+    /// A key pair was made for an Apple Business server token. The payload names the token, never a key.
+    AdeTokenCreated,
+    /// A server token was stored (or replaced).
+    AdeTokenStored,
+    AdeTokenDeleted,
+    /// A server token is within `ade.expiry_warning_days` of its expiry (repeated daily until it is replaced).
+    AdeTokenExpiring,
+    /// The state of a token's device sync changed (for example from `ok` to `terms_not_signed`).
+    AdeSyncState,
+    /// Apple Business lists a device that was not known. `enrollment_id` is the serial number.
+    AdeDeviceAdded,
+    AdeDeviceModified,
+    /// Apple Business no longer lists the device.
+    AdeDeviceDeleted,
+    /// An enrollment profile was defined with Apple (or its definition was found to be of unknown outcome).
+    AdeProfileDefined,
+    /// A batch of devices was assigned a profile (or had one removed). The payload counts results by kind.
+    AdeProfilesAssigned,
+    /// A device in Setup Assistant was handed the MDM enrollment profile. `enrollment_id` is the serial number.
+    AdeEnrollmentStarted,
 }
 
 impl EventKind {
@@ -55,6 +75,17 @@ impl EventKind {
             Self::EnrollmentLinkRevoked => "enrollment_link_revoked",
             Self::CertificateIssued => "certificate_issued",
             Self::CertificateRevoked => "certificate_revoked",
+            Self::AdeTokenCreated => "ade_token_created",
+            Self::AdeTokenStored => "ade_token_stored",
+            Self::AdeTokenDeleted => "ade_token_deleted",
+            Self::AdeTokenExpiring => "ade_token_expiring",
+            Self::AdeSyncState => "ade_sync_state",
+            Self::AdeDeviceAdded => "ade_device_added",
+            Self::AdeDeviceModified => "ade_device_modified",
+            Self::AdeDeviceDeleted => "ade_device_deleted",
+            Self::AdeProfileDefined => "ade_profile_defined",
+            Self::AdeProfilesAssigned => "ade_profiles_assigned",
+            Self::AdeEnrollmentStarted => "ade_enrollment_started",
         }
     }
 
@@ -75,6 +106,17 @@ impl EventKind {
             "enrollment_link_revoked" => Self::EnrollmentLinkRevoked,
             "certificate_issued" => Self::CertificateIssued,
             "certificate_revoked" => Self::CertificateRevoked,
+            "ade_token_created" => Self::AdeTokenCreated,
+            "ade_token_stored" => Self::AdeTokenStored,
+            "ade_token_deleted" => Self::AdeTokenDeleted,
+            "ade_token_expiring" => Self::AdeTokenExpiring,
+            "ade_sync_state" => Self::AdeSyncState,
+            "ade_device_added" => Self::AdeDeviceAdded,
+            "ade_device_modified" => Self::AdeDeviceModified,
+            "ade_device_deleted" => Self::AdeDeviceDeleted,
+            "ade_profile_defined" => Self::AdeProfileDefined,
+            "ade_profiles_assigned" => Self::AdeProfilesAssigned,
+            "ade_enrollment_started" => Self::AdeEnrollmentStarted,
             _ => return None,
         })
     }
@@ -136,6 +178,17 @@ mod tests {
             EventKind::EnrollmentLinkRevoked,
             EventKind::CertificateIssued,
             EventKind::CertificateRevoked,
+            EventKind::AdeTokenCreated,
+            EventKind::AdeTokenStored,
+            EventKind::AdeTokenDeleted,
+            EventKind::AdeTokenExpiring,
+            EventKind::AdeSyncState,
+            EventKind::AdeDeviceAdded,
+            EventKind::AdeDeviceModified,
+            EventKind::AdeDeviceDeleted,
+            EventKind::AdeProfileDefined,
+            EventKind::AdeProfilesAssigned,
+            EventKind::AdeEnrollmentStarted,
         ];
         for k in all {
             assert_eq!(EventKind::parse(k.as_str()), Some(k));

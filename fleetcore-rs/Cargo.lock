@@ -903,6 +903,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "zeroize",
 ]
@@ -956,6 +957,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "time",
 ]
 
 [[package]]
@@ -1090,6 +1092,7 @@ dependencies = [
  "fc-api",
  "fc-app",
  "fc-apple",
+ "fc-dep",
  "fc-domain",
  "fc-http",
  "fc-pki",

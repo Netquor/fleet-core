@@ -175,6 +175,8 @@ async fn start_node_inner(o: NodeOpts) -> Node {
         http: Some(Box::new(move |c| c.event_poll_interval = event_poll)),
         listener_only: o.listener_only,
         authority: (!o.real_authority).then(|| Arc::new(fleetcore::authority::SmallKeyFactory { bits: 2048 }) as Arc<dyn fc_app::ports::AuthorityFactory>),
+        // The token's key pair is RSA like the authority's: small in tests, so they do not wait for it.
+        apple_business: Some(Arc::new(fleetcore::apple_business::DepFactory::with_key_bits(2048))),
     };
     let running = fleetcore::assemble(pool, &settings(), opts).await.unwrap();
     // Until the listener is connected the instance would not cache certificates or hear about changes.
@@ -234,6 +236,7 @@ struct Api {
     exceptions: CertExceptionServiceClient<HttpClient>,
     links: EnrollmentLinkServiceClient<HttpClient>,
     authority: AuthorityServiceClient<HttpClient>,
+    apple: AppleBusinessServiceClient<HttpClient>,
 }
 
 impl Api {
@@ -253,6 +256,7 @@ impl Api {
             exceptions: CertExceptionServiceClient::new(HttpClient::plaintext(), cfg()),
             links: EnrollmentLinkServiceClient::new(HttpClient::plaintext(), cfg()),
             authority: AuthorityServiceClient::new(HttpClient::plaintext(), cfg()),
+            apple: AppleBusinessServiceClient::new(HttpClient::plaintext(), cfg()),
             commands: CommandServiceClient::new(HttpClient::plaintext(), cfg()),
             enrollments: EnrollmentServiceClient::new(HttpClient::plaintext(), cfg()),
             push_certs: PushCertServiceClient::new(HttpClient::plaintext(), cfg()),
@@ -3701,4 +3705,456 @@ async fn load_ten_thousand_devices() {
     rt_b.shutdown_background();
     sqlx::query("DELETE FROM authority").execute(&pool).await.unwrap();
     assert!(verdicts.iter().all(|v| v.1), "a pass mark failed: see the report above");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Apple Business: a fake Apple over HTTP, the token, the sync, profiles, and a device in Setup Assistant
+// ---------------------------------------------------------------------------------------------------------------
+
+use serde_json::{json, Value};
+
+#[derive(Default)]
+struct AppleState {
+    /// The device list (what a fetch returns), and the log of changes (what a sync returns).
+    devices: Vec<Value>,
+    log: Vec<Value>,
+    /// Every call: "METHOD /path" and its JSON body.
+    calls: Vec<(String, Value)>,
+    profiles: Vec<Value>,
+    assigned: Vec<(String, Vec<String>)>,
+    /// `/session` answers 403 `T_C_NOT_SIGNED`.
+    terms_unsigned: bool,
+}
+
+/// Apple Business's Device Enrollment API as far as this test needs it, on a local port. It does not check the OAuth
+/// signature (fc-dep's own tests do); it does require the session header it handed out.
+struct FakeApple {
+    base: String,
+    state: Arc<Mutex<AppleState>>,
+    _server: JoinHandle<()>,
+}
+
+const APPLE_SESSION: &str = "fake-session-token";
+
+fn apple_now() -> String {
+    time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap()
+}
+
+async fn fake_apple_handler(axum::extract::State(st): axum::extract::State<Arc<Mutex<AppleState>>>, req: axum::extract::Request) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let (parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let (method, path) = (parts.method.as_str().to_owned(), parts.uri.path().to_owned());
+    let reply = |status: u16, v: Value| (axum::http::StatusCode::from_u16(status).unwrap(), [("content-type", "application/json;charset=UTF8")], v.to_string()).into_response();
+    let mut s = st.lock().unwrap();
+    s.calls.push((format!("{method} {path}"), body.clone()));
+    if path == "/session" {
+        if s.terms_unsigned {
+            return (axum::http::StatusCode::FORBIDDEN, "T_C_NOT_SIGNED").into_response();
+        }
+        return reply(200, json!({ "auth_session_token": APPLE_SESSION }));
+    }
+    if parts.headers.get("x-adm-auth-session").and_then(|v| v.to_str().ok()) != Some(APPLE_SESSION) {
+        return axum::http::StatusCode::UNAUTHORIZED.into_response();
+    }
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/account") => reply(200, json!({ "server_name": "E2E MDM", "server_uuid": "S-1", "org_name": "Example School District", "org_email": "it@example.edu", "org_id": "ORG1", "org_type": "edu", "admin_id": "admin@example.edu" })),
+        ("POST", "/server/devices") => {
+            if body["cursor"].as_str().is_some_and(|c| c.starts_with('c')) {
+                return (axum::http::StatusCode::BAD_REQUEST, "EXHAUSTED_CURSOR").into_response();
+            }
+            let limit = body["limit"].as_u64().unwrap_or(100) as usize;
+            let start = body["cursor"].as_str().and_then(|c| c.strip_prefix('f')).and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
+            let end = (start + limit).min(s.devices.len());
+            let more = end < s.devices.len();
+            let cursor = if more { format!("f{end}") } else { format!("c{}", s.log.len()) };
+            reply(200, json!({ "devices": s.devices[start..end].to_vec(), "cursor": cursor, "fetched_until": apple_now(), "more_to_follow": more }))
+        }
+        ("POST", "/devices/sync") => {
+            let from = body["cursor"].as_str().and_then(|c| c.strip_prefix('c')).and_then(|c| c.parse::<usize>().ok());
+            let Some(from) = from else { return (axum::http::StatusCode::BAD_REQUEST, "INVALID_CURSOR").into_response() };
+            let limit = body["limit"].as_u64().unwrap_or(100) as usize;
+            let to = (from + limit).min(s.log.len());
+            reply(200, json!({ "devices": s.log[from.min(to)..to].to_vec(), "cursor": format!("c{to}"), "fetched_until": apple_now(), "more_to_follow": to < s.log.len() }))
+        }
+        ("POST", "/profile") => {
+            s.profiles.push(body);
+            let uuid = format!("ADE-PROFILE-{}", s.profiles.len());
+            reply(200, json!({ "profile_uuid": uuid, "devices": {} }))
+        }
+        ("POST", "/profile/devices") => {
+            let uuid = body["profile_uuid"].as_str().unwrap_or_default().to_owned();
+            let serials: Vec<String> = body["devices"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+            let results: serde_json::Map<String, Value> = serials.iter().map(|x| (x.clone(), json!("SUCCESS"))).collect();
+            // Apple records it on the device and tells the next sync.
+            for serial in &serials {
+                for d in s.devices.iter_mut() {
+                    if d["serial_number"] == json!(serial) {
+                        d["profile_uuid"] = json!(uuid);
+                        d["profile_status"] = json!("assigned");
+                    }
+                }
+                let mut changed = s.devices.iter().find(|d| d["serial_number"] == json!(serial)).cloned().unwrap_or_default();
+                changed["op_type"] = json!("modified");
+                changed["op_date"] = json!(apple_now());
+                s.log.push(changed);
+            }
+            s.assigned.push((uuid.clone(), serials));
+            reply(200, json!({ "profile_uuid": uuid, "devices": results }))
+        }
+        _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+impl FakeApple {
+    async fn start() -> Self {
+        let state = Arc::new(Mutex::new(AppleState::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(fake_apple_handler).with_state(state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self { base, state, _server: server }
+    }
+
+    /// Apple lists a new device: in the list and in the log.
+    fn add_device(&self, serial: &str, model: &str) {
+        let mut s = self.state.lock().unwrap();
+        let d = json!({ "serial_number": serial, "model": model, "description": "a Mac", "color": "SILVER", "asset_tag": "A-1", "profile_status": "empty", "device_family": "Mac", "os": "OSX" });
+        s.devices.push(d.clone());
+        let mut logged = d;
+        logged["op_type"] = json!("added");
+        logged["op_date"] = json!(apple_now());
+        s.log.push(logged);
+    }
+
+    fn calls(&self, what: &str) -> Vec<Value> {
+        self.state.lock().unwrap().calls.iter().filter(|(c, _)| c == what).map(|(_, b)| b.clone()).collect()
+    }
+}
+
+/// The `.p7m` Apple Business hands out: the token in Apple's wrapper, encrypted to the certificate that was uploaded,
+/// in S/MIME text.
+fn server_token_file(cert_der: &[u8], expires: time::OffsetDateTime) -> Vec<u8> {
+    let json = json!({
+        "consumer_key": "CK_e2e", "consumer_secret": "CS_e2e", "access_token": "AT_e2e", "access_secret": "AS_e2e",
+        "access_token_expiry": expires.format(&time::format_description::well_known::Rfc3339).unwrap(),
+    });
+    let wrapped = format!("Content-Type: application/json;charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n-----BEGIN MESSAGE-----\r\n{json}\r\n-----END MESSAGE-----\r\n");
+    let der = fc_pki::cms_encrypt(cert_der, wrapped.as_bytes(), ContentCipher::Aes256).unwrap();
+    let b64 = STANDARD.encode(der);
+    let lines: Vec<&str> = b64.as_bytes().chunks(76).map(|c| std::str::from_utf8(c).unwrap()).collect();
+    format!(
+        "Content-Disposition: attachment; filename=\"smime.p7m\"\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+        lines.join("\r\n")
+    )
+    .into_bytes()
+}
+
+/// A stand-in for Apple's device certificate authority: a root, and a device certificate signed by it.
+struct AppleLikeCa {
+    root_pem: String,
+    leaf_key: Arc<KeyPair>,
+    leaf: Certificate,
+}
+
+fn apple_like_ca(root_key_pem: &str, leaf_key_pem: &str, cn: &str) -> AppleLikeCa {
+    let now = time::OffsetDateTime::now_utc();
+    let root_key = KeyPair::from_pkcs8_pem_and_sign_algo(root_key_pem, &rcgen::PKCS_RSA_SHA256).unwrap();
+    let mut rp = CertificateParams::new(Vec::<String>::new()).unwrap();
+    rp.not_before = now - time::Duration::days(1);
+    rp.not_after = now + time::Duration::days(3650);
+    rp.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    rp.distinguished_name.push(DnType::CommonName, format!("{cn} Root"));
+    let root_cert = rp.self_signed(&root_key).unwrap();
+    let issuer = rcgen::Issuer::new(rp, root_key);
+    let leaf_key = rsa_key(leaf_key_pem);
+    let mut lp = CertificateParams::new(Vec::<String>::new()).unwrap();
+    lp.not_before = now - time::Duration::days(1);
+    lp.not_after = now + time::Duration::days(30);
+    lp.distinguished_name.push(DnType::CommonName, format!("{cn} Device"));
+    let leaf = lp.signed_by(&*leaf_key, &issuer).unwrap();
+    AppleLikeCa { root_pem: root_cert.pem(), leaf: Certificate::from_der(leaf.der()).unwrap(), leaf_key }
+}
+
+/// What a device in Setup Assistant posts: its machine info in a CMS message that carries it, signed by the device's
+/// certificate, with the certificate chain it came with (Apple, "Implementing the profile request").
+fn ade_request_body(ca: &AppleLikeCa, plist_body: &[u8]) -> Vec<u8> {
+    let attrs = SetOfVec::try_from(vec![
+        attr(CONTENT_TYPE, Any::encode_from(&ID_DATA).unwrap()),
+        attr(MESSAGE_DIGEST, Any::encode_from(&OctetString::new(Sha256::digest(plist_body).to_vec()).unwrap()).unwrap()),
+    ])
+    .unwrap();
+    let signature = ca.leaf_key.sign(&attrs.to_der().unwrap()).unwrap();
+    let si = SignerInfo {
+        version: CmsVersion::V1,
+        sid: SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber { issuer: ca.leaf.tbs_certificate.issuer.clone(), serial_number: ca.leaf.tbs_certificate.serial_number.clone() }),
+        digest_alg: alg(SHA256),
+        signed_attrs: Some(attrs),
+        signature_algorithm: alg(RSA_ENCRYPTION),
+        signature: OctetString::new(signature).unwrap(),
+        unsigned_attrs: None,
+    };
+    let sd = SignedData {
+        version: CmsVersion::V1,
+        digest_algorithms: DigestAlgorithmIdentifiers::try_from(vec![alg(SHA256)]).unwrap(),
+        encap_content_info: EncapsulatedContentInfo { econtent_type: ID_DATA, econtent: Some(Any::encode_from(&OctetString::new(plist_body.to_vec()).unwrap()).unwrap()) },
+        certificates: Some(CertificateSet(SetOfVec::try_from(vec![CertificateChoices::Certificate(ca.leaf.clone())]).unwrap())),
+        crls: None,
+        signer_infos: SignerInfos(SetOfVec::try_from(vec![si]).unwrap()),
+    };
+    ContentInfo { content_type: SIGNED_DATA, content: Any::encode_from(&sd).unwrap() }.to_der().unwrap()
+}
+
+fn machine_info(serial: &str, udid: &str) -> Vec<u8> {
+    plist(&format!(
+        "<key>SERIAL</key><string>{serial}</string><key>UDID</key><string>{udid}</string><key>PRODUCT</key><string>Mac14,2</string><key>VERSION</key><string>24A5264n</string>\
+         <key>LANGUAGE</key><string>en</string>"
+    ))
+}
+
+async fn post_ade(http: &reqwest::Client, base: &str, profile_id: &str, body: Vec<u8>) -> (u16, Vec<u8>, Option<String>) {
+    let r = http.post(format!("{base}/enroll/ade/{profile_id}")).header("Content-Type", "application/pkcs7-signature").body(body).send().await.unwrap();
+    let status = r.status().as_u16();
+    let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    (status, r.bytes().await.unwrap().to_vec(), ct)
+}
+
+async fn payloads(pool: &PgPool, kind: &str, enrollment: &str) -> Vec<Value> {
+    sqlx::query_scalar("SELECT payload FROM events WHERE kind = $1 AND enrollment_id = $2 ORDER BY seq").bind(kind).bind(enrollment).fetch_all(pool).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_assigned_in_apple_business_enrolls_through_setup_assistant() {
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    sqlx::query("DELETE FROM ade_tokens").execute(&pool).await.unwrap();
+    let apple = FakeApple::start().await;
+    let a = start_node(Duration::from_millis(300)).await;
+    let b = start_node(Duration::from_secs(30)).await;
+    let api_a = Api::as_actor(&a.base, "e2e-a");
+    let api_b = Api::as_actor(&b.base, "e2e-b");
+    let http = http_client();
+    let ctx = Ctx::new(&a, &b).await;
+    let run = uuid::Uuid::new_v4().simple().to_string()[..8].to_ascii_uppercase();
+
+    // Apple, a device chain that leads to a root of the test's own, and the settings that say so.
+    let ca = apple_like_ca(DEVICE_KEY, OTHER_KEY, "Test Apple");
+    assert!(ca.root_pem.len() <= 2048, "{}", ca.root_pem.len());
+    update(
+        &api_a,
+        vec![
+            change("ade.api_url", &serde_json::to_string(&apple.base).unwrap()),
+            change("ade.rate_limit_per_second", "100"),
+            change("ade.trust_roots_pem", &serde_json::to_string(&ca.root_pem).unwrap()),
+            change("metrics.sample_seconds", "1"),
+        ],
+    )
+    .await;
+    let serials: Vec<String> = (1..=3).map(|i| format!("C02{run}{i}")).collect();
+    for s in &serials {
+        apple.add_device(s, "Mac14,2");
+    }
+
+    // 1. The key pair: its certificate is what Apple Business is given; the file it offers back is stored through the
+    // other instance.
+    let token = api_a.apple.create_token(CreateAdeTokenRequest { name: format!("District {run}"), ..Default::default() }).await.unwrap().into_owned();
+    assert!(!token.has_token && token.certificate_pem.starts_with("-----BEGIN CERTIFICATE-----"));
+    assert_eq!(token.sync_state, AdeSyncState::ADE_SYNC_STATE_NEVER);
+    let cert_der = pem_to_der(&token.certificate_pem);
+    let garbage = failure(api_b.apple.put_token(PutAdeTokenRequest { token_id: token.id.clone(), file: b"not a token".to_vec(), ..Default::default() }).await);
+    assert_eq!(garbage.code, ErrorCode::InvalidArgument);
+    let expires = time::OffsetDateTime::now_utc() + time::Duration::days(300);
+    let stored = api_b.apple.put_token(PutAdeTokenRequest { token_id: token.id.clone(), file: server_token_file(&cert_der, expires), ..Default::default() }).await.unwrap().into_owned();
+    assert!(stored.has_token);
+    assert_eq!(stored.expires_at.as_option().unwrap().seconds, expires.unix_timestamp());
+    assert_eq!(stored.expiry, AdeTokenExpiry::ADE_TOKEN_EXPIRY_VALID);
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT token_sealed FROM ade_tokens WHERE id = $1").bind(&token.id).fetch_one(&pool).await.unwrap();
+    assert!(!String::from_utf8_lossy(&sealed).contains("CK_e2e"), "the token is stored sealed");
+
+    // 2. The sync runs on whichever instance gets to it first; the organization comes from Apple's account call.
+    eventually(Duration::from_secs(30), "the first sync", || async {
+        let t = api_a.apple.get_token(GetAdeTokenRequest { token_id: token.id.clone(), ..Default::default() }).await.unwrap().into_owned();
+        t.sync_state == AdeSyncState::ADE_SYNC_STATE_OK && t.last_sync_changes == 3
+    })
+    .await;
+    let t = api_b.apple.get_token(GetAdeTokenRequest { token_id: token.id.clone(), ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!(t.account.org_name, "Example School District");
+    let listed = api_a.apple.list_devices(ListAdeDevicesRequest { token_id: token.id.clone(), ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!(listed.devices.iter().map(|d| d.serial.clone()).collect::<Vec<_>>(), serials);
+    assert_eq!(listed.devices[0].model, "Mac14,2");
+    let by_prefix = api_b.apple.list_devices(ListAdeDevicesRequest { serial_prefix: format!("c02{}", run.to_ascii_lowercase()), limit: 2, ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!((by_prefix.devices.len(), by_prefix.next_page_token.is_empty()), (2, false));
+    for s in &serials {
+        assert_eq!(count_kind(&pool, s, "ade_device_added").await, 1, "{s}: added once, written once by the instance that synced");
+    }
+
+    // 3. A profile, defined with Apple at the address devices enroll at, and assigned.
+    let profile = api_b
+        .apple
+        .create_profile(CreateAdeProfileRequest { token_id: token.id.clone(), name: "Lab".into(), settings_json: r#"{"is_supervised": true, "await_device_configured": true, "skip_setup_items": ["Passcode"]}"#.into(), ..Default::default() })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(profile.define_state, AdeDefineState::ADE_DEFINE_STATE_DEFINED);
+    assert_eq!(profile.apple_uuid, "ADE-PROFILE-1");
+    assert_eq!(profile.enrollment_url, format!("https://mdm.e2e.example/enroll/ade/{}", profile.id));
+    let defined = apple.calls("POST /profile");
+    assert_eq!((defined[0]["profile_name"].as_str(), defined[0]["url"].as_str()), (Some("Lab"), Some(profile.enrollment_url.as_str())));
+    assert_eq!((defined[0]["is_supervised"].as_bool(), defined[0]["skip_setup_items"][0].as_str()), (Some(true), Some("Passcode")));
+    let assigned = api_a.apple.assign_profile(AssignAdeProfileRequest { profile_id: profile.id.clone(), serials: vec![serials[0].clone(), serials[1].to_ascii_lowercase(), "NOSUCH".into()], ..Default::default() }).await.unwrap().into_owned();
+    let results: Vec<(String, String)> = assigned.assignments.iter().map(|r| (r.serial.clone(), r.result.clone())).collect();
+    assert!(results.contains(&(serials[0].clone(), "success".into())) && results.contains(&("NOSUCH".into(), "not_found".into())), "{results:?}");
+    assert_eq!(apple.state.lock().unwrap().assigned[0].0, "ADE-PROFILE-1");
+    // Apple's next sync says the devices have the profile: the sync sees it as a modification.
+    api_b.apple.sync_now(SyncAdeNowRequest { token_id: token.id.clone(), ..Default::default() }).await.unwrap();
+    eventually(Duration::from_secs(30), "the devices to show the profile", || async {
+        let d = api_a.apple.get_device(GetAdeDeviceRequest { serial: serials[0].clone(), ..Default::default() }).await.unwrap().into_owned();
+        d.profile_uuid == "ADE-PROFILE-1" && d.profile_status == "assigned"
+    })
+    .await;
+    assert_eq!(count_kind(&pool, &serials[0], "ade_device_modified").await, 1);
+    // A default profile goes to new devices.
+    api_a.apple.set_default_profile(SetAdeDefaultProfileRequest { token_id: token.id.clone(), profile_id: profile.id.clone(), auto_assign: true, ..Default::default() }).await.unwrap();
+    let late = format!("C02{run}9");
+    apple.add_device(&late, "Mac15,3");
+    api_b.apple.sync_now(SyncAdeNowRequest { token_id: token.id.clone(), ..Default::default() }).await.unwrap();
+    eventually(Duration::from_secs(30), "the default profile to be assigned", || async { apple.state.lock().unwrap().assigned.iter().any(|(_, s)| s == std::slice::from_ref(&late)) }).await;
+
+    // 4. A device in Setup Assistant posts its signed machine info to the profile's URL. Any instance answers.
+    let udid = format!("ADE-{run}");
+    let (status, bytes, ct) = post_ade(&http, &a.base, &profile.id, ade_request_body(&ca, &machine_info(&serials[0], &udid))).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    assert_eq!(ct.as_deref(), Some("application/x-apple-aspen-config"));
+    let parsed = parse_profile(&bytes, &ctx.ca_der, true);
+    for url in [&parsed.server_url, &parsed.check_in_url] {
+        assert!(url.contains(&format!("ade_serial={}", serials[0])) && url.contains(&format!("ade_token={}", token.id)) && url.contains(&format!("ade_profile={}", profile.id)), "{url}");
+    }
+    // SCEP with the other instance, then the device speaks with its new certificate and checks in.
+    let key = device_key(1);
+    let issued = scep_enroll(&ctx, &b.base, key, &udid, &parsed.challenge).await.granted();
+    let again = scep_enroll(&ctx, &a.base, key, &udid, &parsed.challenge).await;
+    assert!(again.cert.is_none(), "a challenge is used once");
+    let sim = Sim::issued(key, &udid, &issued, parsed.server_url.split_once('?').map_or("", |(_, q)| q));
+    enroll(&http, &a.base, &sim).await;
+    let e = api_b.enrollments.get(GetEnrollmentRequest { id: udid.clone(), ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!((e.id.as_str(), e.enabled), (udid.as_str(), true));
+    // The first events of the enrollment say where it came from.
+    let started = payloads(&pool, "ade_enrollment_started", &serials[0]).await;
+    assert_eq!((started[0]["token_id"].as_str(), started[0]["profile_id"].as_str(), started[0]["listed"].as_bool()), (Some(token.id.as_str()), Some(profile.id.as_str()), Some(true)));
+    let issued_events = payloads(&pool, "certificate_issued", &udid).await;
+    assert_eq!(issued_events[0]["params"]["ade_serial"], json!(serials[0]), "the certificate says which device it was bought for");
+    assert_eq!(issued_events[0]["link_id"], Value::Null);
+    let token_update = payloads(&pool, "token_update", &udid).await;
+    assert_eq!(token_update[0]["first"], json!(true));
+    assert_eq!((token_update[0]["url_params"]["ade_serial"].as_str(), token_update[0]["url_params"]["ade_token"].as_str(), token_update[0]["url_params"]["ade_profile"].as_str()), (Some(serials[0].as_str()), Some(token.id.as_str()), Some(profile.id.as_str())));
+    let authenticate = payloads(&pool, "authenticate", &udid).await;
+    assert_eq!(authenticate[0]["url_params"]["ade_serial"], json!(serials[0]));
+
+    // 5. Who is refused, and how: 400 each time, never 401, and no challenge is made.
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM scep_challenges").fetch_one(&pool).await.unwrap();
+    let stranger = ade_request_body(&ca, &machine_info(&format!("STRANGER{run}"), "ADE-STRANGER"));
+    let outsider_ca = apple_like_ca(PUSH_KEY, DEVICE_KEY, "Someone Else");
+    let forged = ade_request_body(&outsider_ca, &machine_info(&serials[1], "ADE-FORGED"));
+    let mut tampered = ade_request_body(&ca, &machine_info(&serials[1], "ADE-TAMPERED"));
+    let n = tampered.len();
+    tampered[n - 40] ^= 0xFF;
+    for (what, body, profile_id) in [
+        ("a serial number Apple Business does not list", stranger, profile.id.as_str()),
+        ("a certificate that does not lead to Apple's root", forged, profile.id.as_str()),
+        ("a signature that does not verify", tampered, profile.id.as_str()),
+        ("a body that is not a signed message", b"hello".to_vec(), profile.id.as_str()),
+        ("an empty body", Vec::new(), profile.id.as_str()),
+        ("a profile that does not exist", ade_request_body(&ca, &machine_info(&serials[1], "ADE-X")), "no-such-profile"),
+    ] {
+        let (status, _, _) = post_ade(&http, &b.base, profile_id, body).await;
+        assert_eq!(status, 400, "{what}: a device is answered 400, never 401");
+    }
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM scep_challenges").fetch_one(&pool).await.unwrap(), before, "nothing was handed out");
+    // Unknown serials can be let through by a setting, and are then marked as such.
+    update(&api_a, vec![change("ade.unknown_serials", "\"allow\"")]).await;
+    let (status, _, _) = post_ade(&http, &b.base, &profile.id, ade_request_body(&ca, &machine_info(&format!("STRANGER{run}"), "ADE-STRANGER"))).await;
+    assert_eq!(status, 200);
+    assert_eq!(payloads(&pool, "ade_enrollment_started", &format!("STRANGER{run}")).await[0]["listed"], json!(false));
+    update(&api_a, vec![change("ade.unknown_serials", "\"refuse\"")]).await;
+
+    // 6. Apple wants its terms accepted: the token says so in those words, and recovers when they are.
+    apple.state.lock().unwrap().terms_unsigned = true;
+    sqlx::query("UPDATE ade_tokens SET account_checked_at = NULL").execute(&pool).await.unwrap();
+    // The session is cached by the client; a new token makes it sign in again.
+    let reissued = api_a.apple.put_token(PutAdeTokenRequest { token_id: token.id.clone(), file: server_token_file(&cert_der, expires), ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!(reissued.sync_state, AdeSyncState::ADE_SYNC_STATE_TERMS_NOT_SIGNED, "the upload itself tried the token and says what Apple said");
+    assert!(reissued.sync_advice.contains("terms and conditions"), "{}", reissued.sync_advice);
+    api_b.apple.sync_now(SyncAdeNowRequest { token_id: token.id.clone(), ..Default::default() }).await.unwrap();
+    eventually(Duration::from_secs(30), "the terms state", || async {
+        let t = api_b.apple.get_token(GetAdeTokenRequest { token_id: token.id.clone(), ..Default::default() }).await.unwrap().into_owned();
+        t.sync_state == AdeSyncState::ADE_SYNC_STATE_TERMS_NOT_SIGNED && t.sync_message.contains("terms") && !t.sync_message.to_lowercase().contains("unauthorized")
+    })
+    .await;
+    assert!(count_kind(&pool, &token.id, "ade_sync_state").await >= 1);
+    apple.state.lock().unwrap().terms_unsigned = false;
+    api_a.apple.sync_now(SyncAdeNowRequest { token_id: token.id.clone(), ..Default::default() }).await.unwrap();
+    eventually(Duration::from_secs(30), "the sync to recover", || async {
+        api_a.apple.get_token(GetAdeTokenRequest { token_id: token.id.clone(), ..Default::default() }).await.unwrap().into_owned().sync_state == AdeSyncState::ADE_SYNC_STATE_OK
+    })
+    .await;
+
+    // 7. A second token with its own name, expiring soon: announced, and measured.
+    let soon = api_b.apple.create_token(CreateAdeTokenRequest { name: format!("Branch {run}"), ..Default::default() }).await.unwrap().into_owned();
+    let soon_cert = pem_to_der(&soon.certificate_pem);
+    let soon_stored = api_a
+        .apple
+        .put_token(PutAdeTokenRequest { token_id: soon.id.clone(), file: server_token_file(&soon_cert, time::OffsetDateTime::now_utc() + time::Duration::days(5)), ..Default::default() })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(soon_stored.expiry, AdeTokenExpiry::ADE_TOKEN_EXPIRY_EXPIRING);
+    assert_eq!(api_a.apple.list_tokens(ListAdeTokensRequest::default()).await.unwrap().into_owned().tokens.len(), 2);
+    eventually(Duration::from_secs(30), "the expiry announcement", || async { count_kind(&pool, &soon.id, "ade_token_expiring").await == 1 }).await;
+    eventually(Duration::from_secs(30), "the expiry metric", || async {
+        let (_, text) = scrape(&http, &a.base, Some(API_KEY)).await;
+        metric(&text, "fleetcore_ade_token_expiry_seconds").is_some_and(|s| s > 0.0 && s < 6.0 * 86_400.0)
+    })
+    .await;
+    let (_, text) = scrape(&http, &a.base, Some(API_KEY)).await;
+    let (_, text_b) = scrape(&http, &b.base, Some(API_KEY)).await;
+    assert!(metric_sum(&text, "fleetcore_ade_devices_written_total") + metric_sum(&text_b, "fleetcore_ade_devices_written_total") >= 4.0, "{text}");
+    assert!(metric_sum(&text, "fleetcore_ade_enrollments_total{outcome=\"issued\"}") + metric_sum(&text_b, "fleetcore_ade_enrollments_total{outcome=\"issued\"}") >= 2.0);
+    assert!(metric_sum(&text, "fleetcore_device_requests_total{endpoint=\"enroll_ade\"") + metric_sum(&text_b, "fleetcore_device_requests_total{endpoint=\"enroll_ade\"") >= 8.0, "the eight requests so far, whoever answered them");
+
+    // 8. Deleting a token takes its devices and profiles; the profile's address then answers 400.
+    api_a.apple.delete_token(DeleteAdeTokenRequest { token_id: token.id.clone(), ..Default::default() }).await.unwrap();
+    assert_eq!(failure(api_b.apple.get_token(GetAdeTokenRequest { token_id: token.id.clone(), ..Default::default() }).await).code, ErrorCode::NotFound);
+    let (status, _, _) = post_ade(&http, &a.base, &profile.id, ade_request_body(&ca, &machine_info(&serials[0], "ADE-AGAIN"))).await;
+    assert_eq!(status, 400);
+    api_a.apple.delete_token(DeleteAdeTokenRequest { token_id: soon.id.clone(), ..Default::default() }).await.unwrap();
+    a.stop().await;
+    b.stop().await;
+}
+
+async fn count_kind_any(pool: &PgPool, kind: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM events WHERE kind = $1").bind(kind).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apple_business_management_needs_the_api_key() {
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    let a = start_node(Duration::from_millis(300)).await;
+    let anonymous = Api::new(&a.base, None);
+    assert_eq!(failure(anonymous.apple.list_tokens(ListAdeTokensRequest::default()).await).code, ErrorCode::Unauthenticated);
+    let before = count_kind_any(&pool, "ade_token_created").await;
+    assert_eq!(failure(anonymous.apple.create_token(CreateAdeTokenRequest { name: "x".into(), ..Default::default() }).await).code, ErrorCode::Unauthenticated);
+    assert_eq!(count_kind_any(&pool, "ade_token_created").await, before);
+    // The device endpoint takes no key (the device's signature is its proof), but it takes nothing else either.
+    let http = http_client();
+    let (status, _, _) = post_ade(&http, &a.base, "whatever", b"nothing".to_vec()).await;
+    assert_eq!(status, 400);
+    let r = http.get(format!("{}/enroll/ade/whatever", a.base)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 405, "a GET is not what Apple sends");
+    a.stop().await;
 }

@@ -223,7 +223,7 @@ impl App {
     }
 
     /// Starts the notification listener, the last-seen flusher, the push worker, the housekeeping worker, the
-    /// metrics sampler and the re-push sweeper.
+    /// metrics sampler, the re-push sweeper and the Apple Business sync worker.
     pub fn spawn_background(&self) -> Background {
         let (tx, rx) = watch::channel(false);
         let app = self.for_background();
@@ -234,6 +234,7 @@ impl App {
             tokio::spawn(housekeeping_loop(app.clone(), rx.clone())),
             tokio::spawn(sampler_loop(app.clone(), rx.clone())),
             tokio::spawn(event_notifier(app.clone(), rx.clone())),
+            tokio::spawn(crate::ade::ade_loop(app.clone(), rx.clone())),
             tokio::spawn(repush_loop(app, rx)),
         ];
         Background { app: self.clone(), stop: tx, handles }

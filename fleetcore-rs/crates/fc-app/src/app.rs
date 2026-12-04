@@ -1,7 +1,7 @@
 use crate::coherence::{Coherence, ListenerStatus};
 use crate::metrics::Metrics;
 use crate::identity::AuthorityHolder;
-use crate::ports::{AuthorityFactory, Clock, Pusher, Sealer};
+use crate::ports::{AppleBusinessFactory, AuthorityFactory, Clock, Pusher, Sealer};
 use crate::rules::{self, CertCase, CertPolicies, CertVerdict};
 use crate::settings::Settings;
 use crate::EventSignals;
@@ -13,7 +13,7 @@ use fc_store::{enrollments, PgConnection, PgPool};
 use sqlx::pool::PoolConnection;
 use sqlx::{Postgres, Transaction};
 use moka::future::Cache;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -76,6 +76,14 @@ pub(crate) struct Inner {
     pub authority_factory: OnceLock<Arc<dyn AuthorityFactory>>,
     /// The opened authority, loaded at start and reloaded when it is replaced.
     pub authority: ArcSwapOption<AuthorityHolder>,
+    /// Set once by the binary; without it Apple Business is not available (the use cases say so).
+    pub apple: OnceLock<Arc<dyn AppleBusinessFactory>>,
+    /// Opened Apple Business accounts by token id, each with what it was opened from (see `ade.rs`).
+    pub ade_clients: Mutex<HashMap<String, crate::ade::CachedClient>>,
+    /// Tokens this process is syncing now: a lease alone would let the same process start a second sync of one token.
+    pub ade_active: Mutex<HashSet<String>>,
+    /// Wakes the Apple Business worker (a sync was requested on this instance).
+    pub ade_wake: Notify,
 }
 
 /// The certificate a device request came with, as the edge read it, and the URL parameters it was sent to. Plain
@@ -155,6 +163,10 @@ impl App {
                 events: Arc::new(EventSignals::new()),
                 authority_factory: OnceLock::new(),
                 authority: ArcSwapOption::empty(),
+                apple: OnceLock::new(),
+                ade_clients: Mutex::new(HashMap::new()),
+                ade_active: Mutex::new(HashSet::new()),
+                ade_wake: Notify::new(),
             }),
         }
     }

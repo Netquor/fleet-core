@@ -79,6 +79,8 @@ pub enum DeviceEndpoint {
     Enroll,
     /// `/scep`.
     Scep,
+    /// `POST /enroll/ade/{profile}`: a device in Setup Assistant asking for the MDM enrollment profile.
+    EnrollAde,
 }
 
 impl DeviceEndpoint {
@@ -88,6 +90,7 @@ impl DeviceEndpoint {
             Self::Command => "command",
             Self::Enroll => "enroll",
             Self::Scep => "scep",
+            Self::EnrollAde => "enroll_ade",
         }
     }
 }
@@ -162,6 +165,16 @@ struct AnsweredLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct OutcomeLabels {
     outcome: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct PhaseLabels {
+    phase: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ChangeLabels {
+    change: &'static str,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -355,6 +368,18 @@ pub struct Metrics {
     event_batch_size: Histogram,
     event_heartbeats: Counter,
 
+    ade_tokens: Gauge,
+    ade_token_expiry: Seconds,
+    ade_sync_runs: Family<OutcomeLabels, Counter>,
+    ade_sync_pages: Family<PhaseLabels, Counter>,
+    ade_sync_seconds: Histogram,
+    ade_devices: Family<ChangeLabels, Counter>,
+    ade_cursor_restarts: Counter,
+    ade_assignments: Family<OutcomeLabels, Counter>,
+    ade_profile_defines: Family<OutcomeLabels, Counter>,
+    ade_enrollments: Family<OutcomeLabels, Counter>,
+    ade_tokens_expiring: Counter,
+
     listener_connected: Gauge,
     listener_reconnects: Counter,
     auth_cache_hits: Counter,
@@ -438,6 +463,17 @@ impl Metrics {
             event_batches_sent: reg!("event_batches_sent", "Non-empty batches sent over streams, by consumer.", Family::default()),
             event_batch_size: reg!("event_batch_size", "Events per batch sent.", Histogram::new(BATCH)),
             event_heartbeats: reg!("event_heartbeats", "Empty batches sent to keep idle streams open.", Counter::default()),
+            ade_tokens: reg!("ade_tokens", "Apple Business server tokens stored. Read from the database.", Gauge::default()),
+            ade_token_expiry: reg!("ade_token_expiry_seconds", "Seconds until the soonest Apple Business server token expires (negative once one has). 0 when there is none: read fleetcore_ade_tokens with it. Read from the database.", Seconds::default()),
+            ade_sync_runs: reg!("ade_sync_runs", "Apple Business sync runs by outcome (ok, busy, token_rejected, terms_not_signed, access_denied, unavailable, error).", Family::default()),
+            ade_sync_pages: reg!("ade_sync_pages", "Pages of devices received from Apple Business, by phase (fetch, sync).", Family::default()),
+            ade_sync_seconds: reg!("ade_sync_duration_seconds", "How long a sync run of one token took, when it did work.", Histogram::new([0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0, 1800.0])),
+            ade_devices: reg!("ade_devices_written", "Devices written by syncs, by change (added, modified, deleted).", Family::default()),
+            ade_cursor_restarts: reg!("ade_cursor_restarts", "Syncs that started over because Apple said the cursor was expired or invalid.", Counter::default()),
+            ade_assignments: reg!("ade_assignments", "Devices an assign call to Apple Business settled, by result (success, failed, not_accessible, throttled, removed, not_found).", Family::default()),
+            ade_profile_defines: reg!("ade_profile_defines", "Attempts to define an enrollment profile with Apple Business, by outcome (defined, unknown, refused, failed).", Family::default()),
+            ade_enrollments: reg!("ade_enrollments", "Requests of devices in Setup Assistant for the enrollment profile, by outcome (issued, unknown_serial, invalid).", Family::default()),
+            ade_tokens_expiring: reg!("ade_token_expiry_announcements", "ade_token_expiring events written by this instance.", Counter::default()),
             listener_connected: reg!("listener_connected", "1 while the LISTEN connection is up (the certificate cache is used only then).", Gauge::default()),
             listener_reconnects: reg!("listener_reconnects", "Times the LISTEN connection was lost and re-established.", Counter::default()),
             auth_cache_hits: reg!("auth_cache_hits", "Device requests whose certificate was accepted from the cache.", Counter::default()),
@@ -545,6 +581,46 @@ impl Metrics {
         self.events_appended.get_or_create(&KindLabels { kind: kind.as_str() }).inc();
     }
 
+    pub(crate) fn ade_sync_run(&self, outcome: &'static str) {
+        self.ade_sync_runs.get_or_create(&OutcomeLabels { outcome }).inc();
+    }
+
+    pub(crate) fn ade_page(&self, phase: &'static str) {
+        self.ade_sync_pages.get_or_create(&PhaseLabels { phase }).inc();
+    }
+
+    pub(crate) fn ade_sync_took(&self, took: Duration) {
+        self.ade_sync_seconds.observe(took.as_secs_f64());
+    }
+
+    pub(crate) fn ade_device_changes(&self, change: &'static str, n: usize) {
+        if n > 0 {
+            self.ade_devices.get_or_create(&ChangeLabels { change }).inc_by(n as u64);
+        }
+    }
+
+    pub(crate) fn ade_cursor_restart(&self) {
+        self.ade_cursor_restarts.inc();
+    }
+
+    pub(crate) fn ade_assigned(&self, outcome: &'static str, n: usize) {
+        if n > 0 {
+            self.ade_assignments.get_or_create(&OutcomeLabels { outcome }).inc_by(n as u64);
+        }
+    }
+
+    pub(crate) fn ade_profile_define(&self, outcome: &'static str) {
+        self.ade_profile_defines.get_or_create(&OutcomeLabels { outcome }).inc();
+    }
+
+    pub(crate) fn ade_enrollment(&self, outcome: &'static str) {
+        self.ade_enrollments.get_or_create(&OutcomeLabels { outcome }).inc();
+    }
+
+    pub(crate) fn ade_expiry_announced(&self, n: usize) {
+        self.ade_tokens_expiring.inc_by(n as u64);
+    }
+
     pub(crate) fn cache_hit(&self) {
         self.auth_cache_hits.inc();
     }
@@ -648,6 +724,24 @@ impl App {
         self.inner.metrics.build()
     }
 
+    /// Writes many events in the caller's transaction in one statement (in chunks), for work that changes many rows at
+    /// once. The readers are told by the same coalesced notification as for one event.
+    pub(crate) async fn append_events(&self, conn: &mut sqlx::PgConnection, events: &[fc_domain::Event]) -> Result<()> {
+        const CHUNK: usize = 2000;
+        for chunk in events.chunks(CHUNK) {
+            let shards = fc_store::events::append_many_quiet(conn, chunk).await?;
+            for e in chunk {
+                self.inner.metrics.event_appended(e.kind);
+            }
+            let mask = shards.iter().fold(0u64, |m, s| m | (1u64 << (*s as u32 % 64)));
+            self.inner.dirty_shards.fetch_or(mask, Ordering::AcqRel);
+        }
+        if !events.is_empty() {
+            self.inner.events_written.notify_one();
+        }
+        Ok(())
+    }
+
     /// Writes an event in the caller's transaction (see `fc_store::events::append`) and counts it by kind. It is counted
     /// when written: a transaction that then rolls back still counts, which the use cases do rarely.
     ///
@@ -714,6 +808,9 @@ impl App {
             lag.push(LagSample { shard, consumer, age_seconds: age.unwrap_or(0.0).max(0.0), behind });
         }
         m.publish_lag(&lag);
+        let (soonest, tokens) = fc_store::ade::expiry_stats(&mut c).await?;
+        m.ade_tokens.set(tokens);
+        m.ade_token_expiry.set(soonest.unwrap_or(0.0));
         Ok(())
     }
 }

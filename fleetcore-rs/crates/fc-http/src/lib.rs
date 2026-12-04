@@ -13,7 +13,7 @@ pub use config::HttpConfig;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::Router;
 use fc_app::App;
 use sha2::{Digest, Sha256};
@@ -71,6 +71,7 @@ pub fn build(app: App, cfg: HttpConfig) -> Result<Http, BuildError> {
         .route("/mdm", put(device::mdm).post(device::mdm))
         .route("/checkin", put(device::checkin).post(device::checkin))
         .route("/enroll", get(enroll::enroll))
+        .route("/enroll/ade/{profile}", post(enroll::enroll_ade))
         .route("/scep", get(enroll::scep).post(enroll::scep))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))

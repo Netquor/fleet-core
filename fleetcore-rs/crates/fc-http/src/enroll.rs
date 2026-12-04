@@ -22,6 +22,11 @@ use std::sync::Arc;
 /// and the management API's `Profile`. Returns the bytes, the link they were made for and whether they are signed.
 pub(crate) async fn profile_bytes(app: &App, code: Option<&str>) -> Result<(Vec<u8>, Option<String>, bool), AppError> {
     let h = app.handout_profile(code).await?;
+    encode_handout(app, h).await
+}
+
+/// A handed-out profile as bytes: encoded, and signed with the authority when the settings say so.
+async fn encode_handout(app: &App, h: fc_app::ProfileHandout) -> Result<(Vec<u8>, Option<String>, bool), AppError> {
     let plain = fc_apple::build_enrollment_profile(&h.profile).map_err(AppError::from)?;
     let bytes = if h.sign { app.sign_profile(plain).await? } else { plain };
     Ok((bytes, h.link_id, h.sign))
@@ -36,18 +41,22 @@ pub(crate) async fn enroll(State(s): State<Arc<Shared>>, RawQuery(query): RawQue
     tracked(&s, DeviceEndpoint::Enroll, enroll_profile(&s, query)).await
 }
 
+fn profile_response(bytes: Vec<u8>) -> Response {
+    (
+        [
+            (CONTENT_TYPE, HeaderValue::from_static(fc_apple::MOBILECONFIG_CONTENT_TYPE)),
+            (CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"enroll.mobileconfig\"")),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 async fn enroll_profile(s: &Shared, query: Option<String>) -> Response {
     let params = query_map(query.as_deref());
     match profile_bytes(&s.device, params.get("code").map(String::as_str)).await {
-        Ok((bytes, _, _)) => (
-            [
-                (CONTENT_TYPE, HeaderValue::from_static(fc_apple::MOBILECONFIG_CONTENT_TYPE)),
-                (CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"enroll.mobileconfig\"")),
-                (CACHE_CONTROL, HeaderValue::from_static("no-store")),
-            ],
-            bytes,
-        )
-            .into_response(),
+        Ok((bytes, _, _)) => profile_response(bytes),
         Err(AppError::NotFound(_)) => StatusCode::NOT_FOUND.into_response(),
         // What the operator still has to set up; it names no secret and tells nothing about any code.
         Err(AppError::NotConfigured(m)) => {
@@ -121,5 +130,102 @@ async fn scep_request(s: &Shared, method: Method, query: Option<String>, headers
             }
         }
         _ => StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
+/// Apple's root certificate (Apple Root CA), the anchor of the device certificate that signs an Automated Device Enrollment
+/// request. Shipped with the server; `ade.trust_roots_pem` replaces it for a test.
+const APPLE_ROOT_PEM: &str = include_str!("apple-root-ca.pem");
+
+/// The certificates in PEM text, as DER. Text that is not a certificate is skipped.
+fn pem_certificates(text: &str) -> Vec<Vec<u8>> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(BEGIN) {
+        let after = &rest[start + BEGIN.len()..];
+        let Some(end) = after.find(END) else { break };
+        let body: String = after[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        if let Ok(der) = STANDARD.decode(body) {
+            out.push(der);
+        }
+        rest = &after[end + END.len()..];
+    }
+    out
+}
+
+/// The roots a device certificate must chain to: Apple's, or the ones `ade.trust_roots_pem` names (which replace them).
+fn trust_roots(settings: &fc_app::Settings) -> Vec<Vec<u8>> {
+    match settings.text("ade.trust_roots_pem") {
+        "" => pem_certificates(APPLE_ROOT_PEM),
+        custom => pem_certificates(custom),
+    }
+}
+
+/// `POST /enroll/ade/{profile}`: what a device in Setup Assistant posts to the `url` of its DEP profile, its machine info
+/// in a CMS message signed by its own Apple-issued certificate. The signature is checked, then that the certificate
+/// chains to Apple's root (without that, anyone could name any serial number), then `fc-app` decides whether this
+/// serial number may enroll. Every refusal is 400, never 401: a 401 has meaning to a device.
+pub(crate) async fn enroll_ade(State(s): State<Arc<Shared>>, axum::extract::Path(profile): axum::extract::Path<String>, headers: HeaderMap, body: Body) -> Response {
+    tracked(&s, DeviceEndpoint::EnrollAde, ade_profile(&s, &profile, &headers, body)).await
+}
+
+async fn ade_profile(s: &Shared, profile: &str, headers: &HeaderMap, body: Body) -> Response {
+    let settings = s.app.settings();
+    let max = usize::try_from(settings.max_body_bytes()).unwrap_or(usize::MAX).min(1 << 20);
+    let body = match read_body(headers, body, max).await {
+        Ok(b) => b,
+        Err(status) => return status.into_response(),
+    };
+    let message = match fc_apple::decode_ade_message(&body) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::info!(error = %e, "an Automated Device Enrollment request was not understood");
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    };
+    if let Err(e) = fc_apple::verify_chain_to(&trust_roots(&settings), &message.certificates_der, &message.signer_der, time::OffsetDateTime::now_utc()) {
+        tracing::info!(error = %e, "an Automated Device Enrollment request is not signed by a certificate that chains to Apple's root");
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match s.device.ade_handout(profile, &message.request).await {
+        Ok(h) => match encode_handout(&s.device, h).await {
+            Ok((bytes, _, _)) => profile_response(bytes),
+            Err(e) => {
+                let status = status_of(&e);
+                tracing::warn!(status = status.as_u16(), error = %e, "the enrollment profile of an Automated Device Enrollment request could not be made");
+                with_retry_after(status.into_response())
+            }
+        },
+        Err(AppError::NotConfigured(m)) => {
+            tracing::warn!(reason = %m, "Automated Device Enrollment refused: the server is not set up for enrollment");
+            with_retry_after((StatusCode::SERVICE_UNAVAILABLE, [(CONTENT_TYPE, "text/plain; charset=utf-8")], m).into_response())
+        }
+        Err(e) => {
+            let status = status_of(&e);
+            if status.is_server_error() {
+                tracing::warn!(status = status.as_u16(), error = %e, "Automated Device Enrollment failed");
+            } else {
+                tracing::info!(status = status.as_u16(), error = %e, "Automated Device Enrollment refused");
+            }
+            with_retry_after(status.into_response())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apples_root_is_built_in_and_a_setting_replaces_it() {
+        let apple = pem_certificates(APPLE_ROOT_PEM);
+        assert_eq!(apple.len(), 1, "one certificate: Apple Root CA");
+        assert!(apple[0].len() > 1000 && apple[0][0] == 0x30, "DER");
+        assert!(pem_certificates("no certificate here").is_empty());
+        let two = format!("{APPLE_ROOT_PEM}\nnoise\n{APPLE_ROOT_PEM}");
+        assert_eq!(pem_certificates(&two).len(), 2);
+        assert!(pem_certificates("-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----").is_empty(), "undecodable text is skipped, never trusted");
     }
 }

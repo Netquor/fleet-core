@@ -172,6 +172,37 @@ pub(crate) fn classify(status: u16, retry_after: Option<&str>, body: &[u8], now:
     }
 }
 
+/// What a refused sign-in (`GET /session`, a 4xx) means. Apple documents no error for this call, so three cases are told
+/// apart by what the answer says and everything else is read as the token's own problem:
+///
+/// * the terms and conditions need accepting (`T_C_NOT_SIGNED`, whatever the status): an administrator must act in the
+///   portal, and replacing the token would not help;
+/// * the token's server may not do this (`ACCESS_DENIED`);
+/// * the request itself is wrong: a user agent Apple refuses, or an address or method it does not serve (404, 405, 406,
+///   415). That is a bug on this side, not a token that went bad, and stays [`DepError::Http`] with its status and code;
+/// * anything else (401, 403, a 400 with no code) is a rejected or expired token: [`DepError::Unauthorized`].
+///
+/// `classified` is what [`classify`] made of the answer; 429 and 5xx pass through unchanged.
+pub(crate) fn sign_in_refusal(status: u16, body: &[u8], classified: DepError) -> DepError {
+    if body_has(body, "T_C_NOT_SIGNED") {
+        return DepError::TermsNotSigned;
+    }
+    if body_has(body, "ACCESS_DENIED") {
+        return DepError::AccessDenied;
+    }
+    match classified {
+        DepError::Http { ref code, .. } => {
+            let about_the_request = matches!(code.as_deref(), Some("USER_AGENT_INVALID" | "USER_AGENT_MISSING")) || matches!(status, 404 | 405 | 406 | 415);
+            if about_the_request {
+                classified
+            } else {
+                DepError::Unauthorized
+            }
+        }
+        other => other,
+    }
+}
+
 /// `Retry-After` is whole seconds or an HTTP date (RFC 9110 section 10.2.3). Apple documents neither the header nor a
 /// 429; this is the generic rule. A date in the past is no wait at all.
 pub(crate) fn parse_retry_after(v: &str, now: SystemTime) -> Option<Duration> {
@@ -258,6 +289,27 @@ mod tests {
         assert!(!is_session_forbidden(403, b"T_C_NOT_SIGNED"));
         assert!(is_session_forbidden(403, b"FORBIDDEN"));
         assert!(!is_session_forbidden(401, b"FORBIDDEN"));
+    }
+
+    #[test]
+    fn a_refused_sign_in_is_told_apart() {
+        let signin = |status: u16, body: &[u8]| sign_in_refusal(status, body, classify(status, None, body));
+        // The token: 401, a bare 403 or 400.
+        for (status, body) in [(401, &b""[..]), (403, b"FORBIDDEN"), (400, b""), (403, b""), (400, b"INVALID_SIGNATURE")] {
+            assert_eq!(signin(status, body), DepError::Unauthorized, "{status} {body:?}");
+        }
+        // The terms, whatever the status.
+        for status in [400, 401, 403] {
+            assert_eq!(signin(status, b"T_C_NOT_SIGNED"), DepError::TermsNotSigned, "{status}");
+        }
+        assert_eq!(signin(403, b"ACCESS_DENIED"), DepError::AccessDenied);
+        // The request: not the token's fault.
+        assert!(matches!(signin(400, b"USER_AGENT_MISSING"), DepError::Http { status: 400, code: Some(c), .. } if c == "USER_AGENT_MISSING"));
+        for status in [404, 405, 406, 415] {
+            assert!(matches!(signin(status, b""), DepError::Http { .. }), "{status}");
+        }
+        // Not a client error at all.
+        assert!(matches!(signin(429, b""), DepError::RateLimited { .. }));
     }
 
     #[test]

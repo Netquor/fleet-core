@@ -11,6 +11,7 @@ rust-version = "1.88"
 [workspace.dependencies]
 fc-domain = { path = "crates/fc-domain" }
 fc-apple = { path = "crates/fc-apple" }
+fc-dep = { path = "crates/fc-dep" }
 fc-pki = { path = "crates/fc-pki" }
 fc-store = { path = "crates/fc-store" }
 fc-app = { path = "crates/fc-app" }

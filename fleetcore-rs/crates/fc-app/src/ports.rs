@@ -178,3 +178,93 @@ pub trait Authority: Send + Sync {
     /// Wraps `content` (a profile) in a CMS signature made with the authority's key.
     fn sign(&self, content: &[u8]) -> Result<Vec<u8>, String>;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Apple Business (Automated Device Enrollment). The HTTP client to Apple is volatile and outside, so it is a port: the
+// binary implements it with `fc-dep`, tests with a fake. The cryptography of the server token (the key pair Apple
+// encrypts it to, and opening the file Apple Business hands out) sits here too, since it is CPU-bound and needs no
+// fake of its own beyond what the tests make.
+// ---------------------------------------------------------------------------------------------------------------
+
+use fc_domain::ade::{AbError, AdePage, AdeProfileSettings, AssignResult};
+
+/// The organization and MDM server a token belongs to, from Apple's account call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AbAccount {
+    pub server_name: Option<String>,
+    pub server_uuid: Option<String>,
+    pub admin_id: Option<String>,
+    pub org_name: Option<String>,
+    pub org_email: Option<String>,
+    pub org_phone: Option<String>,
+    pub org_address: Option<String>,
+    pub org_id: Option<String>,
+    /// `edu`, `org` or `tvprovider`.
+    pub org_type: Option<String>,
+}
+
+/// What a profile is defined with: its name, the URL a device in Setup Assistant posts to, and the settings.
+#[derive(Debug, Clone)]
+pub struct AbProfileDefinition<'a> {
+    pub name: &'a str,
+    pub url: &'a str,
+    pub settings: &'a AdeProfileSettings,
+}
+
+/// The answer of an assign or remove call: a result per serial Apple named, and when it asked to wait.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AbAssignOutcome {
+    pub results: Vec<(String, AssignResult)>,
+    pub retry_after_seconds: Option<u64>,
+}
+
+/// One Apple Business account (one server token), opened. Cheap to share; it keeps its own session with Apple.
+#[async_trait]
+pub trait AppleBusiness: Send + Sync {
+    async fn account(&self) -> Result<AbAccount, AbError>;
+    /// A page of the full device list, from nothing or from the cursor of the previous page.
+    async fn fetch(&self, cursor: Option<&str>, limit: u32) -> Result<AdePage, AbError>;
+    /// The devices that changed since a cursor.
+    async fn sync(&self, cursor: &str, limit: u32) -> Result<AdePage, AbError>;
+    /// Defines a profile with Apple and returns its uuid. Not repeatable: after a failure whose outcome is unknown it
+    /// answers [`AbError::OutcomeUnknown`] and does not try again.
+    async fn define_profile(&self, p: &AbProfileDefinition<'_>) -> Result<String, AbError>;
+    /// At most 1000 serials.
+    async fn assign(&self, profile_uuid: &str, serials: &[String]) -> Result<AbAssignOutcome, AbError>;
+    /// At most 1000 serials.
+    async fn remove(&self, serials: &[String]) -> Result<AbAssignOutcome, AbError>;
+}
+
+/// How an account is reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbOptions {
+    /// `ade.api_url`.
+    pub base_url: String,
+    /// `ade.rate_limit_per_second`: calls per second to Apple for one token.
+    pub requests_per_second: u32,
+}
+
+/// A key pair for a server token: the certificate to upload to Apple Business and its private key (PKCS#8 DER).
+pub struct NewTokenKeys {
+    pub cert_der: Vec<u8>,
+    pub key_der: Zeroizing<Vec<u8>>,
+}
+
+/// What can be read from a decrypted server token without calling Apple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenFacts {
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+/// Makes key pairs, opens the server token files Apple Business hands out, and opens accounts.
+pub trait AppleBusinessFactory: Send + Sync {
+    /// A key pair and a self-signed certificate to upload to Apple Business. CPU-bound (RSA).
+    fn generate_keys(&self, common_name: &str, now: OffsetDateTime) -> Result<NewTokenKeys, String>;
+    /// Opens the `.p7m` file Apple Business hands out (S/MIME text or DER) with the key it was encrypted to. The result is
+    /// the token's text (JSON in Apple's wrapper), which holds secrets.
+    fn decrypt_token(&self, cert_der: &[u8], key_der: &[u8], file: &[u8]) -> Result<Zeroizing<Vec<u8>>, String>;
+    /// Reads a decrypted token. `Err` when it is not a server token.
+    fn inspect_token(&self, decrypted: &[u8]) -> Result<TokenFacts, String>;
+    /// An account client for a decrypted token.
+    fn open(&self, decrypted: &[u8], opts: &AbOptions) -> Result<Arc<dyn AppleBusiness>, AbError>;
+}

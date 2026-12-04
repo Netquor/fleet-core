@@ -203,6 +203,14 @@ fn header_name(s: &str) -> std::result::Result<(), &'static str> {
     }
 }
 
+fn pem_roots(s: &str) -> std::result::Result<(), &'static str> {
+    if s.contains("-----BEGIN CERTIFICATE-----") && s.contains("-----END CERTIFICATE-----") {
+        Ok(())
+    } else {
+        Err("use PEM certificates (-----BEGIN CERTIFICATE-----), or leave it empty for Apple's root")
+    }
+}
+
 fn public_url(s: &str) -> std::result::Result<(), &'static str> {
     fc_domain::link::check_public_url(s)
 }
@@ -336,6 +344,42 @@ pub static DEFINITIONS: &[SettingDef] = &[
     SettingDef::text("ca.common_name", "fleetcore Device CA", "The common name of the certificate authority. Used once, when the authority is created; changing it later changes nothing."),
     SettingDef::text("ca.organization", "fleetcore", "The organization of the certificate authority. Used once, when the authority is created; changing it later changes nothing."),
     SettingDef::int("ca.device_cert_days", 365, 1, 3650, "How many days a device certificate issued through SCEP is valid."),
+    SettingDef::seconds(
+        "ade.sync_interval_seconds",
+        900,
+        30,
+        86_400,
+        "How often each Apple Business server token's device list is synced. Apple keeps a sync cursor for seven days, so a longer interval would make every sync start over. A sync can also be requested at once (AppleBusinessService/SyncNow).",
+    ),
+    SettingDef::int("ade.page_size", 1000, 1, 1000, "Devices asked of Apple Business per page when syncing. Apple's maximum is 1000."),
+    SettingDef::boolean(
+        "ade.auto_assign",
+        true,
+        "Assign a token's default enrollment profile to devices that Apple Business newly lists with no profile, for the tokens that have one set up with auto-assign. Off: no token assigns automatically.",
+    ),
+    SettingDef::choice(
+        "ade.unknown_serials",
+        "refuse",
+        &["refuse", "allow"],
+        "What happens when a device in Setup Assistant asks for the enrollment profile with a serial number that the token's device list does not hold. refuse: it gets none (400). allow: it is enrolled anyway, so a device Apple has not told fleetcore about yet can still enroll; the sync catches up.",
+    ),
+    SettingDef::int("ade.expiry_warning_days", 30, 1, 365, "A server token that expires within this many days is announced with an ade_token_expiring event, once a day until it is replaced."),
+    SettingDef::text("ade.api_url", "https://mdmenrollment.apple.com", "The address of Apple's Device Enrollment API. Change it only to reach a test server. A change applies to the next call.")
+        .starting_with(&["https://", "http://"]),
+    SettingDef::int(
+        "ade.rate_limit_per_second",
+        1,
+        1,
+        100,
+        "How many calls per second fleetcore makes to Apple Business for one server token (a burst of five is allowed first). Apple documents no rate limit; the default is slow enough that paging a large device list does not look like a burst.",
+    ),
+    SettingDef::text(
+        "ade.trust_roots_pem",
+        "",
+        "PEM certificates that the device certificate of an Automated Device Enrollment request must chain to. Empty: Apple's root certificate, built in. Set it only to test with devices that do not come from Apple. It replaces the built-in root. At most 2048 characters.",
+    )
+    .empty_ok()
+    .checked(pem_roots),
     SettingDef::int("push.batch", 500, 1, 5000, "Wake-ups one instance claims and sends per round."),
     SettingDef::seconds(
         "push.lease_seconds",

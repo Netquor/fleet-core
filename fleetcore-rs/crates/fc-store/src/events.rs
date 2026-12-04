@@ -70,6 +70,35 @@ pub async fn append_quiet(conn: &mut PgConnection, e: &Event) -> Result<(u64, i6
     Ok((parse_txid(&txid)?, row.try_get("seq")?))
 }
 
+/// Writes many events in the caller's transaction in one statement and sends no notification (see [`append_quiet`]).
+/// Returns the shards written, for [`notify_shards`]. An empty slice writes nothing.
+pub async fn append_many_quiet(conn: &mut PgConnection, events: &[Event]) -> Result<Vec<i16>> {
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+    let shards: Vec<i16> = events.iter().map(|e| shard_of(&e.enrollment_id) as i16).collect();
+    let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+    let ids: Vec<&str> = events.iter().map(|e| e.enrollment_id.as_str()).collect();
+    let payloads: Vec<&serde_json::Value> = events.iter().map(|e| &e.payload).collect();
+    // `WITH ORDINALITY` keeps the input order: sequence numbers follow it, so one device's events stay in order.
+    sqlx::query(
+        "INSERT INTO events (shard, kind, enrollment_id, payload)
+         SELECT shard, kind, enrollment_id, payload
+         FROM unnest($1::int2[], $2::text[], $3::text[], $4::jsonb[]) WITH ORDINALITY AS t(shard, kind, enrollment_id, payload, n)
+         ORDER BY n",
+    )
+    .bind(&shards)
+    .bind(&kinds)
+    .bind(&ids)
+    .bind(&payloads)
+    .execute(conn)
+    .await?;
+    let mut written = shards;
+    written.sort_unstable();
+    written.dedup();
+    Ok(written)
+}
+
 /// Notifies the readers of these shards (one notification each) in a statement of its own.
 pub async fn notify_shards(conn: &mut PgConnection, shards: &[i16]) -> Result<()> {
     if shards.is_empty() {

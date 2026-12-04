@@ -496,9 +496,8 @@ impl DepClient {
                 }
             }
             let mut f = self.failure(&raw);
-            // Any refusal of the signature is the token's problem; the terms-and-conditions case keeps its own name.
-            if matches!(f.err, DepError::Http { status: 400..=499, .. }) {
-                f.err = DepError::Unauthorized;
+            if (400..500).contains(&raw.status) {
+                f.err = crate::error::sign_in_refusal(raw.status, &raw.body, f.err);
             }
             return Err(f);
         }

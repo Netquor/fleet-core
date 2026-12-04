@@ -408,3 +408,32 @@ async fn the_base_url_is_validated() {
     assert!(DepClient::new(DepConfig::default(), t).is_ok());
     assert_eq!(DepConfig::default().base_url, "https://mdmenrollment.apple.com");
 }
+
+#[tokio::test]
+async fn a_refused_sign_in_says_why() {
+    // (status, body, what the caller must be able to tell)
+    let cases: [(u16, &str, DepError); 5] = [
+        (401, "", DepError::Unauthorized),
+        (403, "T_C_NOT_SIGNED", DepError::TermsNotSigned),
+        (403, "ACCESS_DENIED", DepError::AccessDenied),
+        (400, "", DepError::Unauthorized),
+        (403, "FORBIDDEN", DepError::Unauthorized),
+    ];
+    for (status, body, want) in cases {
+        let m = mock().await;
+        m.with(|i| i.session_refusal = Some((status, body.to_owned())));
+        let c = DepClient::new(DepConfig { base_url: m.url(), retry: fc_dep::RetryPolicy::none(), ..DepConfig::default() }, token_with(AS)).unwrap();
+        let e = c.account_detail().await.unwrap_err();
+        assert_eq!(e, want, "{status} {body}");
+        assert!(m.api_requests().is_empty(), "no API call without a session");
+        assert!(e.needs_operator());
+    }
+    // A refusal about the request itself is not the token's fault and is not read as such.
+    let m = mock().await;
+    m.with(|i| i.session_refusal = Some((400, "USER_AGENT_INVALID".to_owned())));
+    let c = DepClient::new(DepConfig { base_url: m.url(), retry: fc_dep::RetryPolicy::none(), ..DepConfig::default() }, token_with(AS)).unwrap();
+    match c.account_detail().await.unwrap_err() {
+        DepError::Http { status: 400, code: Some(c), .. } => assert_eq!(c, "USER_AGENT_INVALID"),
+        e => panic!("{e:?}"),
+    }
+}

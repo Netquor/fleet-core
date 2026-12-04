@@ -82,11 +82,39 @@ pub struct ProfileHandout {
     pub link_id: Option<String>,
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+/// What an enrollment profile is built from: see [`App::handout_context`].
+pub(crate) struct HandoutContext {
+    pub settings: Arc<Settings>,
+    pub public: String,
+    pub authority: Arc<dyn Authority>,
+    pub topic: String,
+}
+
+impl HandoutContext {
+    /// A device enrollment profile with a one-use SCEP challenge. `params` ride in the query of its MDM and check-in URLs,
+    /// so every request the device makes carries them.
+    pub(crate) fn profile(&self, challenge: String, params: &Params) -> Result<EnrollmentProfile> {
+        let s = &self.settings;
+        let identifier = nonempty(s.text("enroll.profile_identifier"))
+            .map(str::to_owned)
+            .or_else(|| link::default_profile_identifier(&self.public))
+            .ok_or_else(|| AppError::NotConfigured("server.public_url has no host".into()))?;
+        let mut scep = ScepSettings::new(format!("{}/scep", self.public), challenge);
+        scep.ca_fingerprint = Some(self.authority.fingerprint_sha1());
+        let mut profile = EnrollmentProfile::new_scep(identifier, s.text("enroll.organization").trim(), self.topic.clone(), link::with_query(&format!("{}/mdm", self.public), params), scep);
+        profile.check_in_url = Some(link::with_query(&format!("{}/checkin", self.public), params));
+        // A device that signs its requests is what makes this work behind any proxy (see `device.cert_source`).
+        profile.sign_message = s.cert_source() == "signature";
+        profile.validate()?;
+        Ok(profile)
+    }
+}
+
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f).await.map_err(|e| AppError::Internal(format!("a cryptography task failed: {e}")))
 }
 
-fn random_token(uuids: usize) -> String {
+pub(crate) fn random_token(uuids: usize) -> String {
     (0..uuids).map(|_| uuid::Uuid::new_v4().simple().to_string()).collect()
 }
 
@@ -284,24 +312,8 @@ impl App {
     /// (`server.public_url`, a push certificate, the authority) is `NotConfigured` and is checked first, so a
     /// misconfigured server does not burn the code.
     pub async fn handout_profile(&self, code: Option<&str>) -> Result<ProfileHandout> {
-        self.ensure_settings().await?;
-        let s: Arc<Settings> = self.settings();
-        let public = s.public_url().to_owned();
-        if public.is_empty() {
-            return Err(AppError::NotConfigured("enrollment is not set up: set server.public_url to the address devices use to reach this server".into()));
-        }
-        let ca = self.authority_port()?;
-        let topic = {
-            let mut c = self.acquire().await?;
-            match push_certs::get(&mut c, None).await {
-                Ok(Some(p)) => p.topic,
-                Ok(None) => return Err(AppError::NotConfigured("enrollment is not set up: store the push certificate first (PushCertService/Put)".into())),
-                Err(fc_store::StoreError::Ambiguous(_)) => {
-                    return Err(AppError::NotConfigured("enrollment is not set up: more than one push certificate is stored".into()));
-                }
-                Err(e) => return Err(e.into()),
-            }
-        };
+        let ctx = self.handout_context().await?;
+        let s = ctx.settings.clone();
         let code = match code {
             Some(c) if !c.is_empty() => Some(c),
             Some(_) => return Err(AppError::NotFound("enrollment code".into())),
@@ -322,26 +334,34 @@ impl App {
             // Dropping the transaction gives the use back.
             return Err(AppError::NotConfigured("this enrollment mode is not available yet: only device enrollment is".into()));
         }
-        let identifier = nonempty(s.text("enroll.profile_identifier"))
-            .map(str::to_owned)
-            .or_else(|| link::default_profile_identifier(&public))
-            .ok_or_else(|| AppError::NotConfigured("server.public_url has no host".into()))?;
-        let mut scep = ScepSettings::new(format!("{public}/scep"), challenge);
-        scep.ca_fingerprint = Some(ca.fingerprint_sha1());
-        let mut profile = EnrollmentProfile::new_scep(
-            identifier,
-            s.text("enroll.organization").trim(),
-            topic,
-            link::with_query(&format!("{public}/mdm"), &handed.params),
-            scep,
-        );
-        profile.check_in_url = Some(link::with_query(&format!("{public}/checkin"), &handed.params));
-        // A device that signs its requests is what makes this work behind any proxy (see `device.cert_source`).
-        profile.sign_message = s.cert_source() == "signature";
-        profile.validate()?;
+        let profile = ctx.profile(challenge, &handed.params)?;
         tx.commit().await?;
         let link_id = (!handed.link_id.is_empty()).then_some(handed.link_id);
         Ok(ProfileHandout { profile, sign: s.get_bool("enroll.sign_profiles").unwrap_or(true), link_id })
+    }
+
+    /// What every enrollment profile needs and the server may still lack: the address devices use, the authority and the
+    /// push topic. Checked before anything is spent, so a server that is not set up burns nothing.
+    pub(crate) async fn handout_context(&self) -> Result<HandoutContext> {
+        self.ensure_settings().await?;
+        let settings: Arc<Settings> = self.settings();
+        let public = settings.public_url().to_owned();
+        if public.is_empty() {
+            return Err(AppError::NotConfigured("enrollment is not set up: set server.public_url to the address devices use to reach this server".into()));
+        }
+        let authority = self.authority_port()?;
+        let topic = {
+            let mut c = self.acquire().await?;
+            match push_certs::get(&mut c, None).await {
+                Ok(Some(p)) => p.topic,
+                Ok(None) => return Err(AppError::NotConfigured("enrollment is not set up: store the push certificate first (PushCertService/Put)".into())),
+                Err(fc_store::StoreError::Ambiguous(_)) => {
+                    return Err(AppError::NotConfigured("enrollment is not set up: more than one push certificate is stored".into()));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        Ok(HandoutContext { settings, public, authority, topic })
     }
 
     // -----------------------------------------------------------------------------------------------------------
@@ -411,7 +431,7 @@ impl App {
                 return Ok(Err((ScepFail::BadRequest, "the certificate request cannot be served")));
             }
         };
-        self.record_issued(&mut tx, req, &cert, consumed.link_id.as_deref(), None, None).await?;
+        self.record_issued(&mut tx, req, &cert, consumed.link_id.as_deref(), None, None, &consumed.params).await?;
         tx.commit().await?;
         tracing::info!(transaction = %req.transaction_id, serial = %cert.serial_hex, "certificate issued");
         Ok(Ok(cert))
@@ -447,7 +467,7 @@ impl App {
                 return Ok(Err((ScepFail::BadRequest, "the certificate request cannot be served")));
             }
         };
-        self.record_issued(&mut tx, req, &cert, old.link_id.as_deref(), old.enrollment_id.as_ref(), Some(&old.serial)).await?;
+        self.record_issued(&mut tx, req, &cert, old.link_id.as_deref(), old.enrollment_id.as_ref(), Some(&old.serial), &Params::new()).await?;
         if let Some(device) = &old.enrollment_id {
             // The device keeps speaking: its next request with the new certificate needs no new Authenticate.
             certs::associate_renewal(&mut tx, device, &cert.sha256).await?;
@@ -460,6 +480,7 @@ impl App {
         Ok(Ok(cert))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn record_issued(
         &self,
         tx: &mut fc_store::PgConnection,
@@ -468,6 +489,7 @@ impl App {
         link_id: Option<&str>,
         enrollment_id: Option<&EnrollmentId>,
         renewed_from: Option<&str>,
+        challenge_params: &Params,
     ) -> Result<()> {
         let cn = req.common_name.clone().unwrap_or_default();
         certs::insert(
@@ -477,7 +499,7 @@ impl App {
         .await?;
         let params = match link_id {
             Some(l) => links::get(tx, l).await?.map(|l| l.params).unwrap_or_default(),
-            None => Params::new(),
+            None => challenge_params.clone(),
         };
         let payload = json!({
             "serial": cert.serial_hex, "sha256": hex(&cert.sha256), "subject": cert.subject, "common_name": cn,

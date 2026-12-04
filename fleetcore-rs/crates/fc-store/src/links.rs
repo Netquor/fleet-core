@@ -183,9 +183,17 @@ pub async fn take_use(conn: &mut PgConnection, code: &str, challenge: &str, chal
 
 /// Stores a challenge that belongs to no link: open enrollment.
 pub async fn put_open_challenge(conn: &mut PgConnection, challenge: &str, challenge_secs: f64) -> Result<()> {
-    sqlx::query(&format!("INSERT INTO scep_challenges (hash, link_id, expires_at) VALUES ({}, NULL, now() + make_interval(secs => $2))", challenge_hash!("$1")))
+    put_challenge(conn, challenge, challenge_secs, &Params::new()).await
+}
+
+/// Stores a challenge that belongs to no link and carries `params` (what the profile it was made for put in its URLs),
+/// which the certificate it buys records. Used by Automated Device Enrollment.
+pub async fn put_challenge(conn: &mut PgConnection, challenge: &str, challenge_secs: f64, params: &Params) -> Result<()> {
+    let params = serde_json::to_value(params).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+    sqlx::query(&format!("INSERT INTO scep_challenges (hash, link_id, expires_at, params) VALUES ({}, NULL, now() + make_interval(secs => $2), $3)", challenge_hash!("$1")))
         .bind(challenge)
         .bind(challenge_secs)
+        .bind(params)
         .execute(conn)
         .await?;
     Ok(())
@@ -196,6 +204,8 @@ pub async fn put_open_challenge(conn: &mut PgConnection, challenge: &str, challe
 pub struct Consumed {
     /// The link the challenge was made for; `None` for an open enrollment.
     pub link_id: Option<String>,
+    /// What the profile the challenge was made for carried in its URLs, when it was not made for a link.
+    pub params: Params,
 }
 
 /// Uses the challenge up if it exists and has not expired. One `DELETE ... RETURNING`: of two requests presenting the
@@ -203,11 +213,15 @@ pub struct Consumed {
 /// first rolled back, which is the point of consuming inside the issuing transaction). A challenge of a link that
 /// has been revoked is deleted with the link, so it is not found.
 pub async fn consume_challenge(conn: &mut PgConnection, challenge: &str) -> Result<Option<Consumed>> {
-    let row = sqlx::query(&format!("DELETE FROM scep_challenges WHERE hash = {} AND expires_at > now() RETURNING link_id", challenge_hash!("$1")))
+    let row = sqlx::query(&format!("DELETE FROM scep_challenges WHERE hash = {} AND expires_at > now() RETURNING link_id, params", challenge_hash!("$1")))
         .bind(challenge)
         .fetch_optional(conn)
         .await?;
-    row.map(|r| Ok(Consumed { link_id: r.try_get("link_id")? })).transpose()
+    row.map(|r| {
+        let params: serde_json::Value = r.try_get("params")?;
+        Ok(Consumed { link_id: r.try_get("link_id")?, params: serde_json::from_value(params).map_err(|e| StoreError::Corrupt(format!("challenge params: {e}")))? })
+    })
+    .transpose()
 }
 
 /// Deletes expired challenges and links that expired (or were revoked) more than `grace_secs` ago. Returns how many

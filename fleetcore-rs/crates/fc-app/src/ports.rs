@@ -45,3 +45,16 @@ pub trait Sealer: Send + Sync {
     fn seal(&self, plain: &[u8]) -> Vec<u8>;
     fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError>;
 }
+
+/// An APNs certificate and its key, opened, as PEM.
+#[derive(Clone)]
+pub struct PushIdentity {
+    pub cert_pem: String,
+    pub key_pem: String,
+}
+
+/// Where the pusher gets the certificate for a topic. Implemented over the store (and the sealer) by the binary.
+#[async_trait]
+pub trait PushCertSource: Send + Sync {
+    async fn identity(&self, topic: &str) -> Option<PushIdentity>;
+}

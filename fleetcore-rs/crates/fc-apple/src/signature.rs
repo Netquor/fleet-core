@@ -1,7 +1,7 @@
 //! The `Mdm-Signature` header: base64 of a detached CMS SignedData over the request body (Apple, "Pass an Identity
 //! Certificate Through a Proxy"). The device signs with its identity certificate, which rides inside the message.
 //!
-//! Verified: RSA PKCS#1 v1.5 and ECDSA P-256, with SHA-1, SHA-256, SHA-384 or SHA-512, with or without signed
+//! Verified: RSA PKCS#1 v1.5 and ECDSA P-256 and P-384 (the curves of Apple's hardware-bound keys), with SHA-1, SHA-256, SHA-384 or SHA-512, with or without signed
 //! attributes. Not verified: RSASSA-PSS, other curves, EdDSA. The signer's certificate is NOT validated against any
 //! authority here (no chain, no dates); the caller decides whether it is trusted.
 
@@ -28,6 +28,7 @@ const SUBJECT_KEY_ID: Oid = Oid::new_unwrap("2.5.29.14");
 const RSA_ENCRYPTION: Oid = Oid::new_unwrap("1.2.840.113549.1.1.1");
 const EC_PUBLIC_KEY: Oid = Oid::new_unwrap("1.2.840.10045.2.1");
 const P256: Oid = Oid::new_unwrap("1.2.840.10045.3.1.7");
+const P384: Oid = Oid::new_unwrap("1.3.132.0.34");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hash {
@@ -144,12 +145,17 @@ fn verify_with_key(cert: &Certificate, family: Family, hash: Hash, digest: &Dige
         }
         Family::Ecdsa if key_oid == EC_PUBLIC_KEY => {
             let curve = spki.algorithm.parameters.as_ref().and_then(|p| p.decode_as::<Oid>().ok());
-            if curve != Some(P256) {
-                return Err(E::Unsupported("EC curve other than P-256".into()));
+            if curve == Some(P256) {
+                let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(key_bits).map_err(|e| E::BadKey(e.to_string()))?;
+                let sig = p256::ecdsa::Signature::from_der(sig).map_err(|_| E::BadSignature)?;
+                key.verify_prehash(digest.as_slice(), &sig).map_err(|_| E::BadSignature)
+            } else if curve == Some(P384) {
+                let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(key_bits).map_err(|e| E::BadKey(e.to_string()))?;
+                let sig = p384::ecdsa::Signature::from_der(sig).map_err(|_| E::BadSignature)?;
+                key.verify_prehash(digest.as_slice(), &sig).map_err(|_| E::BadSignature)
+            } else {
+                Err(E::Unsupported("EC curve other than P-256 and P-384".into()))
             }
-            let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(key_bits).map_err(|e| E::BadKey(e.to_string()))?;
-            let sig = p256::ecdsa::Signature::from_der(sig).map_err(|_| E::BadSignature)?;
-            key.verify_prehash(digest.as_slice(), &sig).map_err(|_| E::BadSignature)
         }
         _ => Err(E::Unsupported("signature algorithm does not match the certificate's key type".into())),
     }

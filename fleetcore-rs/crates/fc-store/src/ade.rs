@@ -573,9 +573,11 @@ pub struct Profile {
     pub created_at: OffsetDateTime,
     pub created_by: String,
     pub updated_at: OffsetDateTime,
+    /// How devices of this profile get their identity certificate; `None`: the `enroll.identity_source` setting.
+    pub identity_source: Option<fc_domain::IdentityKind>,
 }
 
-const PROFILE_COLUMNS: &str = "id, token_id, name, settings, apple_uuid, define_state, define_attempts, define_attempted_at, define_message, created_at, created_by, updated_at";
+const PROFILE_COLUMNS: &str = "id, token_id, name, settings, apple_uuid, define_state, define_attempts, define_attempted_at, define_message, created_at, created_by, updated_at, identity_source";
 
 fn profile_from(r: &PgRow) -> Result<Profile> {
     let state: String = r.try_get("define_state")?;
@@ -593,7 +595,17 @@ fn profile_from(r: &PgRow) -> Result<Profile> {
         created_at: r.try_get("created_at")?,
         created_by: r.try_get("created_by")?,
         updated_at: r.try_get("updated_at")?,
+        identity_source: r
+            .try_get::<Option<String>, _>("identity_source")?
+            .map(|s| fc_domain::IdentityKind::parse(&s).ok_or_else(|| StoreError::Corrupt(format!("identity source {s:?}"))))
+            .transpose()?,
     })
+}
+
+/// Sets how devices of the profile get their identity certificate (`None`: follow the setting).
+pub async fn set_profile_identity(conn: &mut PgConnection, id: &str, source: Option<fc_domain::IdentityKind>) -> Result<()> {
+    sqlx::query("UPDATE ade_profiles SET identity_source = $2, updated_at = now() WHERE id = $1").bind(id).bind(source.map(fc_domain::IdentityKind::as_str)).execute(conn).await?;
+    Ok(())
 }
 
 pub async fn create_profile(conn: &mut PgConnection, id: &str, token_id: &str, name: &str, settings: &AdeProfileSettings, by: &str) -> Result<Profile> {

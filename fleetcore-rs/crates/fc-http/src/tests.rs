@@ -201,3 +201,33 @@ fn url_parameters_are_read_with_bounds() {
     assert_eq!(url_params(Some(&many)).len(), 32);
     assert!(url_params(Some(&"a=b&".repeat(2000))).is_empty(), "a query that is too long is ignored");
 }
+
+#[tokio::test]
+async fn acme_and_account_driven_enrollment_say_so_when_they_are_not_set_up() {
+    let r = router();
+    // No public URL, no ACME cryptography: a problem document and 503, with a nonce so a client can go on once it is set up.
+    for path in ["/acme/directory"] {
+        let resp = r.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/problem+json");
+        assert!(resp.headers().contains_key("replay-nonce"));
+    }
+    let resp = r.clone().oneshot(Request::post("/acme/new-order").header(header::CONTENT_TYPE, "application/jose+json").body(Body::from("{}")).unwrap()).await.unwrap();
+    assert!(resp.status() == StatusCode::SERVICE_UNAVAILABLE || resp.status() == StatusCode::BAD_REQUEST);
+    assert!(resp.headers().contains_key("replay-nonce"), "an error answer carries a nonce too");
+    // An ACME resource takes POST only; the nonce resource takes HEAD and GET.
+    assert_eq!(r.clone().oneshot(Request::get("/acme/new-order").body(Body::empty()).unwrap()).await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
+    // The ACME endpoints do not take the API key: a request without one is answered by ACME, not refused for it.
+    assert_ne!(r.clone().oneshot(Request::post("/acme/new-account").body(Body::from("{}")).unwrap()).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_account_driven_endpoints_never_answer_a_device_with_401_but_the_one_challenge() {
+    let r = router();
+    // Not served without the database to read the settings from: 503, never 401.
+    for (method, path) in [("GET", "/.well-known/com.apple.remotemanagement"), ("GET", "/enroll/account/authenticate"), ("POST", "/enroll/account/byod"), ("POST", "/enroll/account/adde")] {
+        let req = Request::builder().method(method).uri(path).body(Body::from("<plist/>")).unwrap();
+        let resp = r.clone().oneshot(req).await.unwrap();
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+}

@@ -19,6 +19,12 @@ rsa = "0.9"
 sha1 = { version = "0.10", features = ["oid"] }
 sha2 = { workspace = true, features = ["oid"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+# P-384 is the curve of Apple's Enterprise Attestation roots and of the larger hardware-bound keys. The 0.13 line shares
+# ecdsa 0.16 and elliptic-curve 0.13 with p256 above; 0.14 is the next RustCrypto generation (der 0.8) and does not mix.
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+# Decodes the attestation object (CBOR) a device sends in the device-attest-01 challenge.
+ciborium = "0.2"
+serde_json.workspace = true
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc", "std"] }
 des = "0.8"
@@ -33,3 +39,4 @@ test-util = []
 [dev-dependencies]
 fc-pki = { path = ".", features = ["test-util"] }
 tiny_http = "0.12"
+rcgen = "0.14"

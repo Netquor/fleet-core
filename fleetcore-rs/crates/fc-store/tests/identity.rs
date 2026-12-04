@@ -12,11 +12,13 @@ use fc_store::{authority, cert_auth, enrollments};
 use std::time::Duration;
 use time::OffsetDateTime;
 
+const EMPTY_ORIGIN: serde_json::Value = serde_json::Value::Null;
+
 /// The authority table has one row for the whole database: tests that touch it run one at a time.
 static AUTHORITY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn new_link<'a>(id: &'a str, code: &'a str, mode: &'a EnrollmentMode, params: &'a Params, max_uses: i32, secs: f64) -> NewLink<'a> {
-    NewLink { id, code, mode, params, max_uses, expires_in_secs: secs, created_by: "test", note: "" }
+    NewLink { id, code, mode, params, max_uses, expires_in_secs: secs, created_by: "test", note: "", identity_source: None }
 }
 
 async fn mint(pool: &fc_store::PgPool, max_uses: i32, secs: f64) -> (String, String) {
@@ -92,11 +94,11 @@ async fn a_code_is_found_by_its_hash_and_spent_use_by_use() {
     assert_eq!(stored.len(), 32, "only a hash is stored");
     assert!(!stored.windows(code.len()).any(|w| w == code.as_bytes()));
 
-    assert!(links::take_use(&mut c, "no-such-code", "ch", 60.0).await.unwrap().is_none());
-    let one = links::take_use(&mut c, &code, &uniq("ch"), 60.0).await.unwrap().unwrap();
+    assert!(links::take_use(&mut c, "no-such-code", "ch", 60.0, fc_domain::IdentityKind::Scep).await.unwrap().is_none());
+    let one = links::take_use(&mut c, &code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap().unwrap();
     assert_eq!(one.link_id, id);
-    links::take_use(&mut c, &code, &uniq("ch"), 60.0).await.unwrap().unwrap();
-    assert!(links::take_use(&mut c, &code, &uniq("ch"), 60.0).await.unwrap().is_none(), "used up");
+    links::take_use(&mut c, &code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap().unwrap();
+    assert!(links::take_use(&mut c, &code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap().is_none(), "used up");
     let l = links::get(&mut c, &id).await.unwrap().unwrap();
     assert_eq!((l.state, l.uses), (LinkState::UsedUp, 2));
 }
@@ -111,7 +113,7 @@ async fn two_requests_cannot_both_take_the_last_use() {
             let (pool, code) = (pool.clone(), code.clone());
             tasks.push(tokio::spawn(async move {
                 let mut tx = pool.begin().await.unwrap();
-                let got = links::take_use(&mut tx, &code, &uniq("ch"), 60.0).await.unwrap();
+                let got = links::take_use(&mut tx, &code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap();
                 tx.commit().await.unwrap();
                 got.is_some()
             }));
@@ -134,7 +136,7 @@ async fn a_challenge_works_once_even_when_two_devices_race_for_it() {
         let challenge = uniq("challenge");
         {
             let mut c = pool.acquire().await.unwrap();
-            links::take_use(&mut c, &code, &challenge, 600.0).await.unwrap().unwrap();
+            links::take_use(&mut c, &code, &challenge, 600.0, fc_domain::IdentityKind::Scep).await.unwrap().unwrap();
         }
         let mut tasks = Vec::new();
         for _ in 0..8 {
@@ -167,7 +169,7 @@ async fn a_challenge_consumed_in_a_transaction_that_rolls_back_is_still_there() 
     let (_, code) = mint(&pool, 1, 600.0).await;
     let challenge = uniq("challenge");
     let mut c = pool.acquire().await.unwrap();
-    links::take_use(&mut c, &code, &challenge, 600.0).await.unwrap().unwrap();
+    links::take_use(&mut c, &code, &challenge, 600.0, fc_domain::IdentityKind::Scep).await.unwrap().unwrap();
     {
         let mut tx = pool.begin().await.unwrap();
         assert!(links::consume_challenge(&mut tx, &challenge).await.unwrap().is_some());
@@ -182,12 +184,12 @@ async fn codes_and_challenges_expire() {
     let (id, code) = mint(&pool, 3, 0.4).await;
     let mut c = pool.acquire().await.unwrap();
     let challenge = uniq("challenge");
-    links::take_use(&mut c, &code, &challenge, 600.0).await.unwrap().unwrap();
+    links::take_use(&mut c, &code, &challenge, 600.0, fc_domain::IdentityKind::Scep).await.unwrap().unwrap();
     let expiry: OffsetDateTime = sqlx::query_scalar("SELECT expires_at FROM scep_challenges WHERE link_id = $1").bind(&id).fetch_one(&pool).await.unwrap();
     let link_expiry = links::get(&mut c, &id).await.unwrap().unwrap().expires_at;
     assert_eq!(expiry, link_expiry, "a challenge never outlives its code");
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert!(links::take_use(&mut c, &code, &uniq("ch"), 60.0).await.unwrap().is_none(), "expired code");
+    assert!(links::take_use(&mut c, &code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap().is_none(), "expired code");
     assert!(links::consume_challenge(&mut c, &challenge).await.unwrap().is_none(), "expired challenge");
     assert_eq!(links::get(&mut c, &id).await.unwrap().unwrap().state, LinkState::Expired);
 
@@ -214,12 +216,12 @@ async fn revoking_a_code_stops_it_and_its_unused_challenges() {
     let (id, code) = mint(&pool, 5, 600.0).await;
     let mut c = pool.acquire().await.unwrap();
     let challenge = uniq("challenge");
-    links::take_use(&mut c, &code, &challenge, 600.0).await.unwrap().unwrap();
+    links::take_use(&mut c, &code, &challenge, 600.0, fc_domain::IdentityKind::Scep).await.unwrap().unwrap();
     assert_eq!(links::revoke(&mut c, &id, "alice").await.unwrap(), Some(true));
     assert_eq!(links::revoke(&mut c, &id, "alice").await.unwrap(), Some(false), "repeatable");
     assert_eq!(links::revoke(&mut c, "no-such-link", "alice").await.unwrap(), None);
     assert!(links::consume_challenge(&mut c, &challenge).await.unwrap().is_none(), "the unused challenge went with the code");
-    assert!(links::take_use(&mut c, &code, &uniq("ch"), 60.0).await.unwrap().is_none());
+    assert!(links::take_use(&mut c, &code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap().is_none());
     let l = links::get(&mut c, &id).await.unwrap().unwrap();
     assert_eq!((l.state, l.revoked_by.as_str()), (LinkState::Revoked, "alice"));
 }
@@ -255,7 +257,7 @@ async fn params_and_mode_round_trip() {
     let (id, code) = (uniq("link"), uniq("code"));
     let mut c = pool.acquire().await.unwrap();
     links::create(&mut c, &new_link(&id, &code, &mode, &params, 1, 60.0)).await.unwrap();
-    let handed = links::take_use(&mut c, &code, &uniq("ch"), 60.0).await.unwrap().unwrap();
+    let handed = links::take_use(&mut c, &code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap().unwrap();
     assert_eq!((handed.mode, handed.params), (mode, params));
 }
 
@@ -269,9 +271,9 @@ async fn pruning_deletes_expired_challenges_and_old_codes_only() {
     sqlx::query("UPDATE enrollment_links SET expires_at = now() - interval '1 minute' WHERE id = $1").bind(&recent).execute(&pool).await.unwrap();
     let (live, live_code) = mint(&pool, 1, 600.0).await;
     let (dead, dead_code) = mint(&pool, 1, 600.0).await;
-    links::take_use(&mut c, &dead_code, &uniq("ch"), 60.0).await.unwrap().unwrap();
+    links::take_use(&mut c, &dead_code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap().unwrap();
     sqlx::query("UPDATE scep_challenges SET expires_at = now() - interval '1 second' WHERE link_id = $1").bind(&dead).execute(&pool).await.unwrap();
-    links::take_use(&mut c, &live_code, &uniq("ch"), 600.0).await.unwrap().unwrap();
+    links::take_use(&mut c, &live_code, &uniq("ch"), 600.0, fc_domain::IdentityKind::Scep).await.unwrap().unwrap();
 
     let (challenges, link_rows) = links::prune(&mut c, 86_400.0).await.unwrap();
     assert!(challenges >= 1 && link_rows >= 1);
@@ -285,7 +287,7 @@ async fn pruning_deletes_expired_challenges_and_old_codes_only() {
 }
 
 fn cert<'a>(sha: &'a [u8], serial: &'a str, cn: &'a str, link: Option<&'a str>) -> NewCert<'a> {
-    NewCert { sha256: sha, serial, subject: "CN=x", common_name: cn, not_after: OffsetDateTime::now_utc() + time::Duration::days(365), link_id: link, enrollment_id: None, renewed_from: None }
+    NewCert { sha256: sha, serial, subject: "CN=x", common_name: cn, not_after: OffsetDateTime::now_utc() + time::Duration::days(365), link_id: link, enrollment_id: None, renewed_from: None, issued_via: "scep", attested: None, origin: &EMPTY_ORIGIN }
 }
 
 fn sha(_tag: &str) -> Vec<u8> {

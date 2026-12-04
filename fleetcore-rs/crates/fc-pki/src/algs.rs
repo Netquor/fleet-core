@@ -21,6 +21,7 @@ pub(crate) const RSA_ENCRYPTION: Oid = Oid::new_unwrap("1.2.840.113549.1.1.1");
 pub(crate) const SHA256_WITH_RSA: Oid = Oid::new_unwrap("1.2.840.113549.1.1.11");
 pub(crate) const EC_PUBLIC_KEY: Oid = Oid::new_unwrap("1.2.840.10045.2.1");
 pub(crate) const SECP256R1: Oid = Oid::new_unwrap("1.2.840.10045.3.1.7");
+pub(crate) const SECP384R1: Oid = Oid::new_unwrap("1.3.132.0.34");
 
 pub(crate) const OID_CN: Oid = Oid::new_unwrap("2.5.4.3");
 pub(crate) const OID_C: Oid = Oid::new_unwrap("2.5.4.6");
@@ -142,17 +143,64 @@ pub(crate) fn verify_signature(spki: &SubjectPublicKeyInfoOwned, family: Family,
             };
             key.verify(scheme, &digest, sig).map_err(|_| SigFail::Bad)
         }
-        Family::Ecdsa => {
-            if spki.algorithm.oid != EC_PUBLIC_KEY {
-                return Err(SigFail::Unsupported("the signature algorithm does not match the certificate's key type".into()));
-            }
-            let curve = spki.algorithm.parameters.as_ref().and_then(|p| p.decode_as::<Oid>().ok());
-            if curve != Some(SECP256R1) {
-                return Err(SigFail::Unsupported("EC curve other than P-256".into()));
-            }
+        Family::Ecdsa => verify_ecdsa(spki, &digest, sig),
+    }
+}
+
+/// The curves of the EC keys the authority knows how to verify (and, for a device's CSR, certify).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Curve {
+    P256,
+    P384,
+}
+
+/// The curve of an EC public key, when it is one of the two Apple's Secure Enclave keys use (ECSECPrimeRandom, 256
+/// or 384 bits).
+pub(crate) fn ec_curve(spki: &SubjectPublicKeyInfoOwned) -> Option<Curve> {
+    if spki.algorithm.oid != EC_PUBLIC_KEY {
+        return None;
+    }
+    match spki.algorithm.parameters.as_ref().and_then(|p| p.decode_as::<Oid>().ok())? {
+        c if c == SECP256R1 => Some(Curve::P256),
+        c if c == SECP384R1 => Some(Curve::P384),
+        _ => None,
+    }
+}
+
+/// An ECDSA signature in DER over an already hashed message, by a P-256 or P-384 key.
+fn verify_ecdsa(spki: &SubjectPublicKeyInfoOwned, digest: &[u8], sig: &[u8]) -> Result<(), SigFail> {
+    if spki.algorithm.oid != EC_PUBLIC_KEY {
+        return Err(SigFail::Unsupported("the signature algorithm does not match the certificate's key type".into()));
+    }
+    match ec_curve(spki) {
+        Some(Curve::P256) => {
             let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(spki.subject_public_key.raw_bytes()).map_err(|_| SigFail::Bad)?;
             let sig = p256::ecdsa::Signature::from_der(sig).map_err(|_| SigFail::Bad)?;
+            key.verify_prehash(digest, &sig).map_err(|_| SigFail::Bad)
+        }
+        Some(Curve::P384) => {
+            let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(spki.subject_public_key.raw_bytes()).map_err(|_| SigFail::Bad)?;
+            let sig = p384::ecdsa::Signature::from_der(sig).map_err(|_| SigFail::Bad)?;
+            key.verify_prehash(digest, &sig).map_err(|_| SigFail::Bad)
+        }
+        None => Err(SigFail::Unsupported("EC curve other than P-256 and P-384".into())),
+    }
+}
+
+/// A raw `r || s` ECDSA signature (what JWS ES256 and ES384 carry) over `message`, hashed with `hash`.
+pub(crate) fn verify_ecdsa_raw(spki: &SubjectPublicKeyInfoOwned, hash: Hash, message: &[u8], sig: &[u8]) -> Result<(), SigFail> {
+    let digest = hash.digest(message);
+    match ec_curve(spki) {
+        Some(Curve::P256) => {
+            let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(spki.subject_public_key.raw_bytes()).map_err(|_| SigFail::Bad)?;
+            let sig = p256::ecdsa::Signature::from_slice(sig).map_err(|_| SigFail::Bad)?;
             key.verify_prehash(&digest, &sig).map_err(|_| SigFail::Bad)
         }
+        Some(Curve::P384) => {
+            let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(spki.subject_public_key.raw_bytes()).map_err(|_| SigFail::Bad)?;
+            let sig = p384::ecdsa::Signature::from_slice(sig).map_err(|_| SigFail::Bad)?;
+            key.verify_prehash(&digest, &sig).map_err(|_| SigFail::Bad)
+        }
+        None => Err(SigFail::Unsupported("EC curve other than P-256 and P-384".into())),
     }
 }

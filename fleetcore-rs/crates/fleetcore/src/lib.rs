@@ -1,6 +1,7 @@
 //! fleetcore, assembled. This crate is the composition root: the only place that builds concrete adapters.
 //! `main` calls [`serve`]; tests call [`assemble`] to run instances in-process with a fake pusher.
 
+pub mod acme;
 pub mod apple_business;
 pub mod authority;
 pub mod config;
@@ -125,6 +126,8 @@ pub struct Options {
     pub authority: Option<Arc<dyn fc_app::ports::AuthorityFactory>>,
     /// Replaces the Apple Business adapter (tests inject one with small keys). Default: [`apple_business::DepFactory`].
     pub apple_business: Option<Arc<dyn fc_app::ports::AppleBusinessFactory>>,
+    /// Replaces the ACME cryptography. Default: [`acme::PkiAcme`].
+    pub acme: Option<Arc<dyn fc_app::ports::AcmeCrypto>>,
 }
 
 /// Builds the app, reads the settings, starts the background workers and builds the router.
@@ -166,6 +169,7 @@ pub async fn assemble(pool: PgPool, settings: &Settings, opts: Options) -> anyho
     // Created by the first instance to get here; the others wait for it and load it. Nothing is served before it exists.
     app.set_authority_factory(opts.authority.unwrap_or_else(|| Arc::new(authority::PkiFactory)));
     app.set_apple_business(opts.apple_business.unwrap_or_else(|| Arc::new(apple_business::DepFactory::default())));
+    app.set_acme_crypto(opts.acme.unwrap_or_else(|| Arc::new(acme::PkiAcme)));
     app.ensure_authority().await.context("cannot create or load the certificate authority")?;
     app.set_build_info(build_info());
     let http = fc_http::build(app.clone(), http_cfg).context("cannot build the HTTP server")?;

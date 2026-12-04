@@ -3,6 +3,8 @@
 //! Use cases take domain types and return domain types. They never see HTTP, plists, protobuf or APNs: the edge
 //! crates translate. Postgres is the one detail used directly (through `fc-store`), by decision: see ARCHITECTURE.md.
 
+mod account;
+mod acme;
 mod ade;
 mod app;
 mod cert_exceptions;
@@ -22,6 +24,8 @@ pub mod rules;
 pub mod settings;
 mod workers;
 
+pub use account::{AccountAuthenticator, AccountDevice, AccountGrant, AccountHandout, AccountMode, AuthStart, AuthStep, Discovery, GrantAuthenticator, GrantState, MintedGrant, NewAccountGrant, MAX_PROFILE_FETCHES};
+pub use acme::{AcmeAccount, AcmeAuthorization, AcmeChallenge, AcmeDirectory, AcmeError, AcmeOrder};
 pub use ade::{AdeDeviceFilter, AdeDeviceRow, AdeProfile, AdeTokenInfo, AssignRow, SyncOutcome, SyncReport, MAX_SERIALS_PER_REQUEST};
 pub use app::{App, DbClass, DeviceCert};
 pub use metrics::{BuildInfo, DeviceEndpoint, Metrics, Outcome, Refusal, StreamGuard};
@@ -39,7 +43,7 @@ pub use workers::{Background, HousekeepingReport, PushRound, RepushReport};
 
 /// Rows the store returns, re-exported so the edge does not need `fc-store` for their types.
 pub use fc_domain::link::{LinkState, Params as LinkParams};
-pub use fc_store::certs::CertState;
+pub use fc_store::certs::{CertState, Origin as EnrollmentOrigin, OriginCert};
 pub use fc_store::commands::QueueEntry;
 pub use fc_store::enrollments::Enrollment;
 pub use fc_store::events::StoredEvent;

@@ -9,6 +9,9 @@ pub struct Command {
     pub request_type: String,
     /// The whole command plist (`CommandUUID` and `Command` keys), exactly what the device receives.
     pub payload: Vec<u8>,
+    /// For `DeviceInformation`: the names in `Queries`, so a restricted enrollment can be refused what it may not be
+    /// asked. Empty for every other command, and not stored.
+    pub queries: Vec<String>,
 }
 
 /// The Status a device reports.

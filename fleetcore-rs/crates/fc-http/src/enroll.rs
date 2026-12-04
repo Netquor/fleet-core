@@ -26,7 +26,7 @@ pub(crate) async fn profile_bytes(app: &App, code: Option<&str>) -> Result<(Vec<
 }
 
 /// A handed-out profile as bytes: encoded, and signed with the authority when the settings say so.
-async fn encode_handout(app: &App, h: fc_app::ProfileHandout) -> Result<(Vec<u8>, Option<String>, bool), AppError> {
+pub(crate) async fn encode_handout(app: &App, h: fc_app::ProfileHandout) -> Result<(Vec<u8>, Option<String>, bool), AppError> {
     let plain = fc_apple::build_enrollment_profile(&h.profile).map_err(AppError::from)?;
     let bytes = if h.sign { app.sign_profile(plain).await? } else { plain };
     Ok((bytes, h.link_id, h.sign))
@@ -41,7 +41,7 @@ pub(crate) async fn enroll(State(s): State<Arc<Shared>>, RawQuery(query): RawQue
     tracked(&s, DeviceEndpoint::Enroll, enroll_profile(&s, query)).await
 }
 
-fn profile_response(bytes: Vec<u8>) -> Response {
+pub(crate) fn profile_response(bytes: Vec<u8>) -> Response {
     (
         [
             (CONTENT_TYPE, HeaderValue::from_static(fc_apple::MOBILECONFIG_CONTENT_TYPE)),
@@ -83,7 +83,7 @@ pub(crate) async fn scep(State(s): State<Arc<Shared>>, method: Method, RawQuery(
 }
 
 /// A 503 tells a device when to come back.
-fn with_retry_after(mut r: Response) -> Response {
+pub(crate) fn with_retry_after(mut r: Response) -> Response {
     if r.status() == StatusCode::SERVICE_UNAVAILABLE {
         r.headers_mut().insert(RETRY_AFTER, retry_after());
     }

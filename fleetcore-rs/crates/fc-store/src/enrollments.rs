@@ -285,3 +285,18 @@ pub async fn touch_last_seen(conn: &mut PgConnection, ids: &[EnrollmentId], at: 
     .await?;
     Ok(r.rows_affected())
 }
+
+/// The kinds of the enrollments among `ids` that exist and are of a kind with restricted commands (a User Enrollment, its
+/// device or user channel), in one statement. Others, and ids that are no enrollment, are not returned.
+pub async fn restricted_kinds(conn: &mut PgConnection, ids: &[EnrollmentId]) -> Result<Vec<(EnrollmentId, EnrollmentKind)>> {
+    let rows = sqlx::query("SELECT id, kind FROM enrollments WHERE id = ANY($1) AND kind IN ('user_enrollment_device', 'user_enrollment') ORDER BY id")
+        .bind(strs(ids))
+        .fetch_all(conn)
+        .await?;
+    rows.iter()
+        .map(|r| {
+            let kind: String = r.try_get("kind")?;
+            Ok((EnrollmentId(r.try_get("id")?), EnrollmentKind::parse(&kind).ok_or_else(|| StoreError::Corrupt(format!("enrollment kind {kind:?}")))?))
+        })
+        .collect()
+}

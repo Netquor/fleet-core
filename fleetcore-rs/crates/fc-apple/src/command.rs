@@ -13,6 +13,32 @@ struct Meta {
 struct Inner {
     #[serde(rename = "RequestType")]
     request_type: Option<String>,
+    /// `DeviceInformation`: the names of what is asked.
+    #[serde(rename = "Queries")]
+    queries: Option<Vec<String>>,
+}
+
+/// What a command plist says that the server acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandInfo {
+    pub uuid: String,
+    pub request_type: String,
+    /// `DeviceInformation`'s `Queries`; empty for any other command.
+    pub queries: Vec<String>,
+}
+
+/// [`command_meta`], and the `Queries` of a `DeviceInformation` command, which a restricted enrollment is checked
+/// against.
+pub fn command_info(payload: &[u8]) -> Result<CommandInfo, DecodeError> {
+    if payload.is_empty() {
+        return Err(DecodeError::Empty);
+    }
+    let m: Meta = plist::from_bytes(payload)?;
+    let uuid = m.uuid.filter(|s| !s.is_empty()).ok_or(DecodeError::MissingField("CommandUUID"))?;
+    let inner = m.command.ok_or(DecodeError::MissingField("Command.RequestType"))?;
+    let request_type = inner.request_type.filter(|s| !s.is_empty()).ok_or(DecodeError::MissingField("Command.RequestType"))?;
+    let queries = if request_type == "DeviceInformation" { inner.queries.unwrap_or_default() } else { Vec::new() };
+    Ok(CommandInfo { uuid, request_type, queries })
 }
 
 /// Checks that a command plist (XML or binary) a caller wants to queue names a `CommandUUID` and a
@@ -65,6 +91,17 @@ mod tests {
         let cmd = v.get("Command").and_then(Value::as_dictionary).unwrap();
         assert_eq!(cmd.get("Identifier").and_then(Value::as_string), Some("com.example.app"));
         assert_eq!(cmd.len(), 2);
+    }
+
+    #[test]
+    fn device_information_queries_are_read() {
+        let p = br#"<?xml version="1.0"?><plist version="1.0"><dict><key>CommandUUID</key><string>U</string><key>Command</key><dict><key>RequestType</key><string>DeviceInformation</string><key>Queries</key><array><string>OSVersion</string><string>SerialNumber</string></array></dict></dict></plist>"#;
+        let i = command_info(p).unwrap();
+        assert_eq!((i.uuid.as_str(), i.request_type.as_str(), i.queries.as_slice()), ("U", "DeviceInformation", ["OSVersion".to_owned(), "SerialNumber".to_owned()].as_slice()));
+        // Other commands carry no queries here, whatever else they hold.
+        let other = build_command("InstallProfile", "V", plist::Dictionary::new());
+        assert!(command_info(&other).unwrap().queries.is_empty());
+        assert!(command_info(b"").is_err());
     }
 
     #[test]

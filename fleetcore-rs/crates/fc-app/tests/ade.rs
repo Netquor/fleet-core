@@ -342,6 +342,9 @@ impl Authority for FakeAuthority {
     fn success_reply(&self, _r: &ScepRequest, _c: &IssuedCertificate) -> Result<Vec<u8>, String> {
         Err("not used here".into())
     }
+    fn issue_for_csr(&self, _csr: &[u8], _d: u32, _n: OffsetDateTime) -> Result<IssuedCertificate, String> {
+        Err("not used here".into())
+    }
     fn issue(&self, _r: &ScepRequest, _d: u32, _n: OffsetDateTime) -> Result<IssuedCertificate, String> {
         Err("not used here".into())
     }
@@ -1183,4 +1186,52 @@ async fn only_a_device_the_token_lists_is_handed_the_enrollment_profile() {
     // A server that cannot enroll anyone says so, and spends nothing.
     r.set("server.public_url", json!("")).await;
     assert!(matches!(r.app.ade_handout(&p.id, &request("ENR00001")).await, Err(AppError::NotConfigured(_))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_apple_business_profile_can_choose_acme_and_the_grant_says_which_device_it_is_for() {
+    let r = rig().await;
+    r.app.ensure_authority().await.unwrap();
+    r.app.put_push_cert("com.apple.mgmt.External.fake", "CERT", "KEY", OffsetDateTime::now_utc() + time::Duration::days(300)).await.unwrap();
+    let (id, world) = r.token("Acme", "acme").await;
+    world.lock().unwrap().add("ACM00001");
+    r.sync(&id).await;
+    let p = r.profile(&id, "Acme profile").await;
+    assert_eq!(p.identity_source, None, "the setting decides until the profile says");
+    // The profile chooses ACME.
+    let p = r.app.ade_set_profile_identity(&p.id, Some(fc_domain::IdentityKind::Acme)).await.unwrap();
+    assert_eq!(p.identity_source, Some(fc_domain::IdentityKind::Acme));
+    let h = r.app.ade_handout(&p.id, &request("acm00001")).await.unwrap();
+    let IdentitySource::Acme(a) = &h.profile.identity else { panic!("acme") };
+    let grant = a.client_identifier.clone().expect("the grant rides as the ClientIdentifier");
+    assert!(grant.len() >= 32 && a.directory_url == "https://mdm.example.com/acme/directory");
+    assert!(a.hardware_bound && a.attest, "acme.attestation defaults to require");
+    assert!(h.profile.server_url.contains("ade_serial=ACM00001"), "the parameters ride in the URLs as for SCEP: {}", h.profile.server_url);
+    // No SCEP challenge was made for it; the grant is the device's alone and names the serial number the device must attest.
+    assert_eq!(r.count("SELECT count(*) FROM scep_challenges WHERE params->>'ade_serial' = $1", "ACM00001").await, 0);
+    let mut c = r.pool.acquire().await.unwrap();
+    let g = fc_store::acme::take_grant(&mut c, &grant).await.unwrap().expect("the grant exists");
+    assert_eq!(g.expected.serial.as_deref(), Some("ACM00001"));
+    assert_eq!(g.expected.udid.as_deref(), Some("UDID-1"), "and the UDID Setup Assistant sent");
+    assert_eq!((g.origin["source"].as_str(), g.origin["serial"].as_str(), g.origin["token_id"].as_str()), (Some("ade"), Some("ACM00001"), Some(id.as_str())));
+    assert_eq!(g.params.get("ade_serial").map(String::as_str), Some("ACM00001"));
+    assert!(fc_store::acme::take_grant(&mut c, &grant).await.unwrap().is_none(), "once");
+    drop(c);
+
+    // The setting is ACME and the profile says SCEP: the profile wins.
+    r.set("enroll.identity_source", json!("acme")).await;
+    let scep_profile = r.profile(&id, "Scep profile").await;
+    let by_setting = r.app.ade_handout(&scep_profile.id, &request("ACM00001")).await.unwrap();
+    assert!(matches!(by_setting.profile.identity, IdentitySource::Acme(_)), "no choice of its own: the setting");
+    r.app.ade_set_profile_identity(&scep_profile.id, Some(fc_domain::IdentityKind::Scep)).await.unwrap();
+    let by_profile = r.app.ade_handout(&scep_profile.id, &request("ACM00001")).await.unwrap();
+    assert!(matches!(by_profile.profile.identity, IdentitySource::Scep(_)), "the profile's choice");
+    r.app.ade_set_profile_identity(&scep_profile.id, None).await.unwrap();
+    assert!(matches!(r.app.ade_handout(&scep_profile.id, &request("ACM00001")).await.unwrap().profile.identity, IdentitySource::Acme(_)), "back to the setting");
+    assert!(matches!(r.app.ade_set_profile_identity("nope", None).await, Err(AppError::NotFound(_))));
+    // acme.attestation off: the profile does not ask for attestation (the key stays hardware bound).
+    r.set("acme.attestation", json!("off")).await;
+    let off = r.app.ade_handout(&scep_profile.id, &request("ACM00001")).await.unwrap();
+    let IdentitySource::Acme(a) = &off.profile.identity else { panic!() };
+    assert!(a.hardware_bound && !a.attest);
 }

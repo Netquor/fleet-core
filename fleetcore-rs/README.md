@@ -1,6 +1,6 @@
 # fleetcore (Rust)
 
-Status: milestone 1 of a rewrite, plus enrollment (certificate authority, SCEP, enrollment codes and profiles; milestone 2a). It has not been run against real Apple devices. The Go code in the parent directory is still the reference for behavior until each piece here replaces it.
+Status: milestone 1 of a rewrite, plus enrollment (certificate authority, SCEP, enrollment codes and profiles, Apple Business; milestone 2a) and ACME with Apple's device attestation, account-driven enrollment and the restricted command set of a User Enrollment (milestone 2b). It has not been run against real Apple devices. The Go code in the parent directory is still the reference for behavior until each piece here replaces it.
 
 fleetcore is an Apple MDM server in one binary, on one PostgreSQL database. One instance is one organization. Every instance is the same and holds no state of its own, so one process or many behind a load balancer work the same way. See `ARCHITECTURE.md` for the design and the rules that keep it that way.
 
@@ -10,9 +10,9 @@ fleetcore is an Apple MDM server in one binary, on one PostgreSQL database. One 
 | --- | --- |
 | `fc-domain` | Entities and rules as pure functions; no I/O |
 | `fc-store` | SQL on PostgreSQL (sqlx, runtime queries) |
-| `fc-app` | Use cases and ports (`Pusher`, `Clock`, `Sealer`, `Authority`, `AppleBusiness`) |
+| `fc-app` | Use cases and ports (`Pusher`, `Clock`, `Sealer`, `Authority`, `AcmeCrypto`, `AppleBusiness`) |
 | `fc-apple` | Apple wire formats: plists, `Mdm-Signature`, certificates |
-| `fc-pki` | The certificate authority's cryptography: CA, issuing, SCEP, CMS (pure functions) |
+| `fc-pki` | The certificate authority's cryptography: CA, issuing (RSA, P-256 and P-384 subject keys), SCEP, CMS, ACME's JWS and Apple's device attestation (pure functions); `ACME-NOTES.md` has the sources and what is unconfirmed |
 | `fc-push` | APNs client, implements `fc-app::ports::Pusher` |
 | `fc-dep` | Apple Business (Automated Device Enrollment) HTTP client; the binary adapts it to `fc-app::ports::AppleBusiness` |
 | `fc-api` | Code generated from `proto/fleetcore/v1` for Rust (Connect) |
@@ -67,6 +67,10 @@ Device endpoints (called by enrolled devices):
 | `GET /enroll?code=...` | The enrollment profile for a code (no API key; the code is the authorization). 404 for an unknown, expired, used-up or revoked code |
 | `POST /enroll/ade/{profile}` | What a device in Setup Assistant posts (its machine info, signed by its Apple-issued certificate); answers the MDM enrollment profile. Every refusal is 400. See "Apple Business" below |
 | `GET` or `POST /scep` | SCEP (`operation=GetCACaps`, `GetCACert`, `PKIOperation`): how a device gets its certificate |
+| `/acme/...` | ACME (RFC 8555) with `device-attest-01`: `directory`, `new-nonce`, `new-account`, `new-order`, `account/{id}`, `order/{id}` (and `/finalize`), `authz/{id}`, `chall/{id}`, `cert/{id}`. Authorized by the request's JWS and the profile's one-use grant, not the API key. Errors are RFC 8555 problem documents. See "ACME and account-driven enrollment" |
+| `GET /.well-known/com.apple.remotemanagement` | Service discovery for account-driven enrollment (404 unless `account.enrollment_types` offers one) |
+| `GET /enroll/account/authenticate` | The device's web sign-in: redirects to the product's page (`account.login_url`), and, back with `?grant=`, answers 308 to Apple's callback scheme with the access token |
+| `POST /enroll/account/byod`, `POST /enroll/account/adde` | The device asks for its enrollment profile: **401** with `WWW-Authenticate: Bearer method="apple-as-web", url="..."` until it has a good bearer token, then the profile with its Managed Apple Account in it. The only 401 a device is ever answered |
 | `GET /healthz` | Liveness: the process is up |
 | `GET /readyz` | Readiness: 200 when the database answers and the notification listener is connected; otherwise 503 with `database unavailable` or `notification listener not connected` |
 | `GET /metrics` | Prometheus text format. Needs the API key (Bearer or Basic) unless the setting `metrics.public` is on. See "Metrics" below |
@@ -117,6 +121,52 @@ call AuthorityService/RevokeCertificates '{"serial":"<serial>","note":"lost"}'  
 By default an Authenticate is accepted only from a certificate this authority issued (`auth.require_own_certificates`, true), so a self-signed certificate cannot re-Authenticate a known device. A revoked certificate is refused on every instance within moments. With `enroll.open` true `GET /enroll` works without a code (open enrollment); leave it off unless the network is the access control. See "Enrollment" in `ARCHITECTURE.md` for how SCEP decides, what binds a certificate to a device, and how the setting works with the certificate-exception review below.
 
 `crates/fleetcore/tests/interop/enroll.sh` does the walkthrough with `curl` and Go's reference SCEP client against the built binary (`scripts/remote.sh <name> bash crates/fleetcore/tests/interop/enroll.sh`).
+
+## ACME and account-driven enrollment
+
+A profile gets its identity certificate over ACME, with Apple's device attestation, when `enroll.identity_source` is `acme`, or a link (`identitySource`), an Apple Business profile or a grant says so for itself. The profile then carries an ACME payload (`ECSECPrimeRandom` 384, `HardwareBound`, `Attest` by policy) whose `ClientIdentifier` is a one-use grant. Everything about it is in `ARCHITECTURE.md` ("ACME with device attestation"); the sources, and every assumption about Apple's behavior that no device has confirmed, are in `crates/fc-pki/ACME-NOTES.md`.
+
+```sh
+# A link that enrolls over ACME whatever the default is (identitySource: "scep", "acme", or empty for the setting).
+call() { curl -sS -X POST "http://127.0.0.1:9000/fleetcore.v1.$1" -H "Authorization: Bearer $FLEETCORE_API_KEY" -H "Content-Type: application/json" -d "$2"; }
+call EnrollmentLinkService/Mint '{"identitySource":"acme","paramsJson":"{\"team\":\"ops\"}"}'
+
+# How hard attestation is asked: require (the default for devices), prefer (the default for User Enrollment), off.
+call SettingsService/Update '{"changes":[{"key":"acme.attestation","valueJson":"\"require\""}]}'
+
+# How each enrollment came in: link, Apple Business or account sign-in; SCEP or ACME; attested or not; and what was attested.
+call EnrollmentOriginService/Get '{"enrollmentId":"<udid>"}'
+call EnrollmentOriginService/List '{"source":"ENROLLMENT_SOURCE_LINK","identityVia":"IDENTITY_VIA_ACME"}'
+```
+
+Account-driven enrollment (Apple's account sign-in: `mdm-byod`, a User Enrollment, and `mdm-adde`, an account-driven device enrollment) is off until `account.enrollment_types` says otherwise. fleetcore does not own user identity: the product authenticates the person on its own page (`account.login_url`) and mints a one-use, short-lived grant for them; the person's browser brings it back; fleetcore hands the device its access token and then its profile.
+
+```sh
+call SettingsService/Update '{"changes":[{"key":"account.enrollment_types","valueJson":"\"byod\""},{"key":"account.login_url","valueJson":"\"https://login.example.com/sign-in\""}]}'
+# The device's web sign-in lands on login.example.com/sign-in?user-identifier=...&return_url=https://mdm.example.com/enroll/account/authenticate.
+# The product signs the person in, mints a grant, and sends the browser to return_url?grant=<secret> (authenticateUrl has it ready):
+call AccountEnrollmentService/MintGrant '{"userIdentifier":"alex@example.com","managedAppleId":"alex@appleid.example.com","mode":"ACCOUNT_ENROLLMENT_MODE_BYOD","paramsJson":"{\"dept\":\"eng\"}"}'
+call AccountEnrollmentService/ListGrants '{"userIdentifier":"alex@example.com"}'
+call AccountEnrollmentService/RevokeGrant '{"id":"<grant id>"}'
+```
+
+A User Enrollment may be sent only the commands and queries Apple gives the organization on a person's own device: `CommandService/Enqueue` refuses the others with `invalid_argument` naming the command, the enrollment and the reason, and queues nothing (`fc_domain::restrict`). There is no setting to turn that off.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enroll.identity_source` | `scep` | `scep` or `acme`: how a profile gets the identity certificate unless a link, an Apple Business profile or a grant chooses |
+| `acme.attestation` | `require` | `require`, `prefer` or `off`, for device enrollments (see the architecture notes for what each does) |
+| `acme.user_enrollment_attestation` | `prefer` | The same for User Enrollment, whose attestation has no serial number or UDID |
+| `acme.match` | `enforce` | Whether the attested serial number and UDID must be the order's (an Apple Business device's) and the Authenticate's |
+| `acme.order_seconds`, `acme.nonce_seconds` | 3600, 600 | How long an order lives and a replay nonce works |
+| `acme.retention_seconds` | 86400 | How long finished or expired orders (and accounts with none) are kept before housekeeping deletes them |
+| `acme.trust_roots_pem` | empty | PEM roots an attestation must chain to; empty is Apple's Enterprise Attestation Root CA, built in. For tests with an attestation authority of your own |
+| `account.enrollment_types` | `off` | `off`, `byod`, `adde` or `both` (discovery answers one type: `byod`, unless the request says `?type=adde`) |
+| `account.base_url` | empty | Where the discovery document sends the device; empty is `server.public_url` |
+| `account.login_url` | empty | The product's sign-in page; empty means account-driven enrollment answers 503 |
+| `account.grant_seconds`, `account.token_seconds` | 300, 900 | How long a minted grant can be redeemed (at most an hour), and how long the device's access token works |
+
+What ACME enrollment costs (build VM, release build, one machine for PostgreSQL, both instances and the load generator, a 2048-bit test authority; `cargo test -p fleetcore --release --test acme_e2e -- --ignored --nocapture`): 400 devices, 32 in flight through two instances, seven requests each, about 570 enrollments a second, per device p50 49 ms and p95 77 ms. The production authority's 4096-bit signature costs about six times the 2048-bit one used here.
 
 ## Apple Business (Automated Device Enrollment)
 
@@ -189,7 +239,7 @@ Every instance has its own numbers; scrape each (the gauges of shared state agre
 
 | Metric (all prefixed `fleetcore_`) | Meaning |
 | --- | --- |
-| `device_requests_total{endpoint,outcome}`, `device_request_duration_seconds{endpoint,outcome}` | Device requests. `endpoint`: `checkin`, `command`, `enroll`, `enroll_ade`, `scep`. `outcome`: `ok` (2xx), `refused` (4xx: malformed, certificate not accepted), `unavailable` (503: no connection in time, too many in flight, not set up), `error` (other 5xx). Buckets: 1 ms to 10 s |
+| `device_requests_total{endpoint,outcome}`, `device_request_duration_seconds{endpoint,outcome}` | Device requests. `endpoint`: `checkin`, `command`, `enroll`, `enroll_ade`, `scep`. `endpoint` also: `acme_directory`, `acme_nonce`, `acme_account`, `acme_new_order`, `acme_fetch`, `acme_challenge`, `acme_finalize`, `account_discovery`, `account_authenticate`, `account_enroll`. `outcome`: `ok` (2xx), `refused` (4xx: malformed, certificate not accepted), `unavailable` (503: no connection in time, too many in flight, not set up), `error` (other 5xx). Buckets: 1 ms to 10 s |
 | `checkin_messages_total{message_type,outcome}`, `checkin_duration_seconds{message_type}` | Check-ins by Apple's `MessageType` |
 | `device_refusals_total{endpoint,reason}`, `device_requests_in_flight`, `device_requests_in_flight_limit` | Requests turned away at the door (`reason="in_flight"`), and the in-flight count against its limit |
 | `management_calls_total{service,method,code}`, `management_call_duration_seconds{service,method}`, `management_auth_failures_total` | Management API calls by Connect code (`ok` on success). A stream's duration is the time to its first response |
@@ -207,6 +257,8 @@ Every instance has its own numbers; scrape each (the gauges of shared state agre
 | `ade_sync_runs_total{outcome}`, `ade_sync_duration_seconds` | Sync runs of a server token by outcome: `ok`, `busy` (another instance or task holds the token's lease), `token_rejected`, `terms_not_signed`, `access_denied`, `unavailable` (Apple not reached), `error` |
 | `ade_sync_pages_total{phase}`, `ade_devices_written_total{change}`, `ade_cursor_restarts_total` | Pages received (`fetch` or `sync`), devices written (`added`, `modified`, `deleted`), and syncs that started over because Apple gave up on the cursor |
 | `ade_assignments_total{outcome}`, `ade_profile_defines_total{outcome}`, `ade_enrollments_total{outcome}` | Devices an assign call settled (`success`, `failed`, `not_accessible`, `throttled`, `removed`, `not_found`); attempts to define a profile with Apple (`defined`, `unknown`, `refused`, `failed`); requests of devices in Setup Assistant (`issued`, `unknown_serial`, `invalid`) |
+| `acme_orders_total{outcome}`, `acme_attestations_total{outcome}`, `acme_certificates_total{outcome}`, `acme_nonces_total{outcome}`, `acme_pruned_total{kind}` | ACME: orders (`opened`, `repeated`, `refused`); answers to `device-attest-01` (`verified`, `absent`, `refused_chain`, `refused_freshness`, `refused_malformed`, `refused_key`, `refused_mismatch`); certificates issued (`attested`, `unattested`); nonces (`issued`, `used`, `replayed`, `expired`, `invalid`); rows housekeeping deleted. No device, order or account is a label |
+| `account_grants_total{outcome}`, `account_enrollments_total{outcome}` | Account-driven enrollment: grants (`minted`, `redeemed`, `revoked`, `refused`); device requests (`challenged`, `issued`, `not_offered`) |
 | `listener_connected`, `listener_reconnects_total` | The `LISTEN` connection (the certificate cache is used only while it is up) |
 | `auth_cache_hits_total`, `auth_cache_misses_total`, `auth_cache_entries` | The certificate authorization cache |
 | `settings_reloads_total` | Settings snapshot reloads |

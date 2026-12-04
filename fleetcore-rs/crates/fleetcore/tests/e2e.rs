@@ -177,6 +177,7 @@ async fn start_node_inner(o: NodeOpts) -> Node {
         authority: (!o.real_authority).then(|| Arc::new(fleetcore::authority::SmallKeyFactory { bits: 2048 }) as Arc<dyn fc_app::ports::AuthorityFactory>),
         // The token's key pair is RSA like the authority's: small in tests, so they do not wait for it.
         apple_business: Some(Arc::new(fleetcore::apple_business::DepFactory::with_key_bits(2048))),
+        acme: None,
     };
     let running = fleetcore::assemble(pool, &settings(), opts).await.unwrap();
     // Until the listener is connected the instance would not cache certificates or hear about changes.

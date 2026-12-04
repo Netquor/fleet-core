@@ -55,6 +55,16 @@ pub enum EventKind {
     AdeProfilesAssigned,
     /// A device in Setup Assistant was handed the MDM enrollment profile. `enrollment_id` is the serial number.
     AdeEnrollmentStarted,
+    /// An ACME order was opened with a one-use enrollment grant. `enrollment_id` is empty (no device is known yet).
+    AcmeOrderCreated,
+    /// A device answered the `device-attest-01` challenge: the payload says whether the attestation held and what it
+    /// vouched for.
+    AcmeAttestation,
+    /// A person was granted the right to enroll through account sign-in (the payload never holds the grant or a token).
+    AccountGrantMinted,
+    AccountGrantRevoked,
+    /// A device with a valid access token was handed its enrollment profile (account-driven enrollment).
+    AccountEnrollmentStarted,
 }
 
 impl EventKind {
@@ -86,6 +96,11 @@ impl EventKind {
             Self::AdeProfileDefined => "ade_profile_defined",
             Self::AdeProfilesAssigned => "ade_profiles_assigned",
             Self::AdeEnrollmentStarted => "ade_enrollment_started",
+            Self::AcmeOrderCreated => "acme_order_created",
+            Self::AcmeAttestation => "acme_attestation",
+            Self::AccountGrantMinted => "account_grant_minted",
+            Self::AccountGrantRevoked => "account_grant_revoked",
+            Self::AccountEnrollmentStarted => "account_enrollment_started",
         }
     }
 
@@ -117,6 +132,11 @@ impl EventKind {
             "ade_profile_defined" => Self::AdeProfileDefined,
             "ade_profiles_assigned" => Self::AdeProfilesAssigned,
             "ade_enrollment_started" => Self::AdeEnrollmentStarted,
+            "acme_order_created" => Self::AcmeOrderCreated,
+            "acme_attestation" => Self::AcmeAttestation,
+            "account_grant_minted" => Self::AccountGrantMinted,
+            "account_grant_revoked" => Self::AccountGrantRevoked,
+            "account_enrollment_started" => Self::AccountEnrollmentStarted,
             _ => return None,
         })
     }
@@ -189,6 +209,11 @@ mod tests {
             EventKind::AdeProfileDefined,
             EventKind::AdeProfilesAssigned,
             EventKind::AdeEnrollmentStarted,
+            EventKind::AcmeOrderCreated,
+            EventKind::AcmeAttestation,
+            EventKind::AccountGrantMinted,
+            EventKind::AccountGrantRevoked,
+            EventKind::AccountEnrollmentStarted,
         ];
         for k in all {
             assert_eq!(EventKind::parse(k.as_str()), Some(k));

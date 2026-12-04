@@ -81,6 +81,21 @@ pub enum DeviceEndpoint {
     Scep,
     /// `POST /enroll/ade/{profile}`: a device in Setup Assistant asking for the MDM enrollment profile.
     EnrollAde,
+    /// ACME (RFC 8555) as the device's client uses it.
+    AcmeDirectory,
+    AcmeNonce,
+    AcmeAccount,
+    AcmeNewOrder,
+    /// An order, an authorization or a certificate fetched (POST-as-GET).
+    AcmeFetch,
+    AcmeChallenge,
+    AcmeFinalize,
+    /// `GET /.well-known/com.apple.remotemanagement`.
+    AccountDiscovery,
+    /// `GET /enroll/account/authenticate`: the sign-in step (the redirect to the product, and the one back to the device).
+    AccountAuthenticate,
+    /// `POST /enroll/account/{byod,adde}`: the device asking for its enrollment profile.
+    AccountEnroll,
 }
 
 impl DeviceEndpoint {
@@ -91,6 +106,16 @@ impl DeviceEndpoint {
             Self::Enroll => "enroll",
             Self::Scep => "scep",
             Self::EnrollAde => "enroll_ade",
+            Self::AcmeDirectory => "acme_directory",
+            Self::AcmeNonce => "acme_nonce",
+            Self::AcmeAccount => "acme_account",
+            Self::AcmeNewOrder => "acme_new_order",
+            Self::AcmeFetch => "acme_fetch",
+            Self::AcmeChallenge => "acme_challenge",
+            Self::AcmeFinalize => "acme_finalize",
+            Self::AccountDiscovery => "account_discovery",
+            Self::AccountAuthenticate => "account_authenticate",
+            Self::AccountEnroll => "account_enroll",
         }
     }
 }
@@ -380,6 +405,14 @@ pub struct Metrics {
     ade_enrollments: Family<OutcomeLabels, Counter>,
     ade_tokens_expiring: Counter,
 
+    acme_orders: Family<OutcomeLabels, Counter>,
+    acme_attestations: Family<OutcomeLabels, Counter>,
+    acme_certificates: Family<OutcomeLabels, Counter>,
+    acme_nonces: Family<OutcomeLabels, Counter>,
+    acme_pruned: Family<KindLabels, Counter>,
+    account_grants: Family<OutcomeLabels, Counter>,
+    account_enrollments: Family<OutcomeLabels, Counter>,
+
     listener_connected: Gauge,
     listener_reconnects: Counter,
     auth_cache_hits: Counter,
@@ -474,6 +507,13 @@ impl Metrics {
             ade_profile_defines: reg!("ade_profile_defines", "Attempts to define an enrollment profile with Apple Business, by outcome (defined, unknown, refused, failed).", Family::default()),
             ade_enrollments: reg!("ade_enrollments", "Requests of devices in Setup Assistant for the enrollment profile, by outcome (issued, unknown_serial, invalid).", Family::default()),
             ade_tokens_expiring: reg!("ade_token_expiry_announcements", "ade_token_expiring events written by this instance.", Counter::default()),
+            acme_orders: reg!("acme_orders", "ACME order requests by outcome (opened, repeated, refused: the grant was not good).", Family::default()),
+            acme_attestations: reg!("acme_attestations", "Answers to the device-attest-01 challenge by outcome (verified, absent, ignored, or refused_chain, refused_freshness, refused_malformed, refused_key, refused_mismatch).", Family::default()),
+            acme_certificates: reg!("acme_certificates", "Certificates issued over ACME, by whether the key was attested (attested, unattested).", Family::default()),
+            acme_nonces: reg!("acme_nonces", "ACME nonces by outcome (issued, used, replayed, expired, invalid).", Family::default()),
+            acme_pruned: reg!("acme_pruned", "ACME rows deleted by housekeeping, by kind (nonces, grants, orders, accounts).", Family::default()),
+            account_grants: reg!("account_grants", "Account-driven enrollment grants by event (minted, revoked, redeemed, refused).", Family::default()),
+            account_enrollments: reg!("account_enrollments", "Account-driven enrollment requests by outcome (challenged, issued, refused, not_offered).", Family::default()),
             listener_connected: reg!("listener_connected", "1 while the LISTEN connection is up (the certificate cache is used only then).", Gauge::default()),
             listener_reconnects: reg!("listener_reconnects", "Times the LISTEN connection was lost and re-established.", Counter::default()),
             auth_cache_hits: reg!("auth_cache_hits", "Device requests whose certificate was accepted from the cache.", Counter::default()),
@@ -619,6 +659,36 @@ impl Metrics {
 
     pub(crate) fn ade_expiry_announced(&self, n: usize) {
         self.ade_tokens_expiring.inc_by(n as u64);
+    }
+
+    pub(crate) fn acme_order(&self, outcome: &'static str) {
+        self.acme_orders.get_or_create(&OutcomeLabels { outcome }).inc();
+    }
+
+    pub(crate) fn acme_attestation(&self, outcome: &'static str) {
+        self.acme_attestations.get_or_create(&OutcomeLabels { outcome }).inc();
+    }
+
+    pub(crate) fn acme_certificate(&self, attested: bool) {
+        self.acme_certificates.get_or_create(&OutcomeLabels { outcome: if attested { "attested" } else { "unattested" } }).inc();
+    }
+
+    pub(crate) fn acme_nonce(&self, outcome: &'static str) {
+        self.acme_nonces.get_or_create(&OutcomeLabels { outcome }).inc();
+    }
+
+    pub(crate) fn acme_pruned(&self, kind: &'static str, n: u64) {
+        if n > 0 {
+            self.acme_pruned.get_or_create(&KindLabels { kind }).inc_by(n);
+        }
+    }
+
+    pub(crate) fn account_grant(&self, event: &'static str) {
+        self.account_grants.get_or_create(&OutcomeLabels { outcome: event }).inc();
+    }
+
+    pub(crate) fn account_enrollment(&self, outcome: &'static str) {
+        self.account_enrollments.get_or_create(&OutcomeLabels { outcome }).inc();
     }
 
     pub(crate) fn cache_hit(&self) {

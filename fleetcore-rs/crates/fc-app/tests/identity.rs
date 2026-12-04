@@ -132,6 +132,9 @@ impl Authority for FakeAuthority {
         let der = format!("cert-{}-{n}-{cn}", uuid::Uuid::new_v4().simple()).into_bytes();
         Ok(IssuedCertificate { sha256: sha(&der), serial_hex: format!("{:X}{}", n + 1, uuid::Uuid::new_v4().simple()).to_ascii_uppercase(), subject: format!("CN={cn}"), not_after: now + time::Duration::days(i64::from(valid_days)), cert_der: der })
     }
+    fn issue_for_csr(&self, _csr: &[u8], _d: u32, _n: OffsetDateTime) -> Result<IssuedCertificate, String> {
+        Err("not used here".into())
+    }
     fn issued_by_us(&self, cert_der: &[u8], _now: OffsetDateTime) -> Result<(), String> {
         if cert_der.starts_with(b"cert-") {
             Ok(())
@@ -197,6 +200,7 @@ impl Rig {
             expires_in: None,
             max_uses: Some(max_uses),
             note: String::new(),
+            identity_source: None,
         };
         let m = self.app.mint_link(n, "alice").await.unwrap();
         (m.link, m.code)
@@ -347,15 +351,15 @@ async fn a_minted_code_is_shown_once_and_stored_as_a_hash() {
     assert_eq!(events, 1, "a mint writes an event naming the link");
     let leaked: i64 = r.count("SELECT count(*) FROM events WHERE payload::text LIKE '%' || $1 || '%'", &code).await;
     assert_eq!(leaked, 0, "no event ever holds the code");
-    let m = r.app.mint_link(NewLink { mode: EnrollmentMode::Device, params: Default::default(), expires_in: None, max_uses: None, note: String::new() }, "alice").await.unwrap();
+    let m = r.app.mint_link(NewLink { mode: EnrollmentMode::Device, params: Default::default(), expires_in: None, max_uses: None, note: String::new(), identity_source: None }, "alice").await.unwrap();
     assert_eq!(m.enroll_url, Some(format!("https://mdm.example.com/enroll?code={}", m.code)));
     assert_eq!((m.link.max_uses, (m.link.expires_at - m.link.created_at).whole_seconds()), (1, 3600), "one use and one hour by default");
     // Bounds.
     for bad in [
-        NewLink { mode: EnrollmentMode::Device, params: Default::default(), expires_in: Some(Duration::ZERO), max_uses: None, note: String::new() },
-        NewLink { mode: EnrollmentMode::Device, params: Default::default(), expires_in: Some(Duration::from_secs(31 * 86_400)), max_uses: None, note: String::new() },
-        NewLink { mode: EnrollmentMode::Device, params: Default::default(), expires_in: None, max_uses: Some(0), note: String::new() },
-        NewLink { mode: EnrollmentMode::UserEnrollment { managed_apple_id: " ".into() }, params: Default::default(), expires_in: None, max_uses: None, note: String::new() },
+        NewLink { mode: EnrollmentMode::Device, params: Default::default(), expires_in: Some(Duration::ZERO), max_uses: None, note: String::new(), identity_source: None },
+        NewLink { mode: EnrollmentMode::Device, params: Default::default(), expires_in: Some(Duration::from_secs(31 * 86_400)), max_uses: None, note: String::new(), identity_source: None },
+        NewLink { mode: EnrollmentMode::Device, params: Default::default(), expires_in: None, max_uses: Some(0), note: String::new(), identity_source: None },
+        NewLink { mode: EnrollmentMode::UserEnrollment { managed_apple_id: " ".into() }, params: Default::default(), expires_in: None, max_uses: None, note: String::new(), identity_source: None },
     ] {
         assert!(matches!(r.app.mint_link(bad, "alice").await, Err(AppError::Invalid(_))));
     }
@@ -415,7 +419,7 @@ async fn the_profile_names_the_server_the_topic_the_authority_and_carries_the_pa
 async fn expired_revoked_and_open_codes() {
     let r = rig().await;
     r.public().await;
-    let short = r.app.mint_link(NewLink { mode: EnrollmentMode::Device, params: Default::default(), expires_in: Some(Duration::from_secs(1)), max_uses: None, note: String::new() }, "a").await.unwrap();
+    let short = r.app.mint_link(NewLink { mode: EnrollmentMode::Device, params: Default::default(), expires_in: Some(Duration::from_secs(1)), max_uses: None, note: String::new(), identity_source: None }, "a").await.unwrap();
     let (link, code) = r.mint(5, &[]).await;
     assert!(r.app.revoke_link(&link.id, "bob").await.unwrap());
     assert!(!r.app.revoke_link(&link.id, "bob").await.unwrap(), "repeatable");
@@ -463,7 +467,7 @@ async fn a_mode_that_is_not_ready_gives_the_use_back() {
     r.public().await;
     let m = r
         .app
-        .mint_link(NewLink { mode: EnrollmentMode::UserEnrollment { managed_apple_id: "a@example.com".into() }, params: Default::default(), expires_in: None, max_uses: Some(1), note: String::new() }, "a")
+        .mint_link(NewLink { mode: EnrollmentMode::UserEnrollment { managed_apple_id: "a@example.com".into() }, params: Default::default(), expires_in: None, max_uses: Some(1), note: String::new(), identity_source: None }, "a")
         .await
         .unwrap();
     assert!(matches!(r.app.handout_profile(Some(&m.code)).await, Err(AppError::NotConfigured(_))));

@@ -7,14 +7,15 @@
 //! fixed number of statements however large the page), when a cursor is given up on, what an unknown outcome of
 //! defining a profile means, and who may be handed an enrollment profile.
 
-use crate::identity::{blocking, random_token};
+use crate::identity::{blocking, random_token, Proof};
 use crate::ports::{AbAccount, AbAssignOutcome, AbOptions, AbProfileDefinition, AppleBusiness, AppleBusinessFactory};
 use crate::{App, AppError, ProfileHandout, Result};
 use fc_domain::ade::{
     self, check_token_name, dedupe_latest, enrollment_params, enrollment_url, expiry_of, normalize_serial, plausible_serial, validate_profile, AbError, AdeDevice, AdeProfileSettings, AssignResult, DefineState,
     Expiry, Position, Step, SyncState,
 };
-use fc_domain::{AdeRequest, EnrollmentId, Event, EventKind};
+use fc_domain::{AdeRequest, EnrollmentId, Event, EventKind, IdentityKind};
+use fc_store::acme as acme_store;
 use fc_store::ade as store;
 use fc_store::{leases, links};
 use serde_json::{json, Value};
@@ -903,6 +904,12 @@ impl App {
     /// why); one whose outcome is unknown, or that failed for a reason that may pass, is kept and its state says so
     /// ([`App::ade_redefine_profile`] tries again).
     pub async fn ade_create_profile(&self, token_id: &str, name: &str, settings: AdeProfileSettings, actor: &str) -> Result<AdeProfile> {
+        self.ade_create_profile_with(token_id, name, settings, None, actor).await
+    }
+
+    /// [`App::ade_create_profile`] with the way devices of the profile get their identity certificate (`None`: the
+    /// `enroll.identity_source` setting decides).
+    pub async fn ade_create_profile_with(&self, token_id: &str, name: &str, settings: AdeProfileSettings, identity: Option<IdentityKind>, actor: &str) -> Result<AdeProfile> {
         validate_profile(name, &settings)?;
         let name = name.trim();
         let token = self.load_token(token_id).await?;
@@ -916,7 +923,12 @@ impl App {
         let id = uuid::Uuid::now_v7().to_string();
         let profile = {
             let mut c = self.acquire().await?;
-            store::create_profile(&mut c, &id, token_id, name, &settings, actor).await?
+            let mut p = store::create_profile(&mut c, &id, token_id, name, &settings, actor).await?;
+            if identity.is_some() {
+                store::set_profile_identity(&mut c, &id, identity).await?;
+                p.identity_source = identity;
+            }
+            p
         };
         let client = self.ab_client(&token).await.map_err(ab_to_app)?;
         match self.ade_ensure_defined(&token, &client, profile, actor).await.map_err(fail_to_app)? {
@@ -951,6 +963,17 @@ impl App {
             Defined::NotReady { message, refused: true, .. } => Err(AppError::Invalid(format!("Apple refused the profile: {message}"))),
             Defined::NotReady { .. } => self.load_profile(id).await,
         }
+    }
+
+    /// Chooses how devices of a profile get their identity certificate (`None`: follow `enroll.identity_source`). It
+    /// applies to profile requests from now on; a device that has its profile already keeps what it has.
+    pub async fn ade_set_profile_identity(&self, id: &str, identity: Option<IdentityKind>) -> Result<AdeProfile> {
+        let mut c = self.acquire().await?;
+        if store::get_profile(&mut c, id).await?.is_none() {
+            return Err(AppError::NotFound(format!("profile {id}")));
+        }
+        store::set_profile_identity(&mut c, id, identity).await?;
+        store::get_profile(&mut c, id).await?.ok_or_else(|| AppError::NotFound(format!("profile {id}")))
     }
 
     pub async fn ade_get_profile(&self, id: &str) -> Result<AdeProfile> {
@@ -1198,13 +1221,28 @@ impl App {
             return Err(AppError::Unauthorized("this device is not assigned to this server".into()));
         }
         let params = enrollment_params(&profile.token_id, &profile.id, &serial);
-        let challenge = random_token(2);
-        let enrollment = ctx.profile(challenge.clone(), &params)?;
+        let source = IdentityKind::resolve(profile.identity_source, ctx.default_source());
+        let secret = random_token(2);
+        let enrollment = ctx.profile_for(&Proof::new(source, secret.clone()), fc_domain::EnrollmentMode::Device, None, &params)?;
         let secs = ctx.settings.get_i64("enroll.challenge_seconds").unwrap_or(86_400) as f64;
+        let origin = json!({ "source": "ade", "token_id": profile.token_id, "profile_id": profile.id, "serial": serial, "identity_source": source.as_str() });
         let mut tx = self.begin().await?;
-        links::put_challenge(&mut tx, &challenge, secs, &params).await?;
+        match source {
+            IdentityKind::Scep => links::put_challenge(&mut tx, &secret, secs, &params, &origin).await?,
+            IdentityKind::Acme => {
+                // The device that attests must be the one Setup Assistant named (and Apple Business lists).
+                let grant = acme_store::Grant {
+                    link_id: None,
+                    mode: "device".into(),
+                    params: params.clone(),
+                    origin: origin.clone(),
+                    expected: fc_domain::acme::Expected { serial: Some(serial.clone()), udid: req.udid.clone().filter(|u| !u.is_empty()) },
+                };
+                acme_store::put_grant(&mut tx, &secret, secs, &grant).await?;
+            }
+        }
         let payload = json!({
-            "token_id": profile.token_id, "profile_id": profile.id, "serial": serial, "listed": known,
+            "token_id": profile.token_id, "profile_id": profile.id, "serial": serial, "listed": known, "identity_source": source.as_str(),
             "udid": req.udid, "product": req.product, "version": req.version, "language": req.language,
         });
         self.append_event(&mut tx, &event(EventKind::AdeEnrollmentStarted, &serial, payload)).await?;

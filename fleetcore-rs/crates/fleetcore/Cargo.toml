@@ -63,3 +63,7 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 # The load test raises the open-file limit for its thousands of connections.
 libc = "0.2"
 rsa = "0.9"
+# The ACME tests play a device: its account key (ES256, ES384 or RS256) and the P-384 key of Apple's larger Secure Enclave keys.
+ciborium = "0.2"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }

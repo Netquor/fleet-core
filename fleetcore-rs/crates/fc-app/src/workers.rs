@@ -46,7 +46,19 @@ pub struct HousekeepingReport {
     pub challenges_pruned: u64,
     /// Enrollment codes deleted (expired or revoked more than a day ago).
     pub links_pruned: u64,
+    /// ACME rows deleted: used nonces, expired grants, finished or expired orders, accounts with no order.
+    pub acme_nonces_pruned: u64,
+    pub acme_grants_pruned: u64,
+    pub acme_orders_pruned: u64,
+    pub acme_accounts_pruned: u64,
+    /// Account-driven enrollment grants deleted (expired or revoked more than a day ago).
+    pub account_grants_pruned: u64,
 }
+
+/// ACME rows are deleted this many at a time, so a pass over a million dead orders is many short statements and never one
+/// long lock; a pass stops after [`PRUNE_BATCHES`] of them and the next housekeeping round goes on.
+const PRUNE_BATCH: i64 = 5_000;
+const PRUNE_BATCHES: usize = 100;
 
 /// What one re-push sweep did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -168,7 +180,40 @@ impl App {
         let partitions_dropped = events::drop_partitions_older_than(&mut c, cutoff).await?;
         let idempotency_pruned = idempotency::prune(&mut c, s.idempotency_retention).await?;
         let (challenges_pruned, links_pruned) = fc_store::links::prune(&mut c, crate::identity::LINK_GRACE_SECS).await?;
-        Ok(Some(HousekeepingReport { partitions_created, partitions_dropped, idempotency_pruned, challenges_pruned, links_pruned }))
+        let retention = s.get_i64("acme.retention_seconds").unwrap_or(86_400) as f64;
+        let mut acme = fc_store::acme::Pruned::default();
+        for _ in 0..PRUNE_BATCHES {
+            let p = fc_store::acme::prune(&mut c, retention, PRUNE_BATCH).await?;
+            acme = fc_store::acme::Pruned { nonces: acme.nonces + p.nonces, grants: acme.grants + p.grants, orders: acme.orders + p.orders, accounts: acme.accounts + p.accounts };
+            if [p.nonces, p.grants, p.orders, p.accounts].iter().all(|n| (*n as i64) < PRUNE_BATCH) {
+                break;
+            }
+        }
+        let m = &self.inner.metrics;
+        m.acme_pruned("nonces", acme.nonces);
+        m.acme_pruned("grants", acme.grants);
+        m.acme_pruned("orders", acme.orders);
+        m.acme_pruned("accounts", acme.accounts);
+        let mut account_grants_pruned = 0;
+        for _ in 0..PRUNE_BATCHES {
+            let n = fc_store::account::prune(&mut c, crate::identity::LINK_GRACE_SECS, PRUNE_BATCH).await?;
+            account_grants_pruned += n;
+            if (n as i64) < PRUNE_BATCH {
+                break;
+            }
+        }
+        Ok(Some(HousekeepingReport {
+            partitions_created,
+            partitions_dropped,
+            idempotency_pruned,
+            challenges_pruned,
+            links_pruned,
+            acme_nonces_pruned: acme.nonces,
+            acme_grants_pruned: acme.grants,
+            acme_orders_pruned: acme.orders,
+            acme_accounts_pruned: acme.accounts,
+            account_grants_pruned,
+        }))
     }
 
     /// One re-push sweep under the `repush` lease: `None` when `push.repush_after_seconds` is 0 or another
@@ -339,7 +384,7 @@ async fn push_loop(app: App, mut rx: watch::Receiver<bool>) {
 async fn housekeeping_loop(app: App, mut rx: watch::Receiver<bool>) {
     loop {
         match app.housekeeping_round().await {
-            Ok(Some(r)) => tracing::info!(created = ?r.partitions_created, dropped = ?r.partitions_dropped, pruned = r.idempotency_pruned, challenges = r.challenges_pruned, links = r.links_pruned, "housekeeping"),
+            Ok(Some(r)) => tracing::info!(created = ?r.partitions_created, dropped = ?r.partitions_dropped, pruned = r.idempotency_pruned, challenges = r.challenges_pruned, links = r.links_pruned, acme_orders = r.acme_orders_pruned, acme_accounts = r.acme_accounts_pruned, "housekeeping"),
             Ok(None) => tracing::debug!("housekeeping lease held elsewhere"),
             // A lock timeout (a long transaction blocks partition DDL) lands here too: try again next round.
             Err(e) => tracing::warn!(error = %e, "housekeeping failed; will retry next round"),

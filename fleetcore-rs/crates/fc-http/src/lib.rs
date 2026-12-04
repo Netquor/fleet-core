@@ -3,6 +3,8 @@
 //!
 //! Everything Apple-, HTTP- or protobuf-shaped is translated here and nowhere else; the use cases never see it.
 
+mod account;
+mod acme;
 mod api;
 mod config;
 mod device;
@@ -73,6 +75,21 @@ pub fn build(app: App, cfg: HttpConfig) -> Result<Http, BuildError> {
         .route("/enroll", get(enroll::enroll))
         .route("/enroll/ade/{profile}", post(enroll::enroll_ade))
         .route("/scep", get(enroll::scep).post(enroll::scep))
+        .route("/.well-known/com.apple.remotemanagement", get(account::discovery))
+        .route("/enroll/account/authenticate", get(account::authenticate))
+        .route("/enroll/account/byod", post(account::enroll_byod))
+        .route("/enroll/account/adde", post(account::enroll_adde))
+        .route("/acme/directory", get(acme::directory))
+        .route("/acme/new-nonce", get(acme::new_nonce).head(acme::new_nonce))
+        .route("/acme/new-account", post(acme::new_account))
+        .route("/acme/new-order", post(acme::new_order))
+        .route("/acme/account/{id}", post(acme::account))
+        .route("/acme/account/{id}/orders", post(acme::account_orders))
+        .route("/acme/order/{id}", post(acme::order))
+        .route("/acme/order/{id}/finalize", post(acme::finalize))
+        .route("/acme/authz/{id}", post(acme::authorization))
+        .route("/acme/chall/{id}", post(acme::challenge))
+        .route("/acme/cert/{id}", post(acme::certificate))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))

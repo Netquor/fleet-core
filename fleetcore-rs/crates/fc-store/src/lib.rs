@@ -5,6 +5,8 @@
 //! several of them in one transaction. Statements are set-based (arrays through `unnest`) and a device request
 //! costs one round trip per function.
 
+pub mod account;
+pub mod acme;
 pub mod ade;
 pub mod authority;
 pub mod cert_auth;

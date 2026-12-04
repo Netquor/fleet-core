@@ -188,7 +188,7 @@ fn token_msg(token: &[u8], unlock: Option<&[u8]>) -> CheckIn {
 }
 
 fn cmd(uuid: &str) -> Command {
-    Command { uuid: uuid.into(), request_type: "DeviceInformation".into(), payload: format!("plist-{uuid}").into_bytes() }
+    Command { uuid: uuid.into(), request_type: "DeviceInformation".into(), payload: format!("plist-{uuid}").into_bytes(), queries: Vec::new() }
 }
 
 fn report(status: ReportStatus, uuid: Option<&str>) -> CommandReport {

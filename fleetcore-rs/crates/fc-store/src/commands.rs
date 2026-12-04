@@ -58,7 +58,7 @@ pub async fn next(conn: &mut PgConnection, id: &EnrollmentId, include_not_now: b
     .bind(include_not_now)
     .fetch_optional(conn)
     .await?;
-    row.map(|r| Ok(Command { uuid: r.try_get("uuid")?, request_type: r.try_get("request_type")?, payload: r.try_get("payload")? }))
+    row.map(|r| Ok(Command { uuid: r.try_get("uuid")?, request_type: r.try_get("request_type")?, payload: r.try_get("payload")?, queries: Vec::new() }))
         .transpose()
 }
 
@@ -77,7 +77,7 @@ pub async fn peek_next(conn: &mut PgConnection, id: &EnrollmentId, include_not_n
     .bind(include_not_now)
     .fetch_optional(conn)
     .await?;
-    row.map(|r| Ok(Command { uuid: r.try_get("uuid")?, request_type: r.try_get("request_type")?, payload: r.try_get("payload")? }))
+    row.map(|r| Ok(Command { uuid: r.try_get("uuid")?, request_type: r.try_get("request_type")?, payload: r.try_get("payload")?, queries: Vec::new() }))
         .transpose()
 }
 

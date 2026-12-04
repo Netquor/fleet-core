@@ -1,6 +1,7 @@
 use crate::rules::clamp_limit;
 use crate::{App, AppError, Result};
 use fc_domain::{Command, EnrollmentId, Event, EventKind};
+use fc_store::certs::Origin as EnrollmentOrigin;
 use fc_store::events::{self, StoredEvent};
 use fc_store::push_certs::{self, PushCert};
 use fc_store::{commands, enrollments, idempotency, push};
@@ -78,6 +79,18 @@ impl App {
                 return EnqueueOutcome::from_json(&v);
             }
         }
+        // A person's own device (User Enrollment) takes only the commands Apple allows on it: refuse the rest here, with the
+        // reason, instead of queuing what the device would answer with an error.
+        let restricted = enrollments::restricted_kinds(&mut tx, ids).await?;
+        let refused: Vec<String> = restricted
+            .iter()
+            .filter_map(|(id, kind)| fc_domain::restrict::check_command(*kind, &command.request_type, &command.queries).err().map(|r| format!("{id}: {r}")))
+            .collect();
+        if !refused.is_empty() {
+            let shown = refused.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+            let more = if refused.len() > 3 { format!(" (and {} more enrollments)", refused.len() - 3) } else { String::new() };
+            return Err(AppError::Invalid(format!("the command was not queued for any enrollment: {shown}{more}")));
+        }
         let (queued, unknown) = commands::enqueue(&mut tx, &command, ids).await?;
         if !no_push {
             let gone: HashSet<&EnrollmentId> = unknown.iter().collect();
@@ -140,6 +153,20 @@ impl App {
     pub async fn list_enrollments(&self, limit: i64, after: Option<&EnrollmentId>, enabled_only: bool, devices_only: bool) -> Result<Vec<enrollments::Enrollment>> {
         let mut c = self.acquire().await?;
         Ok(enrollments::list(&mut c, clamp_limit(limit, MAX_PAGE), after, enabled_only, devices_only).await?)
+    }
+
+    /// How one enrollment came in: the certificate it enrolled with, how it was issued (SCEP or ACME), whether its key was
+    /// attested, and the link, Apple Business profile or account sign-in it came from.
+    pub async fn enrollment_origin(&self, id: &EnrollmentId) -> Result<EnrollmentOrigin> {
+        let mut c = self.acquire().await?;
+        fc_store::certs::get_origin(&mut c, id).await?.ok_or_else(|| AppError::NotFound(format!("enrollment {id}")))
+    }
+
+    /// Device enrollments by id, `after` being the last id of the previous page, optionally only those that came in through
+    /// `source` (`link`, `open`, `ade`, `account`) or were issued `via` `scep` or `acme`.
+    pub async fn list_enrollment_origins(&self, limit: i64, after: Option<&EnrollmentId>, source: Option<&str>, via: Option<&str>) -> Result<Vec<EnrollmentOrigin>> {
+        let mut c = self.acquire().await?;
+        Ok(fc_store::certs::list_origins(&mut c, clamp_limit(limit, MAX_PAGE), after, source, via).await?)
     }
 
     /// Deletes the enrollment, its user channels, its certificate records and exceptions, queue rows and

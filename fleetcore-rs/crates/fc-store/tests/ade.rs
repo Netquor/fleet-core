@@ -296,7 +296,7 @@ async fn a_challenge_carries_what_its_profile_carried() {
     let challenge = uniq("challenge");
     let mut params = Params::new();
     params.insert("ade_serial".into(), "C02X".into());
-    links::put_challenge(&mut c, &challenge, 60.0, &params).await.unwrap();
+    links::put_challenge(&mut c, &challenge, 60.0, &params, &serde_json::json!({"source": "ade"})).await.unwrap();
     let consumed = links::consume_challenge(&mut c, &challenge).await.unwrap().unwrap();
     assert_eq!((consumed.link_id, consumed.params), (None, params));
     assert!(links::consume_challenge(&mut c, &challenge).await.unwrap().is_none(), "once");

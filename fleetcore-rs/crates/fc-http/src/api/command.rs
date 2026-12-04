@@ -18,14 +18,14 @@ fn ids(raw: Vec<String>) -> Vec<EnrollmentId> {
 impl CommandService for Commands {
     async fn enqueue(&self, _ctx: RequestContext, request: ServiceRequest<'_, EnqueueRequest>) -> ServiceResult<EnqueueResponse> {
         let req = request.to_owned_message();
-        let (uuid, request_type) = fc_apple::command_meta(&req.command)
-            .map_err(|e| ConnectError::invalid_argument(format!("the command is not a valid MDM command plist: {e}")))?;
+        let info = fc_apple::command_info(&req.command).map_err(|e| ConnectError::invalid_argument(format!("the command is not a valid MDM command plist: {e}")))?;
+        let (uuid, request_type) = (info.uuid, info.request_type);
         if req.enrollment_ids.is_empty() {
             return Err(ConnectError::invalid_argument("name at least one enrollment id to queue the command for"));
         }
         let key = (!req.idempotency_key.is_empty()).then_some(req.idempotency_key.as_str());
         let ids = ids(req.enrollment_ids);
-        let command = Command { uuid: uuid.clone(), request_type: request_type.clone(), payload: req.command };
+        let command = Command { uuid: uuid.clone(), request_type: request_type.clone(), payload: req.command, queries: info.queries };
         let out = self.0.app.enqueue(command, &ids, req.no_push, key).await.map_err(connect_err)?;
         Response::ok(EnqueueResponse {
             command_uuid: uuid,

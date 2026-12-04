@@ -381,6 +381,68 @@ pub static DEFINITIONS: &[SettingDef] = &[
     )
     .empty_ok()
     .checked(pem_roots),
+    SettingDef::choice(
+        "enroll.identity_source",
+        "scep",
+        &["scep", "acme"],
+        "How a device gets its identity certificate, for an enrollment link, an Apple Business profile or an account-driven enrollment that does not choose for itself. scep: the SCEP payload and a one-use challenge. acme: the ACME payload, with a hardware-bound key and, by acme.attestation, Apple's device attestation.",
+    ),
+    SettingDef::choice(
+        "acme.attestation",
+        "require",
+        &["require", "prefer", "off"],
+        "How hard the ACME server asks for Apple's device attestation of a device enrollment. require: the profile asks for it and no certificate is issued without evidence that chains to Apple's attestation root (or acme.trust_roots_pem), carries the challenge's freshness code and certifies the key in the CSR. prefer: the profile asks; evidence that is sent must check out, and a device that sends none is served and recorded as not attested. off: the profile does not ask, and the one-use grant in it is the only proof.",
+    ),
+    SettingDef::choice(
+        "acme.user_enrollment_attestation",
+        "prefer",
+        &["require", "prefer", "off"],
+        "acme.attestation for User Enrollment (account-driven BYOD). Apple leaves the serial number and UDID out of the attestation of a User Enrollment, so it can vouch for the key and the hardware, not for which device it is.",
+    ),
+    SettingDef::choice(
+        "acme.match",
+        "enforce",
+        &["enforce", "off"],
+        "Whether the serial number and UDID in an attestation must be those of the enrollment: the Apple Business device the order was opened for, and the device that then sends Authenticate with the certificate. off: the attestation is checked and recorded, and not compared.",
+    ),
+    SettingDef::seconds("acme.order_seconds", 3600, 60, 86_400, "How long an ACME order lives from the moment it is opened: the device must attest and finalize within it."),
+    SettingDef::seconds("acme.nonce_seconds", 600, 10, 86_400, "How long an ACME replay nonce can be used after it was issued."),
+    SettingDef::seconds(
+        "acme.retention_seconds",
+        86_400,
+        60,
+        2_592_000,
+        "How long a finished or expired ACME order, and an ACME account with no order, is kept before housekeeping deletes it. The certificate it issued stays on record in issued_certs.",
+    ),
+    SettingDef::text(
+        "acme.trust_roots_pem",
+        "",
+        "PEM certificates that an attestation must chain to. Empty: Apple's Enterprise Attestation Root CA, built in. Set it only to test with an attestation authority of your own. It replaces the built-in root. At most 2048 characters.",
+    )
+    .empty_ok()
+    .checked(pem_roots),
+    SettingDef::choice(
+        "account.enrollment_types",
+        "off",
+        &["off", "byod", "adde", "both"],
+        "Which account-driven enrollments the service discovery document (GET /.well-known/com.apple.remotemanagement) offers: byod (User Enrollment, mdm-byod), adde (account-driven device enrollment, mdm-adde), both, or off. Apple lets one discovery answer name one type: with both, the answer is mdm-byod unless the request says ?type=adde (a product that decides per person serves the discovery URL itself and redirects here with the type).",
+    ),
+    SettingDef::text(
+        "account.base_url",
+        "",
+        "The address the discovery document sends devices to (scheme, host and optional port; no path), for example https://mdm.example.com. Empty: server.public_url.",
+    )
+    .empty_ok()
+    .checked(public_url),
+    SettingDef::text(
+        "account.login_url",
+        "",
+        "The sign-in page of the product that authenticates people. The device's web sign-in is sent there with ?user-identifier=...&return_url=...; the product signs the person in, mints a grant (AccountEnrollmentService/MintGrant) and sends the browser to return_url with &grant=... appended. Empty: sign-in is not set up and account-driven enrollment answers 503.",
+    )
+    .empty_ok()
+    .starting_with(&["https://", "http://"]),
+    SettingDef::seconds("account.grant_seconds", 300, 10, 3600, "How long a minted grant can be redeemed when the mint call does not say."),
+    SettingDef::seconds("account.token_seconds", 900, 30, 86_400, "How long a device's access token works after its grant was redeemed: the time in which the device must fetch its enrollment profile."),
     SettingDef::int("push.batch", 500, 1, 5000, "Wake-ups one instance claims and sends per round."),
     SettingDef::seconds(
         "push.lease_seconds",

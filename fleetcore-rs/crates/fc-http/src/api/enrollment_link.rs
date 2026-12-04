@@ -61,6 +61,7 @@ fn link(l: &EnrollmentLink) -> pb::EnrollmentLink {
         revoked_at: ts_opt(l.revoked_at),
         revoked_by: l.revoked_by.clone(),
         note: l.note.clone(),
+        identity_source: l.identity_source.map(|i| i.as_str().to_owned()).unwrap_or_default(),
         ..Default::default()
     }
 }
@@ -85,6 +86,7 @@ impl pb::EnrollmentLinkService for EnrollmentLinks {
             expires_in: (req.expires_in_seconds > 0).then(|| Duration::from_secs(u64::from(req.expires_in_seconds))),
             max_uses: (req.max_uses > 0).then_some(req.max_uses),
             note: req.note,
+            identity_source: super::apple_business::identity_of(&req.identity_source)?,
         };
         let m = self.0.app.mint_link(n, &actor(&ctx)).await.map_err(connect_err)?;
         Response::ok(pb::MintEnrollmentLinkResponse { link: link(&m.link).into(), code: m.code, enroll_url: m.enroll_url.unwrap_or_default(), ..Default::default() })

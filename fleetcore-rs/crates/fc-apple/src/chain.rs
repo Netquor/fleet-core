@@ -1,7 +1,7 @@
 //! Certificate chain validation for the signer of an Automated Device Enrollment request: does this leaf chain, through
 //! the intermediates the device sent, to a root the caller trusts (Apple's device CA roots)?
 //!
-//! Checked: each certificate's signature by its issuer (RSA PKCS#1 v1.5 or ECDSA P-256 with SHA-1/256/384/512), that
+//! Checked: each certificate's signature by its issuer (RSA PKCS#1 v1.5 or ECDSA P-256 or P-384 with SHA-1/256/384/512), that
 //! the issuer's subject equals the certificate's issuer, that every certificate is valid at `now`, and that every
 //! intermediate is a CA (basicConstraints `cA`). Not checked: key usage, path length, name constraints, policies,
 //! revocation. A root is trusted because the caller named it, so its own signature and extensions are not examined.

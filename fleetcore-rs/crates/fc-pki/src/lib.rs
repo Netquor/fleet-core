@@ -7,11 +7,13 @@
 //! * [`generate_ca`], [`CertificateAuthority`]: a self-signed RSA CA that is also the SCEP recipient.
 //! * [`issue_from_csr`]: a device identity certificate from a PKCS#10 request.
 //! * [`scep_open`], [`scep_success`], [`scep_failure`], [`ca_caps`], [`ca_cert_response`]: SCEP, RFC 8894.
+//! * [`parse_jws`], [`verify_attestation`]: ACME's request signatures and Apple's `device-attest-01` evidence.
 //! * [`issued_by`], [`fingerprint_sha256`]: is this certificate one of ours.
 //! * [`cms_sign`], [`cms_verify`], [`cms_decrypt`], [`cms_encrypt`], [`smime_unwrap`]: CMS for profiles and the
 //!   Apple Business server token.
 
 mod algs;
+mod attest;
 mod ber;
 mod ca;
 mod cipher;
@@ -20,10 +22,17 @@ mod cmsio;
 mod csr;
 mod error;
 mod issue;
+mod jws;
 mod scep;
+#[cfg(feature = "test-util")]
+mod testauth;
 mod trust;
 mod x509util;
 
+pub use attest::{apple_attestation_roots, pem_certificates, verify_attestation, AttestError, Attested, APPLE_ENTERPRISE_ATTESTATION_ROOT_PEM};
+pub use jws::{parse_jws, Jwk, Jws, JwsAlg, JwsError, MAX_JWS_BYTES};
+#[cfg(feature = "test-util")]
+pub use testauth::{freshness_for, p256_spki_of, DeviceFacts, TestAttestationAuthority};
 pub use ca::{generate_ca, CaIdentity, CertificateAuthority, CA_KEY_BITS};
 #[cfg(feature = "test-util")]
 pub use ca::generate_ca_with_bits;

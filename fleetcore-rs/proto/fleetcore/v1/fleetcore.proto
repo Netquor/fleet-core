@@ -418,6 +418,8 @@ message EnrollmentLink {
   google.protobuf.Timestamp revoked_at = 11;
   string revoked_by = 12;
   string note = 13;
+  // How devices of this link get their identity certificate: "scep", "acme", or empty for the enroll.identity_source setting.
+  string identity_source = 14;
 }
 
 message MintEnrollmentLinkRequest {
@@ -433,6 +435,8 @@ message MintEnrollmentLinkRequest {
   // 0: one use.
   uint32 max_uses = 5;
   string note = 6;
+  // "scep", "acme", or empty: the enroll.identity_source setting decides.
+  string identity_source = 7;
 }
 
 message MintEnrollmentLinkResponse {
@@ -515,6 +519,13 @@ message IssuedCertificate {
   google.protobuf.Timestamp revoked_at = 11;
   string revoked_by = 12;
   string revoke_note = 13;
+  // "scep" or "acme".
+  string issued_via = 14;
+  // What Apple's attestation vouched for (a JSON object: serial_number, udid, properties), for a certificate whose key was
+  // attested over ACME; empty otherwise.
+  string attested_json = 15;
+  // How the enrollment came in (a JSON object with a "source": link, open, ade or account, and which one).
+  string origin_json = 16;
 }
 
 message ListCertificatesRequest {
@@ -735,6 +746,8 @@ message AdeProfile {
   google.protobuf.Timestamp created_at = 11;
   string created_by = 12;
   google.protobuf.Timestamp updated_at = 13;
+  // How devices of this profile get their identity certificate: "scep", "acme", or empty for the enroll.identity_source setting.
+  string identity_source = 14;
 }
 
 message CreateAdeProfileRequest {
@@ -747,12 +760,16 @@ message CreateAdeProfileRequest {
   // auto_advance_setup, skip_setup_items (array of Setup Assistant panes), anchor_certs, supervising_host_certs (arrays of
   // base64 DER). Unset keys are not sent, so Apple's defaults apply. The URL is fleetcore's.
   string settings_json = 3;
+  // "scep", "acme", or empty for the enroll.identity_source setting.
+  string identity_source = 4;
 }
 
 message RedefineAdeProfileRequest {
   string profile_id = 1;
   // New settings; empty keeps the stored ones.
   string settings_json = 2;
+  // Empty keeps the stored choice; "default" follows the enroll.identity_source setting; "scep" or "acme" chooses.
+  string identity_source = 3;
 }
 
 message GetAdeProfileRequest {
@@ -852,4 +869,177 @@ message GetAdeDeviceRequest {
   // Needed only when several tokens list the serial number.
   string token_id = 1;
   string serial = 2;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Account-driven enrollment (Apple's account sign-in: User Enrollment and account-driven device enrollment).
+//
+// fleetcore does not own user identity. The product on top authenticates the person its own way (its sign-in page is the
+// setting account.login_url), mints a one-use, short-lived grant for them here, and sends the person's browser back to
+// fleetcore with it; fleetcore exchanges the grant once for the access token the device keeps.
+// ---------------------------------------------------------------------------------------------------------------
+
+service AccountEnrollmentService {
+  // Grants a named person the right to enroll. The grant is shown once.
+  rpc MintGrant(MintAccountGrantRequest) returns (MintAccountGrantResponse);
+  rpc ListGrants(ListAccountGrantsRequest) returns (ListAccountGrantsResponse);
+  // Stops a grant, and the access token it became, from working. Repeatable.
+  rpc RevokeGrant(RevokeAccountGrantRequest) returns (RevokeAccountGrantResponse);
+}
+
+enum AccountEnrollmentMode {
+  ACCOUNT_ENROLLMENT_MODE_UNSPECIFIED = 0;
+  // User Enrollment: a person's own device (mdm-byod).
+  ACCOUNT_ENROLLMENT_MODE_BYOD = 1;
+  // Account-driven device enrollment: an organization's device (mdm-adde).
+  ACCOUNT_ENROLLMENT_MODE_ADDE = 2;
+}
+
+enum AccountGrantState {
+  ACCOUNT_GRANT_STATE_UNSPECIFIED = 0;
+  // Minted; the browser has not brought it back yet.
+  ACCOUNT_GRANT_STATE_ACTIVE = 1;
+  // Exchanged for an access token; the device has not fetched its profile yet.
+  ACCOUNT_GRANT_STATE_REDEEMED = 2;
+  // The device fetched its enrollment profile.
+  ACCOUNT_GRANT_STATE_USED = 3;
+  ACCOUNT_GRANT_STATE_EXPIRED = 4;
+  ACCOUNT_GRANT_STATE_REVOKED = 5;
+}
+
+message AccountGrant {
+  string id = 1;
+  AccountGrantState state = 2;
+  string user_identifier = 3;
+  string managed_apple_id = 4;
+  AccountEnrollmentMode mode = 5;
+  string identity_source = 6;
+  string params_json = 7;
+  string note = 8;
+  google.protobuf.Timestamp expires_at = 9;
+  google.protobuf.Timestamp created_at = 10;
+  string created_by = 11;
+  google.protobuf.Timestamp redeemed_at = 12;
+  google.protobuf.Timestamp token_expires_at = 13;
+  // Times the device fetched its profile with the access token.
+  uint32 profile_fetches = 14;
+  google.protobuf.Timestamp revoked_at = 15;
+  string revoked_by = 16;
+}
+
+message MintAccountGrantRequest {
+  // What the person typed at sign-in (user@domain).
+  string user_identifier = 1;
+  // The person's Managed Apple Account: the profile assigns the device to it. For a federated account it is the same as
+  // user_identifier.
+  string managed_apple_id = 2;
+  AccountEnrollmentMode mode = 3;
+  // A small JSON object, as for an enrollment link: carried into the profile's URLs and the events of the device.
+  string params_json = 4;
+  // 0: account.grant_seconds. At most 1 hour.
+  uint32 expires_in_seconds = 5;
+  // "scep", "acme", or empty for the enroll.identity_source setting.
+  string identity_source = 6;
+  string note = 7;
+}
+
+message MintAccountGrantResponse {
+  AccountGrant grant = 1;
+  // The grant itself. It is not stored and cannot be shown again.
+  string secret = 2;
+  // Where to send the person's browser to hand the grant to fleetcore (the web sign-in address with ?grant=...): the
+  // device's web sign-in then receives Apple's callback with the access token.
+  string authenticate_url = 3;
+}
+
+message ListAccountGrantsRequest {
+  // Unspecified: every state.
+  AccountGrantState state = 1;
+  // Only grants minted for this person.
+  string user_identifier = 2;
+  uint32 limit = 3;
+  string page_token = 4;
+}
+
+message ListAccountGrantsResponse {
+  repeated AccountGrant grants = 1;
+  string next_page_token = 2;
+}
+
+message RevokeAccountGrantRequest {
+  string id = 1;
+}
+
+message RevokeAccountGrantResponse {
+  // False when it was revoked before.
+  bool revoked = 1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// How each enrollment came in.
+// ---------------------------------------------------------------------------------------------------------------
+
+service EnrollmentOriginService {
+  rpc Get(GetEnrollmentOriginRequest) returns (EnrollmentOrigin);
+  // Device enrollments by id, optionally only those that came in one way.
+  rpc List(ListEnrollmentOriginsRequest) returns (ListEnrollmentOriginsResponse);
+}
+
+enum EnrollmentSource {
+  ENROLLMENT_SOURCE_UNSPECIFIED = 0;
+  // An enrollment link (code).
+  ENROLLMENT_SOURCE_LINK = 1;
+  // Open enrollment (enroll.open).
+  ENROLLMENT_SOURCE_OPEN = 2;
+  // Apple Business: the device in Setup Assistant.
+  ENROLLMENT_SOURCE_APPLE_BUSINESS = 3;
+  // Account sign-in (User Enrollment or account-driven device enrollment).
+  ENROLLMENT_SOURCE_ACCOUNT = 4;
+  // No certificate of this server's authority is on record for it (an enrollment imported from elsewhere).
+  ENROLLMENT_SOURCE_UNKNOWN = 5;
+}
+
+enum IdentityVia {
+  IDENTITY_VIA_UNSPECIFIED = 0;
+  IDENTITY_VIA_SCEP = 1;
+  IDENTITY_VIA_ACME = 2;
+}
+
+message EnrollmentOrigin {
+  string enrollment_id = 1;
+  EnrollmentKind kind = 2;
+  EnrollmentSource source = 3;
+  IdentityVia identity_via = 4;
+  // Whether Apple's attestation vouched for the key of the certificate it enrolled with.
+  bool attested = 5;
+  // The serial number the device said it has in its Authenticate.
+  string serial_number = 6;
+  // What the attestation said (empty when not attested, or when it omitted them, as for a User Enrollment).
+  string attested_serial_number = 7;
+  string attested_udid = 8;
+  string attested_json = 9;
+  // The enrollment link, for source LINK.
+  string link_id = 10;
+  // The origin as recorded (a JSON object): for Apple Business the token, profile and serial; for account sign-in the grant.
+  string origin_json = 11;
+  string certificate_serial = 12;
+  google.protobuf.Timestamp certificate_issued_at = 13;
+}
+
+message GetEnrollmentOriginRequest {
+  string enrollment_id = 1;
+}
+
+message ListEnrollmentOriginsRequest {
+  uint32 limit = 1;
+  string page_token = 2;
+  // Unspecified: every source.
+  EnrollmentSource source = 3;
+  // Unspecified: either.
+  IdentityVia identity_via = 4;
+}
+
+message ListEnrollmentOriginsResponse {
+  repeated EnrollmentOrigin origins = 1;
+  string next_page_token = 2;
 }

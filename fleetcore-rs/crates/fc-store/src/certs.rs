@@ -49,6 +49,12 @@ pub struct IssuedCert {
     pub revoked_at: Option<OffsetDateTime>,
     pub revoked_by: String,
     pub revoke_note: String,
+    /// `scep` or `acme`.
+    pub issued_via: String,
+    /// What Apple's attestation vouched for; `None`: the certificate was not attested.
+    pub attested: Option<serde_json::Value>,
+    /// How the enrollment came in: `{"source": "link" | "open" | "ade" | "account", ...}`.
+    pub origin: serde_json::Value,
 }
 
 /// A certificate to record. `enrollment_id` is set when a renewal inherits the binding of the certificate it renews.
@@ -62,12 +68,15 @@ pub struct NewCert<'a> {
     pub link_id: Option<&'a str>,
     pub enrollment_id: Option<&'a EnrollmentId>,
     pub renewed_from: Option<&'a str>,
+    pub issued_via: &'a str,
+    pub attested: Option<&'a serde_json::Value>,
+    pub origin: &'a serde_json::Value,
 }
 
 const STATE_SQL: &str = "CASE WHEN revoked_at IS NOT NULL THEN 'revoked' WHEN not_after <= now() THEN 'expired' ELSE 'active' END";
 
 fn columns() -> String {
-    format!("seq, sha256, serial, subject, common_name, {STATE_SQL} AS state, issued_at, not_after, link_id, enrollment_id, renewed_from, revoked_at, revoked_by, revoke_note")
+    format!("seq, sha256, serial, subject, common_name, {STATE_SQL} AS state, issued_at, not_after, link_id, enrollment_id, renewed_from, revoked_at, revoked_by, revoke_note, issued_via, attested, origin")
 }
 
 fn from_row(r: &PgRow) -> Result<IssuedCert> {
@@ -87,11 +96,17 @@ fn from_row(r: &PgRow) -> Result<IssuedCert> {
         revoked_at: r.try_get("revoked_at")?,
         revoked_by: r.try_get("revoked_by")?,
         revoke_note: r.try_get("revoke_note")?,
+        issued_via: r.try_get("issued_via")?,
+        attested: r.try_get("attested")?,
+        origin: r.try_get("origin")?,
     })
 }
 
 pub async fn insert(conn: &mut PgConnection, c: &NewCert<'_>) -> Result<()> {
-    sqlx::query("INSERT INTO issued_certs (sha256, serial, subject, common_name, not_after, link_id, enrollment_id, renewed_from) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+    sqlx::query(
+        "INSERT INTO issued_certs (sha256, serial, subject, common_name, not_after, link_id, enrollment_id, renewed_from, issued_via, attested, origin)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+    )
         .bind(c.sha256)
         .bind(c.serial)
         .bind(c.subject)
@@ -100,6 +115,9 @@ pub async fn insert(conn: &mut PgConnection, c: &NewCert<'_>) -> Result<()> {
         .bind(c.link_id)
         .bind(c.enrollment_id.map(|e| e.as_str()))
         .bind(c.renewed_from)
+        .bind(c.issued_via)
+        .bind(c.attested)
+        .bind(c.origin)
         .execute(conn)
         .await?;
     Ok(())
@@ -214,4 +232,66 @@ pub async fn revoke(conn: &mut PgConnection, target: Target<'_>, note: &str, by:
     .fetch_one(conn)
     .await?;
     Ok(Revoked { serials: row.try_get("serials")?, devices: row.try_get("devices")? })
+}
+
+/// How one device enrollment came in, read from the newest certificate bound to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Origin {
+    pub enrollment_id: EnrollmentId,
+    pub kind: String,
+    pub serial_number: Option<String>,
+    /// The newest certificate bound to the enrollment, if there is one (an enrollment imported from elsewhere has none).
+    pub certificate: Option<OriginCert>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OriginCert {
+    pub serial: String,
+    pub issued_via: String,
+    pub attested: Option<serde_json::Value>,
+    pub origin: serde_json::Value,
+    pub link_id: Option<String>,
+    pub issued_at: OffsetDateTime,
+}
+
+fn origin_from(r: &PgRow) -> Result<Origin> {
+    let serial: Option<String> = r.try_get("cert_serial")?;
+    let certificate = match serial {
+        None => None,
+        Some(serial) => Some(OriginCert {
+            serial,
+            issued_via: r.try_get("issued_via")?,
+            attested: r.try_get("attested")?,
+            origin: r.try_get("origin")?,
+            link_id: r.try_get("link_id")?,
+            issued_at: r.try_get("issued_at")?,
+        }),
+    };
+    Ok(Origin { enrollment_id: EnrollmentId(r.try_get("id")?), kind: r.try_get("kind")?, serial_number: r.try_get("serial_number")?, certificate })
+}
+
+const ORIGIN_SQL: &str = "SELECT e.id, e.kind, e.serial_number, c.serial AS cert_serial, c.issued_via, c.attested, c.origin, c.link_id, c.issued_at
+    FROM enrollments e
+    LEFT JOIN LATERAL (SELECT serial, issued_via, attested, origin, link_id, issued_at FROM issued_certs WHERE enrollment_id = e.id ORDER BY seq DESC LIMIT 1) c ON true";
+
+/// The origin of one enrollment (a device channel).
+pub async fn get_origin(conn: &mut PgConnection, id: &EnrollmentId) -> Result<Option<Origin>> {
+    let row = sqlx::query(&format!("{ORIGIN_SQL} WHERE e.id = $1")).bind(id.as_str()).fetch_optional(conn).await?;
+    row.as_ref().map(origin_from).transpose()
+}
+
+/// Device enrollments (not their user channels) by id, `after` being the last id of the previous page.
+pub async fn list_origins(conn: &mut PgConnection, limit: i64, after: Option<&EnrollmentId>, source: Option<&str>, issued_via: Option<&str>) -> Result<Vec<Origin>> {
+    let rows = sqlx::query(&format!(
+        "{ORIGIN_SQL} WHERE e.parent_id IS NULL AND ($1::text IS NULL OR e.id > $1)
+           AND ($2::text IS NULL OR c.origin->>'source' = $2) AND ($3::text IS NULL OR c.issued_via = $3)
+         ORDER BY e.id LIMIT $4"
+    ))
+    .bind(after.map(|a| a.as_str()))
+    .bind(source)
+    .bind(issued_via)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(origin_from).collect()
 }

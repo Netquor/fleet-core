@@ -173,6 +173,9 @@ pub trait Authority: Send + Sync {
     fn success_reply(&self, req: &ScepRequest, cert: &IssuedCertificate) -> Result<Vec<u8>, String>;
     /// Issues a device certificate for the request's key, valid `valid_days` days from `now`.
     fn issue(&self, req: &ScepRequest, valid_days: u32, now: OffsetDateTime) -> Result<IssuedCertificate, String>;
+    /// Issues a device certificate for a PKCS#10 request that did not come through SCEP (ACME's finalize): its subject and
+    /// key, nothing else copied from it. The key may be RSA or an EC key on P-256 or P-384.
+    fn issue_for_csr(&self, csr_der: &[u8], valid_days: u32, now: OffsetDateTime) -> Result<IssuedCertificate, String>;
     /// Whether this authority issued `cert_der` and both are valid at `now`.
     fn issued_by_us(&self, cert_der: &[u8], now: OffsetDateTime) -> Result<(), String>;
     /// Wraps `content` (a profile) in a CMS signature made with the authority's key.
@@ -267,4 +270,78 @@ pub trait AppleBusinessFactory: Send + Sync {
     fn inspect_token(&self, decrypted: &[u8]) -> Result<TokenFacts, String>;
     /// An account client for a decrypted token.
     fn open(&self, decrypted: &[u8], opts: &AbOptions) -> Result<Arc<dyn AppleBusiness>, AbError>;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ACME's cryptography: JSON Web Signatures, certificate requests and Apple's device attestation. Pure and CPU-bound, like
+// the authority's: the use cases call these on a blocking thread and decide what the answers mean.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// An ACME request, parsed: its protected header and payload, not yet verified.
+pub struct JwsRequest {
+    /// `ES256`, `ES384` or `RS256`.
+    pub alg: String,
+    pub nonce: Option<String>,
+    pub url: Option<String>,
+    /// The account URL, for a request from an account.
+    pub kid: Option<String>,
+    /// The key the request carries (a new account), as the canonical JSON its thumbprint is the hash of.
+    pub jwk: Option<String>,
+    pub payload: Vec<u8>,
+    /// The payload member was the empty string: a POST-as-GET.
+    pub payload_empty: bool,
+    /// What the adapter needs to verify the signature: opaque to the use cases.
+    pub opaque: Arc<dyn Any + Send + Sync>,
+}
+
+impl std::fmt::Debug for JwsRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JwsRequest").field("alg", &self.alg).field("url", &self.url).field("kid", &self.kid).finish_non_exhaustive()
+    }
+}
+
+/// What a certificate request says, once its signature has been checked with its own key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsrFacts {
+    /// The requested key, a DER SubjectPublicKeyInfo.
+    pub public_key_spki_der: Vec<u8>,
+    pub common_name: Option<String>,
+}
+
+/// What a verified attestation says about the device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttestedDevice {
+    /// The attested key, a DER SubjectPublicKeyInfo.
+    pub public_key_spki_der: Vec<u8>,
+    pub serial_number: Option<String>,
+    pub udid: Option<String>,
+    /// Every property of the leaf, by name (`sepos_version`, `os_version`, ...).
+    pub properties: std::collections::BTreeMap<String, String>,
+}
+
+/// Why evidence was not accepted. The use cases map these to what the device is told and to a metric label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttestFailure {
+    /// Not an attestation object in a format fleetcore knows.
+    Malformed,
+    /// Does not chain to a trusted root, or a certificate in it is not valid now.
+    Chain,
+    /// The freshness code is missing or is not the hash of this challenge's token.
+    Freshness,
+    /// The attested key is not one a Secure Enclave makes.
+    Key,
+}
+
+pub trait AcmeCrypto: Send + Sync {
+    /// Reads a request's structure (the flattened JWS of RFC 8555 section 6.2). It does not verify the signature.
+    fn parse_jws(&self, body: &[u8]) -> Result<JwsRequest, String>;
+    /// The RFC 7638 thumbprint of a key in the canonical JSON [`JwsRequest::jwk`] has: the name of its account.
+    fn thumbprint(&self, jwk: &str) -> Result<String, String>;
+    /// Whether the request is signed by `jwk` (canonical JSON).
+    fn verify_jws(&self, req: &JwsRequest, jwk: &str) -> Result<(), String>;
+    /// Reads a PKCS#10 request and verifies its signature.
+    fn inspect_csr(&self, csr_der: &[u8]) -> Result<CsrFacts, String>;
+    /// Verifies an attestation object for the challenge `token`. `roots_pem` are the roots to chain to; empty means
+    /// Apple's Enterprise Attestation Root CA.
+    fn verify_attestation(&self, att_obj: &[u8], token: &str, roots_pem: &str, now: OffsetDateTime) -> Result<AttestedDevice, AttestFailure>;
 }

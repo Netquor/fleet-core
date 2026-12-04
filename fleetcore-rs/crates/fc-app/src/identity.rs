@@ -10,8 +10,10 @@ use crate::ports::{Authority, AuthorityFactory, CaSubject, IssuedCertificate, Sc
 use crate::settings::Settings;
 use crate::{App, AppError, DeviceCert, Result};
 use fc_domain::link::{self, LinkState, Params};
-use fc_domain::{EnrollmentId, EnrollmentMode, EnrollmentProfile, Event, EventKind, ScepSettings};
+use fc_domain::acme::AttestationPolicy;
+use fc_domain::{AcmeSettings, EnrollmentId, EnrollmentMode, EnrollmentProfile, Event, EventKind, IdentityKind, IdentitySource, ScepSettings};
 use fc_store::certs::{self, CertState, NewCert};
+use fc_store::acme as acme_store;
 use fc_store::links::{self, NewLink as StoreNewLink};
 use fc_store::{authority as store_authority, push_certs};
 use serde_json::json;
@@ -62,6 +64,8 @@ pub struct NewLink {
     /// `None`: one use.
     pub max_uses: Option<u32>,
     pub note: String,
+    /// How a device of this link gets its identity certificate; `None`: the `enroll.identity_source` setting.
+    pub identity_source: Option<IdentityKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +86,20 @@ pub struct ProfileHandout {
     pub link_id: Option<String>,
 }
 
+/// What a certificate is recorded with: who it is for, how it came to be issued and how the enrollment came in.
+pub(crate) struct Issuance<'a> {
+    pub common_name: &'a str,
+    pub link_id: Option<&'a str>,
+    pub enrollment_id: Option<&'a EnrollmentId>,
+    pub renewed_from: Option<&'a str>,
+    /// What the profile's URLs carried, for a certificate that belongs to no link.
+    pub params: &'a Params,
+    pub origin: &'a serde_json::Value,
+    /// `scep` or `acme`.
+    pub via: &'static str,
+    pub attested: Option<&'a serde_json::Value>,
+}
+
 /// What an enrollment profile is built from: see [`App::handout_context`].
 pub(crate) struct HandoutContext {
     pub settings: Arc<Settings>,
@@ -90,24 +108,76 @@ pub(crate) struct HandoutContext {
     pub topic: String,
 }
 
+/// What a profile's identity payload carries to prove the device may have a certificate: the one-use SCEP challenge, or the
+/// one-use ACME grant (the payload's `ClientIdentifier`).
+#[derive(Debug, Clone)]
+pub(crate) enum Proof {
+    Scep(String),
+    Acme(String),
+}
+
+impl Proof {
+    pub(crate) fn new(kind: IdentityKind, secret: String) -> Self {
+        match kind {
+            IdentityKind::Scep => Proof::Scep(secret),
+            IdentityKind::Acme => Proof::Acme(secret),
+        }
+    }
+}
+
 impl HandoutContext {
-    /// A device enrollment profile with a one-use SCEP challenge. `params` ride in the query of its MDM and check-in URLs,
-    /// so every request the device makes carries them.
-    pub(crate) fn profile(&self, challenge: String, params: &Params) -> Result<EnrollmentProfile> {
+    /// The identity source the settings choose when nothing more specific does.
+    pub(crate) fn default_source(&self) -> IdentityKind {
+        IdentityKind::parse(self.settings.text("enroll.identity_source")).unwrap_or(IdentityKind::Scep)
+    }
+
+    /// How hard attestation is asked for an enrollment of this mode.
+    pub(crate) fn attestation_policy(&self, mode: &EnrollmentMode) -> AttestationPolicy {
+        attestation_policy(&self.settings, mode)
+    }
+
+    /// An enrollment profile of any mode with either identity source. `common_name` names the certificate; without one a
+    /// device uses its own hardware UUID (a User Enrollment has none, so it must be given one).
+    ///
+    /// An ACME identity is hardware bound, and asks for attestation as the policy of the mode says.
+    pub(crate) fn profile_for(&self, proof: &Proof, mode: EnrollmentMode, common_name: Option<&str>, params: &Params) -> Result<EnrollmentProfile> {
         let s = &self.settings;
         let identifier = nonempty(s.text("enroll.profile_identifier"))
             .map(str::to_owned)
             .or_else(|| link::default_profile_identifier(&self.public))
             .ok_or_else(|| AppError::NotConfigured("server.public_url has no host".into()))?;
-        let mut scep = ScepSettings::new(format!("{}/scep", self.public), challenge);
+        let mut scep = ScepSettings::new(format!("{}/scep", self.public), match proof { Proof::Scep(c) => c.clone(), Proof::Acme(_) => String::new() });
         scep.ca_fingerprint = Some(self.authority.fingerprint_sha1());
+        if let Some(cn) = common_name {
+            scep.subject_common_name = cn.to_owned();
+        }
+        let policy = self.attestation_policy(&mode);
         let mut profile = EnrollmentProfile::new_scep(identifier, s.text("enroll.organization").trim(), self.topic.clone(), link::with_query(&format!("{}/mdm", self.public), params), scep);
+        if let Proof::Acme(grant) = proof {
+            let mut a = AcmeSettings::new(format!("{}/acme/directory", self.public));
+            a.client_identifier = Some(grant.clone());
+            // Attestation certifies a key that cannot leave the Secure Enclave, so the two go together.
+            a.hardware_bound = true;
+            a.attest = policy.profile_attests();
+            a.subject_organization = profile.organization().to_owned();
+            if let Some(cn) = common_name {
+                a.subject_common_name = cn.to_owned();
+            }
+            profile.identity = IdentitySource::Acme(a);
+        }
+        profile.mode = mode;
         profile.check_in_url = Some(link::with_query(&format!("{}/checkin", self.public), params));
         // A device that signs its requests is what makes this work behind any proxy (see `device.cert_source`).
         profile.sign_message = s.cert_source() == "signature";
         profile.validate()?;
         Ok(profile)
     }
+}
+
+/// `acme.attestation` for a device enrollment, `acme.user_enrollment_attestation` for a User Enrollment.
+pub(crate) fn attestation_policy(s: &Settings, mode: &EnrollmentMode) -> AttestationPolicy {
+    let key = if matches!(mode, EnrollmentMode::UserEnrollment { .. }) { "acme.user_enrollment_attestation" } else { "acme.attestation" };
+    AttestationPolicy::parse(s.text(key)).unwrap_or(AttestationPolicy::Require)
 }
 
 pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
@@ -270,12 +340,12 @@ impl App {
         let mut tx = self.begin().await?;
         let l = links::create(
             &mut tx,
-            &StoreNewLink { id: &id, code: &code, mode: &n.mode, params: &n.params, max_uses: max_uses as i32, expires_in_secs: secs(ttl), created_by: actor, note: &n.note },
+            &StoreNewLink { id: &id, code: &code, mode: &n.mode, params: &n.params, max_uses: max_uses as i32, expires_in_secs: secs(ttl), created_by: actor, note: &n.note, identity_source: n.identity_source },
         )
         .await?;
         let payload = json!({
             "link_id": l.id, "mode": n.mode, "params": n.params, "max_uses": l.max_uses,
-            "expires_at": l.expires_at.unix_timestamp(), "actor": actor, "note": n.note,
+            "expires_at": l.expires_at.unix_timestamp(), "actor": actor, "note": n.note, "identity_source": n.identity_source,
         });
         self.append_event(&mut tx, &Event { kind: EventKind::EnrollmentLinkMinted, enrollment_id: EnrollmentId(String::new()), payload, raw: None }).await?;
         tx.commit().await?;
@@ -320,21 +390,29 @@ impl App {
             None if s.get_bool("enroll.open") == Some(true) => None,
             None => return Err(AppError::NotFound("enrollment code".into())),
         };
-        let challenge = random_token(2);
+        let secret = random_token(2);
         let challenge_secs = s.get_i64("enroll.challenge_seconds").unwrap_or(86_400) as f64;
+        let default = ctx.default_source();
         let mut tx = self.begin().await?;
         let handed = match code {
-            Some(c) => links::take_use(&mut tx, c, &challenge, challenge_secs).await?.ok_or_else(|| AppError::NotFound("enrollment code".into()))?,
+            Some(c) => links::take_use(&mut tx, c, &secret, challenge_secs, default).await?.ok_or_else(|| AppError::NotFound("enrollment code".into()))?,
             None => {
-                links::put_open_challenge(&mut tx, &challenge, challenge_secs).await?;
-                links::HandedOut { link_id: String::new(), mode: EnrollmentMode::Device, params: Params::new() }
+                match default {
+                    IdentityKind::Scep => links::put_open_challenge(&mut tx, &secret, challenge_secs).await?,
+                    IdentityKind::Acme => {
+                        let grant = acme_store::Grant { link_id: None, mode: "device".into(), params: Params::new(), origin: json!({"source": "open"}), expected: Default::default() };
+                        acme_store::put_grant(&mut tx, &secret, challenge_secs, &grant).await?;
+                    }
+                }
+                links::HandedOut { link_id: String::new(), mode: EnrollmentMode::Device, params: Params::new(), identity_source: Some(default) }
             }
         };
         if handed.mode != EnrollmentMode::Device {
             // Dropping the transaction gives the use back.
-            return Err(AppError::NotConfigured("this enrollment mode is not available yet: only device enrollment is".into()));
+            return Err(AppError::NotConfigured("this enrollment mode is not available through a link: a person enrolls with account sign-in (AccountEnrollmentService)".into()));
         }
-        let profile = ctx.profile(challenge, &handed.params)?;
+        let proof = Proof::new(handed.identity_source.unwrap_or(default), secret);
+        let profile = ctx.profile_for(&proof, EnrollmentMode::Device, None, &handed.params)?;
         tx.commit().await?;
         let link_id = (!handed.link_id.is_empty()).then_some(handed.link_id);
         Ok(ProfileHandout { profile, sign: s.get_bool("enroll.sign_profiles").unwrap_or(true), link_id })
@@ -431,7 +509,10 @@ impl App {
                 return Ok(Err((ScepFail::BadRequest, "the certificate request cannot be served")));
             }
         };
-        self.record_issued(&mut tx, req, &cert, consumed.link_id.as_deref(), None, None, &consumed.params).await?;
+        let cn = req.common_name.clone().unwrap_or_default();
+        let origin = if consumed.origin.as_object().is_some_and(|o| !o.is_empty()) { consumed.origin.clone() } else { json!({"source": if consumed.link_id.is_some() { "link" } else { "open" }, "link_id": consumed.link_id}) };
+        let issuance = Issuance { common_name: &cn, link_id: consumed.link_id.as_deref(), enrollment_id: None, renewed_from: None, params: &consumed.params, origin: &origin, via: "scep", attested: None };
+        self.record_issued(&mut tx, &cert, &issuance).await?;
         tx.commit().await?;
         tracing::info!(transaction = %req.transaction_id, serial = %cert.serial_hex, "certificate issued");
         Ok(Ok(cert))
@@ -467,7 +548,19 @@ impl App {
                 return Ok(Err((ScepFail::BadRequest, "the certificate request cannot be served")));
             }
         };
-        self.record_issued(&mut tx, req, &cert, old.link_id.as_deref(), old.enrollment_id.as_ref(), Some(&old.serial), &Params::new()).await?;
+        let cn = req.common_name.clone().unwrap_or_default();
+        let no_params = Params::new();
+        let issuance = Issuance {
+            common_name: &cn,
+            link_id: old.link_id.as_deref(),
+            enrollment_id: old.enrollment_id.as_ref(),
+            renewed_from: Some(&old.serial),
+            params: &no_params,
+            origin: &old.origin,
+            via: "scep",
+            attested: old.attested.as_ref(),
+        };
+        self.record_issued(&mut tx, &cert, &issuance).await?;
         if let Some(device) = &old.enrollment_id {
             // The device keeps speaking: its next request with the new certificate needs no new Authenticate.
             certs::associate_renewal(&mut tx, device, &cert.sha256).await?;
@@ -480,34 +573,38 @@ impl App {
         Ok(Ok(cert))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn record_issued(
-        &self,
-        tx: &mut fc_store::PgConnection,
-        req: &ScepRequest,
-        cert: &IssuedCertificate,
-        link_id: Option<&str>,
-        enrollment_id: Option<&EnrollmentId>,
-        renewed_from: Option<&str>,
-        challenge_params: &Params,
-    ) -> Result<()> {
-        let cn = req.common_name.clone().unwrap_or_default();
+    /// Records a certificate the authority issued, with how it was issued and how the enrollment came in, and writes its
+    /// event, in the caller's transaction.
+    pub(crate) async fn record_issued(&self, tx: &mut fc_store::PgConnection, cert: &IssuedCertificate, i: &Issuance<'_>) -> Result<()> {
         certs::insert(
             tx,
-            &NewCert { sha256: &cert.sha256, serial: &cert.serial_hex, subject: &cert.subject, common_name: &cn, not_after: cert.not_after, link_id, enrollment_id, renewed_from },
+            &NewCert {
+                sha256: &cert.sha256,
+                serial: &cert.serial_hex,
+                subject: &cert.subject,
+                common_name: i.common_name,
+                not_after: cert.not_after,
+                link_id: i.link_id,
+                enrollment_id: i.enrollment_id,
+                renewed_from: i.renewed_from,
+                issued_via: i.via,
+                attested: i.attested,
+                origin: i.origin,
+            },
         )
         .await?;
-        let params = match link_id {
+        let params = match i.link_id {
             Some(l) => links::get(tx, l).await?.map(|l| l.params).unwrap_or_default(),
-            None => challenge_params.clone(),
+            None => i.params.clone(),
         };
         let payload = json!({
-            "serial": cert.serial_hex, "sha256": hex(&cert.sha256), "subject": cert.subject, "common_name": cn,
-            "not_after": cert.not_after.unix_timestamp(), "link_id": link_id, "params": params, "renewal_of": renewed_from,
+            "serial": cert.serial_hex, "sha256": hex(&cert.sha256), "subject": cert.subject, "common_name": i.common_name,
+            "not_after": cert.not_after.unix_timestamp(), "link_id": i.link_id, "params": params, "renewal_of": i.renewed_from,
+            "issued_via": i.via, "attested": i.attested, "origin": i.origin,
         });
         // A device puts its UDID in the common name (`%HardwareUUID%`): it is a hint for whoever reads the event, not
         // what binds the certificate to a device (see `check_own_certificate`).
-        let e = Event { kind: EventKind::CertificateIssued, enrollment_id: EnrollmentId(cn), payload, raw: None };
+        let e = Event { kind: EventKind::CertificateIssued, enrollment_id: EnrollmentId(i.common_name.to_owned()), payload, raw: None };
         self.append_event(tx, &e).await?;
         Ok(())
     }
@@ -591,5 +688,25 @@ impl App {
             Some(r) if r.state == CertState::Expired => Err(refuse("this certificate has expired")),
             Some(r) => Ok(Some(r)),
         }
+    }
+}
+
+impl App {
+    /// After an ACME enrollment: the device that sends Authenticate with a certificate whose key was attested must be the one
+    /// the attestation named (`acme.match`). A certificate that was not attested, or an attestation that did not carry the
+    /// serial number or UDID (User Enrollment), leaves nothing to compare.
+    pub(crate) fn check_attested_identity(&self, own: &IssuedCert, serial: Option<&str>, who: &fc_domain::Resolved) -> Result<()> {
+        let s = self.inner.settings.load();
+        if s.get_str("acme.match") != Some("enforce") {
+            return Ok(());
+        }
+        let Some(att) = &own.attested else { return Ok(()) };
+        let text = |k: &str| att.get(k).and_then(serde_json::Value::as_str).map(str::to_owned);
+        let facts = fc_domain::acme::AttestedFacts { serial_number: text("serial_number"), udid: text("udid") };
+        let udid = (who.kind == fc_domain::EnrollmentKind::Device).then(|| who.id.as_str());
+        fc_domain::acme::check_authenticate(&facts, serial, udid).map_err(|e| {
+            tracing::warn!(reason = %e, "an Authenticate does not match the attestation of its certificate");
+            AppError::Unauthorized("this certificate was attested for another device".into())
+        })
     }
 }

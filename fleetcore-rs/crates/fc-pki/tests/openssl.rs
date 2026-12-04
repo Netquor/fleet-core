@@ -174,8 +174,15 @@ fn issues_for_an_openssl_ecdsa_request() {
     ok(&openssl(&["verify", "-CAfile", s(&dir.join("ca.pem")), "-purpose", "sslclient", s(&dir.join("dev.pem"))]), "verify the EC device certificate");
     let t = ok(&openssl(&["x509", "-in", s(&dir.join("dev.pem")), "-noout", "-text"]), "x509");
     assert!(t.contains("id-ecPublicKey") && t.contains("prime256v1"), "{t}");
-    // A P-384 request is refused.
-    ok(&openssl(&["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-nodes", "-keyout", s(&dir.join("k2.pem")), "-outform", "DER", "-out", s(&dir.join("req2.der")), "-subj", "/CN=x", "-sha384"]), "p384 req");
+    // P-384 is the other curve of the Secure Enclave: certified, and OpenSSL verifies the result.
+    ok(&openssl(&["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-nodes", "-keyout", s(&dir.join("k3.pem")), "-outform", "DER", "-out", s(&dir.join("req3.der")), "-subj", "/CN=x384", "-sha384"]), "p384 req");
+    let csr3 = std::fs::read(dir.join("req3.der")).unwrap();
+    assert_eq!(inspect_csr(&csr3).unwrap().key_algorithm, KeyAlgorithm::EcdsaP384);
+    let issued3 = issue_from_csr(ca, &csr3, &IssueParams::valid_for_days(now(), 30)).unwrap();
+    std::fs::write(dir.join("dev3.pem"), pem("CERTIFICATE", &issued3.cert_der)).unwrap();
+    ok(&openssl(&["verify", "-CAfile", s(&dir.join("ca.pem")), "-purpose", "sslclient", s(&dir.join("dev3.pem"))]), "verify the P-384 device certificate");
+    // Any other curve is refused.
+    ok(&openssl(&["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-521", "-nodes", "-keyout", s(&dir.join("k2.pem")), "-outform", "DER", "-out", s(&dir.join("req2.der")), "-subj", "/CN=x", "-sha512"]), "p521 req");
     assert!(matches!(issue_from_csr(ca, &std::fs::read(dir.join("req2.der")).unwrap(), &IssueParams::valid_for_days(now(), 30)), Err(IssueError::UnsupportedKey(_))));
 }
 

@@ -52,8 +52,8 @@ pub struct IssuedCert {
 
 /// Issues a device identity certificate for the key in `csr_der`.
 ///
-/// The CSR's signature is verified first (RSA PKCS#1 v1.5 or ECDSA P-256) and its key must be RSA of 2048 to 8192
-/// bits or P-256. The certificate carries the request's public key and subject (or the override), BasicConstraints
+/// The CSR's signature is verified first (RSA PKCS#1 v1.5 or ECDSA) and its key must be RSA of 2048 to 8192 bits, or
+/// P-256 or P-384. The certificate carries the request's public key and subject (or the override), BasicConstraints
 /// CA=false, key usages digitalSignature and keyEncipherment, extended key usage clientAuth, a subject key
 /// identifier, and the authority key identifier. Nothing else is copied from the request: CA=true and other
 /// extensions in it are ignored.
@@ -80,9 +80,11 @@ pub fn issue_from_csr(ca: &CertificateAuthority, csr_der: &[u8], params: &IssueP
         None => parsed.subject.clone(),
     };
 
+    // keyEncipherment means encrypting to the key, which an EC key cannot do (RFC 5480 3): an EC identity only signs.
+    let usage = if matches!(parsed.info.key_algorithm, csr::KeyAlgorithm::Rsa { .. }) { KeyUsages::DigitalSignature | KeyUsages::KeyEncipherment } else { KeyUsages::DigitalSignature.into() };
     let mut extensions = vec![
         extension(&BasicConstraints { ca: false, path_len_constraint: None }, false).map_err(enc)?,
-        extension(&KeyUsage(KeyUsages::DigitalSignature | KeyUsages::KeyEncipherment), true).map_err(enc)?,
+        extension(&KeyUsage(usage), true).map_err(enc)?,
         extension(&ExtendedKeyUsage(vec![ID_KP_CLIENT_AUTH]), false).map_err(enc)?,
         extension(&SubjectKeyIdentifier(OctetString::new(key_identifier(&parsed.spki)).map_err(|e| enc(e.to_string()))?), false).map_err(enc)?,
         extension(

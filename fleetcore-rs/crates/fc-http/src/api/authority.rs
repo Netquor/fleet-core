@@ -57,6 +57,9 @@ fn certificate(c: &IssuedCert) -> pb::IssuedCertificate {
         revoked_at: ts_opt(c.revoked_at),
         revoked_by: c.revoked_by.clone(),
         revoke_note: c.revoke_note.clone(),
+        issued_via: c.issued_via.clone(),
+        attested_json: c.attested.as_ref().map(|a| a.to_string()).unwrap_or_default(),
+        origin_json: c.origin.to_string(),
         ..Default::default()
     }
 }

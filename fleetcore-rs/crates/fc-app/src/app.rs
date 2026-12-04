@@ -1,7 +1,7 @@
 use crate::coherence::{Coherence, ListenerStatus};
 use crate::metrics::Metrics;
 use crate::identity::AuthorityHolder;
-use crate::ports::{AppleBusinessFactory, AuthorityFactory, Clock, Pusher, Sealer};
+use crate::ports::{AcmeCrypto, AppleBusinessFactory, AuthorityFactory, Clock, Pusher, Sealer};
 use crate::rules::{self, CertCase, CertPolicies, CertVerdict};
 use crate::settings::Settings;
 use crate::EventSignals;
@@ -84,6 +84,10 @@ pub(crate) struct Inner {
     pub ade_active: Mutex<HashSet<String>>,
     /// Wakes the Apple Business worker (a sync was requested on this instance).
     pub ade_wake: Notify,
+    /// Set once by the binary; without it ACME is not served.
+    pub acme_crypto: OnceLock<Arc<dyn AcmeCrypto>>,
+    /// Set by the binary to replace the default sign-in step of account-driven enrollment (the bearer grant).
+    pub account_auth: OnceLock<Arc<dyn crate::account::AccountAuthenticator>>,
 }
 
 /// The certificate a device request came with, as the edge read it, and the URL parameters it was sent to. Plain
@@ -167,6 +171,8 @@ impl App {
                 ade_clients: Mutex::new(HashMap::new()),
                 ade_active: Mutex::new(HashSet::new()),
                 ade_wake: Notify::new(),
+                acme_crypto: OnceLock::new(),
+                account_auth: OnceLock::new(),
             }),
         }
     }

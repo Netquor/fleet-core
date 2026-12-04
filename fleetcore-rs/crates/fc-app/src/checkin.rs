@@ -124,6 +124,9 @@ impl App {
         // Under `auth.require_own_certificates` only a certificate this authority issued gets this far; nothing is
         // recorded for one that does not.
         let own = if who.kind.is_device_channel() { self.check_own_certificate(cert).await? } else { None };
+        if let (Some(own), true) = (&own, who.kind.is_device_channel()) {
+            self.check_attested_identity(own, info.serial_number, who)?;
+        }
         let policies = self.policies();
         let mut tx = self.begin().await?;
         if who.kind.is_device_channel() {

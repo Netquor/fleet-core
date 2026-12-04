@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 fc-domain.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["macros"] }
 thiserror.workspace = true

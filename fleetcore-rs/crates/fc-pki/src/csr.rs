@@ -18,6 +18,7 @@ const MAX_RSA_BITS: usize = 8192;
 pub enum KeyAlgorithm {
     Rsa { bits: usize },
     EcdsaP256,
+    EcdsaP384,
 }
 
 /// What a certificate request says, for a caller deciding whether to issue.
@@ -56,12 +57,18 @@ fn key_algorithm(spki: &SubjectPublicKeyInfoOwned) -> Result<KeyAlgorithm, Issue
         }
         Ok(KeyAlgorithm::Rsa { bits })
     } else if spki.algorithm.oid == EC_PUBLIC_KEY {
-        let curve = spki.algorithm.parameters.as_ref().and_then(|p| p.decode_as::<der::asn1::ObjectIdentifier>().ok());
-        if curve != Some(SECP256R1) {
-            return Err(IssueError::UnsupportedKey("only the P-256 curve is accepted".into()));
+        // The two curves of Apple's hardware-bound keys (ECSECPrimeRandom, 256 or 384 bits).
+        match ec_curve(spki) {
+            Some(Curve::P256) => {
+                p256::ecdsa::VerifyingKey::from_sec1_bytes(spki.subject_public_key.raw_bytes()).map_err(|_| IssueError::UnsupportedKey("not a point on P-256".into()))?;
+                Ok(KeyAlgorithm::EcdsaP256)
+            }
+            Some(Curve::P384) => {
+                p384::ecdsa::VerifyingKey::from_sec1_bytes(spki.subject_public_key.raw_bytes()).map_err(|_| IssueError::UnsupportedKey("not a point on P-384".into()))?;
+                Ok(KeyAlgorithm::EcdsaP384)
+            }
+            None => Err(IssueError::UnsupportedKey("only the P-256 and P-384 curves are accepted".into())),
         }
-        p256::ecdsa::VerifyingKey::from_sec1_bytes(spki.subject_public_key.raw_bytes()).map_err(|_| IssueError::UnsupportedKey("not a point on P-256".into()))?;
-        Ok(KeyAlgorithm::EcdsaP256)
     } else {
         Err(IssueError::UnsupportedKey(format!("public key algorithm {}", spki.algorithm.oid)))
     }

@@ -149,6 +149,37 @@ impl AcmeSettings {
     }
 }
 
+/// Which way a device gets its identity certificate (`enroll.identity_source`, and the same choice on an enrollment link
+/// and on an Apple Business profile).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityKind {
+    Scep,
+    Acme,
+}
+
+impl IdentityKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scep => "scep",
+            Self::Acme => "acme",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "scep" => Self::Scep,
+            "acme" => Self::Acme,
+            _ => return None,
+        })
+    }
+
+    /// The kind that applies: the most specific choice (an Apple Business profile's, or a link's), else the setting's.
+    pub fn resolve(specific: Option<Self>, default: Self) -> Self {
+        specific.unwrap_or(default)
+    }
+}
+
 /// How the device gets its identity certificate. The MDM payload's `IdentityCertificateUUID` points at this payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -318,6 +349,14 @@ mod tests {
 
     fn device() -> EnrollmentProfile {
         EnrollmentProfile::new_scep("com.example.enroll", "Example", "com.apple.mgmt.External.x", "https://mdm.example.com/mdm", ScepSettings::new("https://mdm.example.com/scep", "c"))
+    }
+
+    #[test]
+    fn the_most_specific_identity_source_wins() {
+        assert_eq!(IdentityKind::resolve(None, IdentityKind::Scep), IdentityKind::Scep);
+        assert_eq!(IdentityKind::resolve(Some(IdentityKind::Acme), IdentityKind::Scep), IdentityKind::Acme);
+        assert_eq!(IdentityKind::parse("acme"), Some(IdentityKind::Acme));
+        assert_eq!(IdentityKind::parse("est"), None);
     }
 
     #[test]

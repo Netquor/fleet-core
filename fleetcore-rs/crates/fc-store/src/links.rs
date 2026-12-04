@@ -5,7 +5,7 @@
 
 use crate::{Result, StoreError};
 use fc_domain::link::{LinkState, Params};
-use fc_domain::EnrollmentMode;
+use fc_domain::{EnrollmentMode, IdentityKind};
 use sqlx::{postgres::PgRow, PgConnection, Row};
 use time::OffsetDateTime;
 
@@ -36,6 +36,8 @@ pub struct EnrollmentLink {
     pub revoked_at: Option<OffsetDateTime>,
     pub revoked_by: String,
     pub note: String,
+    /// Chosen for this link; `None`: the `enroll.identity_source` setting.
+    pub identity_source: Option<IdentityKind>,
 }
 
 /// A link to store. `code` is hashed by the database and kept nowhere.
@@ -49,12 +51,17 @@ pub struct NewLink<'a> {
     pub expires_in_secs: f64,
     pub created_by: &'a str,
     pub note: &'a str,
+    pub identity_source: Option<IdentityKind>,
 }
 
 const STATE_SQL: &str = "CASE WHEN revoked_at IS NOT NULL THEN 'revoked' WHEN expires_at <= now() THEN 'expired' WHEN uses >= max_uses THEN 'used_up' ELSE 'active' END";
 
 fn columns() -> String {
-    format!("id, {STATE_SQL} AS state, mode, params, max_uses, uses, expires_at, created_at, created_by, revoked_at, revoked_by, note")
+    format!("id, {STATE_SQL} AS state, mode, params, max_uses, uses, expires_at, created_at, created_by, revoked_at, revoked_by, note, identity_source")
+}
+
+fn identity_source(v: Option<String>) -> Result<Option<IdentityKind>> {
+    v.map(|s| IdentityKind::parse(&s).ok_or_else(|| StoreError::Corrupt(format!("identity source {s:?}")))).transpose()
 }
 
 fn from_row(r: &PgRow) -> Result<EnrollmentLink> {
@@ -74,6 +81,7 @@ fn from_row(r: &PgRow) -> Result<EnrollmentLink> {
         revoked_at: r.try_get("revoked_at")?,
         revoked_by: r.try_get("revoked_by")?,
         note: r.try_get("note")?,
+        identity_source: identity_source(r.try_get("identity_source")?)?,
     })
 }
 
@@ -81,8 +89,8 @@ pub async fn create(conn: &mut PgConnection, l: &NewLink<'_>) -> Result<Enrollme
     let mode = serde_json::to_value(l.mode).map_err(|e| StoreError::Corrupt(e.to_string()))?;
     let params = serde_json::to_value(l.params).map_err(|e| StoreError::Corrupt(e.to_string()))?;
     let row = sqlx::query(&format!(
-        "INSERT INTO enrollment_links (id, code_hash, mode, params, max_uses, expires_at, created_by, note)
-         VALUES ($1, {}, $3, $4, $5, now() + make_interval(secs => $6), $7, $8)
+        "INSERT INTO enrollment_links (id, code_hash, mode, params, max_uses, expires_at, created_by, note, identity_source)
+         VALUES ($1, {}, $3, $4, $5, now() + make_interval(secs => $6), $7, $8, $9)
          RETURNING {}",
         code_hash!("$2"),
         columns()
@@ -95,6 +103,7 @@ pub async fn create(conn: &mut PgConnection, l: &NewLink<'_>) -> Result<Enrollme
     .bind(l.expires_in_secs)
     .bind(l.created_by)
     .bind(l.note)
+    .bind(l.identity_source.map(IdentityKind::as_str))
     .fetch_one(conn)
     .await?;
     from_row(&row)
@@ -127,7 +136,8 @@ pub async fn revoke(conn: &mut PgConnection, id: &str, by: &str) -> Result<Optio
         "WITH l AS (SELECT id, revoked_at IS NULL AS fresh FROM enrollment_links WHERE id = $1),
               u AS (UPDATE enrollment_links SET revoked_at = now(), revoked_by = $2
                     WHERE id = $1 AND revoked_at IS NULL RETURNING id),
-              c AS (DELETE FROM scep_challenges WHERE link_id = $1)
+              c AS (DELETE FROM scep_challenges WHERE link_id = $1),
+              g AS (DELETE FROM acme_grants WHERE link_id = $1)
          SELECT (SELECT count(*) FROM l) AS found, COALESCE((SELECT fresh FROM l), false) AS fresh",
     )
     .bind(id)
@@ -145,37 +155,49 @@ pub struct HandedOut {
     pub link_id: String,
     pub mode: EnrollmentMode,
     pub params: Params,
+    pub identity_source: Option<IdentityKind>,
 }
 
-/// Counts one use of the code and stores the challenge for it, in one statement. `None` when the code is unknown,
-/// expired, used up or revoked (all the same to the caller). The `UPDATE` locks the row, so a second request for the
-/// last use waits for the first and then finds none left.
-pub async fn take_use(conn: &mut PgConnection, code: &str, challenge: &str, challenge_secs: f64) -> Result<Option<HandedOut>> {
+/// Counts one use of the code and stores what the device will present for it, in one statement: a SCEP challenge, or a
+/// grant for an ACME order, by the link's identity source (`default_source` when the link names none). `None` when the
+/// code is unknown, expired, used up or revoked (all the same to the caller). The `UPDATE` locks the row, so a second
+/// request for the last use waits for the first and then finds none left.
+///
+/// `secret` is the random text the profile carries (the challenge, or the ACME `ClientIdentifier`); the two are hashed with
+/// different prefixes, so one cannot be used as the other.
+pub async fn take_use(conn: &mut PgConnection, code: &str, secret: &str, secs: f64, default_source: IdentityKind) -> Result<Option<HandedOut>> {
     let row = sqlx::query(&format!(
         "WITH u AS (
              UPDATE enrollment_links SET uses = uses + 1
              WHERE code_hash = {} AND revoked_at IS NULL AND expires_at > now() AND uses < max_uses
-             RETURNING id, mode, params, expires_at
+             RETURNING id, mode, params, expires_at, COALESCE(identity_source, $4) AS source
          ), c AS (
-             INSERT INTO scep_challenges (hash, link_id, expires_at)
-             SELECT {}, id, LEAST(expires_at, now() + make_interval(secs => $3)) FROM u RETURNING 1
+             INSERT INTO scep_challenges (hash, link_id, expires_at, origin)
+             SELECT {}, id, LEAST(expires_at, now() + make_interval(secs => $3)), jsonb_build_object('source', 'link', 'link_id', id) FROM u WHERE source = 'scep' RETURNING 1
+         ), a AS (
+             INSERT INTO acme_grants (hash, link_id, expires_at, mode, params, origin)
+             SELECT {}, id, LEAST(expires_at, now() + make_interval(secs => $3)), 'device', params, jsonb_build_object('source', 'link', 'link_id', id) FROM u WHERE source = 'acme' RETURNING 1
          )
-         SELECT id, mode, params FROM u",
+         SELECT id, mode, params, source FROM u",
         code_hash!("$1"),
-        challenge_hash!("$2")
+        challenge_hash!("$2"),
+        crate::acme::grant_hash_sql!("$2")
     ))
     .bind(code)
-    .bind(challenge)
-    .bind(challenge_secs)
+    .bind(secret)
+    .bind(secs)
+    .bind(default_source.as_str())
     .fetch_optional(conn)
     .await?;
     row.map(|r| {
         let mode: serde_json::Value = r.try_get("mode")?;
         let params: serde_json::Value = r.try_get("params")?;
+        let source: String = r.try_get("source")?;
         Ok(HandedOut {
             link_id: r.try_get("id")?,
             mode: serde_json::from_value(mode).map_err(|e| StoreError::Corrupt(format!("link mode: {e}")))?,
             params: serde_json::from_value(params).map_err(|e| StoreError::Corrupt(format!("link params: {e}")))?,
+            identity_source: identity_source(Some(source))?,
         })
     })
     .transpose()
@@ -183,17 +205,19 @@ pub async fn take_use(conn: &mut PgConnection, code: &str, challenge: &str, chal
 
 /// Stores a challenge that belongs to no link: open enrollment.
 pub async fn put_open_challenge(conn: &mut PgConnection, challenge: &str, challenge_secs: f64) -> Result<()> {
-    put_challenge(conn, challenge, challenge_secs, &Params::new()).await
+    put_challenge(conn, challenge, challenge_secs, &Params::new(), &serde_json::json!({"source": "open"})).await
 }
 
-/// Stores a challenge that belongs to no link and carries `params` (what the profile it was made for put in its URLs),
-/// which the certificate it buys records. Used by Automated Device Enrollment.
-pub async fn put_challenge(conn: &mut PgConnection, challenge: &str, challenge_secs: f64, params: &Params) -> Result<()> {
+/// Stores a challenge that belongs to no link and carries `params` (what the profile it was made for put in its URLs) and
+/// `origin` (how the enrollment came in), which the certificate it buys records. Used by Automated Device Enrollment and
+/// account-driven enrollment.
+pub async fn put_challenge(conn: &mut PgConnection, challenge: &str, challenge_secs: f64, params: &Params, origin: &serde_json::Value) -> Result<()> {
     let params = serde_json::to_value(params).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-    sqlx::query(&format!("INSERT INTO scep_challenges (hash, link_id, expires_at, params) VALUES ({}, NULL, now() + make_interval(secs => $2), $3)", challenge_hash!("$1")))
+    sqlx::query(&format!("INSERT INTO scep_challenges (hash, link_id, expires_at, params, origin) VALUES ({}, NULL, now() + make_interval(secs => $2), $3, $4)", challenge_hash!("$1")))
         .bind(challenge)
         .bind(challenge_secs)
         .bind(params)
+        .bind(origin)
         .execute(conn)
         .await?;
     Ok(())
@@ -206,6 +230,8 @@ pub struct Consumed {
     pub link_id: Option<String>,
     /// What the profile the challenge was made for carried in its URLs, when it was not made for a link.
     pub params: Params,
+    /// How the enrollment came in (`{"source": ...}`).
+    pub origin: serde_json::Value,
 }
 
 /// Uses the challenge up if it exists and has not expired. One `DELETE ... RETURNING`: of two requests presenting the
@@ -213,13 +239,17 @@ pub struct Consumed {
 /// first rolled back, which is the point of consuming inside the issuing transaction). A challenge of a link that
 /// has been revoked is deleted with the link, so it is not found.
 pub async fn consume_challenge(conn: &mut PgConnection, challenge: &str) -> Result<Option<Consumed>> {
-    let row = sqlx::query(&format!("DELETE FROM scep_challenges WHERE hash = {} AND expires_at > now() RETURNING link_id, params", challenge_hash!("$1")))
+    let row = sqlx::query(&format!("DELETE FROM scep_challenges WHERE hash = {} AND expires_at > now() RETURNING link_id, params, origin", challenge_hash!("$1")))
         .bind(challenge)
         .fetch_optional(conn)
         .await?;
     row.map(|r| {
         let params: serde_json::Value = r.try_get("params")?;
-        Ok(Consumed { link_id: r.try_get("link_id")?, params: serde_json::from_value(params).map_err(|e| StoreError::Corrupt(format!("challenge params: {e}")))? })
+        Ok(Consumed {
+            link_id: r.try_get("link_id")?,
+            params: serde_json::from_value(params).map_err(|e| StoreError::Corrupt(format!("challenge params: {e}")))?,
+            origin: r.try_get("origin")?,
+        })
     })
     .transpose()
 }

@@ -110,3 +110,69 @@ pub fn decode_ade_message(body: &[u8]) -> Result<AdeMessage, AdeError> {
     };
     Ok(AdeMessage { request, signer_der, certificates_der })
 }
+
+/// What a device says when it asks an account-driven enrollment endpoint for its profile (Apple, "Implementing the simple
+/// authentication account-driven enrollment flow", step 4): the language, the product type and the OS build.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountRequest {
+    pub language: Option<String>,
+    pub product: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AccountWire {
+    #[serde(rename = "LANGUAGE")]
+    language: Option<String>,
+    #[serde(rename = "PRODUCT")]
+    product: Option<String>,
+    #[serde(rename = "VERSION")]
+    version: Option<String>,
+}
+
+/// Reads the body of an account-driven enrollment request. Apple says it is "a cryptographically signed property list"
+/// signed with the device's built-in identity certificate, and its example shows the property list itself, so both are
+/// accepted: a CMS SignedData is verified with the certificate inside it (the signer is not checked against Apple's roots:
+/// the body holds nothing that decides anything, the access token does); a bare property list is read as it is.
+pub fn decode_account_request(body: &[u8]) -> Result<AccountRequest, AdeError> {
+    if body.is_empty() {
+        return Err(AdeError::Empty);
+    }
+    let looks_like_plist = body.trim_ascii_start().starts_with(b"<") || body.starts_with(b"bplist");
+    let content: Vec<u8> = if looks_like_plist {
+        body.to_vec()
+    } else {
+        let sd = match parse_signed_data(body) {
+            Ok(sd) => sd,
+            Err(first) => match ber::to_der(body).map(|d| parse_signed_data(&d)) {
+                Some(Ok(sd)) => sd,
+                _ => return Err(first.into()),
+            },
+        };
+        let content = sd.encap_content_info.econtent.as_ref().ok_or(AdeError::NoContent)?;
+        let content = content.decode_as::<OctetString>().map_err(|e| SignatureError::Malformed(e.to_string()))?.as_bytes().to_vec();
+        verify_signed_data(&sd, &content)?;
+        content
+    };
+    let w: AccountWire = plist::from_bytes(&content)?;
+    Ok(AccountRequest { language: w.language, product: w.product, version: w.version })
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_property_list_is_read() {
+        let body = br#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>LANGUAGE</key><string>en-US</string><key>PRODUCT</key><string>iPhone17,2</string><key>VERSION</key><string>19A240</string></dict></plist>"#;
+        let r = decode_account_request(body).unwrap();
+        assert_eq!((r.language.as_deref(), r.product.as_deref(), r.version.as_deref()), (Some("en-US"), Some("iPhone17,2"), Some("19A240")));
+    }
+
+    #[test]
+    fn nothing_and_nonsense_are_refused() {
+        assert!(matches!(decode_account_request(b""), Err(AdeError::Empty)));
+        assert!(decode_account_request(b"\x00\x01 not cms").is_err());
+        assert!(decode_account_request(b"<not a plist").is_err());
+    }
+}

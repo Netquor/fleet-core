@@ -151,6 +151,15 @@ impl Authority for PkiAuthority {
         Ok(IssuedCertificate { cert_der: c.cert_der, serial_hex: c.serial_hex, sha256: c.sha256, subject: c.subject, not_after: c.not_after })
     }
 
+    fn issue_for_csr(&self, csr_der: &[u8], valid_days: u32, now: OffsetDateTime) -> Result<IssuedCertificate, String> {
+        // The request's subject and key, nothing else: a subjectAltName in it (an ACME client may put the permanent
+        // identifier there) is not copied into the certificate.
+        let mut params = IssueParams::valid_for_days(now, i64::from(valid_days));
+        params.copy_subject_alt_names = false;
+        let c = pki::issue_from_csr(&self.ca, csr_der, &params).map_err(|e| e.to_string())?;
+        Ok(IssuedCertificate { cert_der: c.cert_der, serial_hex: c.serial_hex, sha256: c.sha256, subject: c.subject, not_after: c.not_after })
+    }
+
     fn issued_by_us(&self, cert_der: &[u8], now: OffsetDateTime) -> Result<(), String> {
         pki::issued_by(&self.cert_der, cert_der, now).map_err(|e| e.to_string())
     }

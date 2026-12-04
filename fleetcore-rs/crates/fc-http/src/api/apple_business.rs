@@ -42,6 +42,14 @@ fn define_state(s: DefineState) -> pb::AdeDefineState {
     }
 }
 
+/// "", "scep" or "acme" as a choice of identity source.
+pub(crate) fn identity_of(s: &str) -> Result<Option<fc_domain::IdentityKind>, ConnectError> {
+    match s {
+        "" => Ok(None),
+        other => fc_domain::IdentityKind::parse(other).map(Some).ok_or_else(|| ConnectError::invalid_argument("identity_source is scep, acme or empty")),
+    }
+}
+
 fn text(v: &Option<String>) -> String {
     v.clone().unwrap_or_default()
 }
@@ -101,6 +109,7 @@ fn profile(p: &AdeProfile, public_url: &str) -> pb::AdeProfile {
         created_at: ts_opt(Some(p.created_at)),
         created_by: p.created_by.clone(),
         updated_at: ts_opt(Some(p.updated_at)),
+        identity_source: p.identity_source.map(|i| i.as_str().to_owned()).unwrap_or_default(),
         ..Default::default()
     }
 }
@@ -223,13 +232,25 @@ impl pb::AppleBusinessService for AppleBusiness {
         need(request.token_id, "token_id")?;
         need(request.name, "name")?;
         let settings = settings_of(request.settings_json)?;
-        let p = self.0.app.ade_create_profile(request.token_id, request.name, settings, &actor(&ctx)).await.map_err(connect_err)?;
+        let identity = identity_of(request.identity_source)?;
+        let p = self.0.app.ade_create_profile_with(request.token_id, request.name, settings, identity, &actor(&ctx)).await.map_err(connect_err)?;
         Response::ok(profile(&p, &self.public_url().await))
     }
 
     async fn redefine_profile(&self, ctx: RequestContext, request: ServiceRequest<'_, pb::RedefineAdeProfileRequest>) -> ServiceResult<pb::AdeProfile> {
         need(request.profile_id, "profile_id")?;
         let settings = if request.settings_json.trim().is_empty() { None } else { Some(settings_of(request.settings_json)?) };
+        // Empty keeps what is stored; "default" goes back to the setting; "scep" and "acme" choose.
+        match request.identity_source {
+            "" => {}
+            "default" => {
+                self.0.app.ade_set_profile_identity(request.profile_id, None).await.map_err(connect_err)?;
+            }
+            other => {
+                let kind = identity_of(other)?;
+                self.0.app.ade_set_profile_identity(request.profile_id, kind).await.map_err(connect_err)?;
+            }
+        }
         let p = self.0.app.ade_redefine_profile(request.profile_id, settings, &actor(&ctx)).await.map_err(connect_err)?;
         Response::ok(profile(&p, &self.public_url().await))
     }

@@ -1,0 +1,675 @@
+//! Settings: what an operator can change at run time, stored in the database and held in memory by every instance.
+//!
+//! [`DEFINITIONS`] is the one place a setting is defined. Validation is a pure function ([`SettingDef::validate`]).
+//! Every instance holds a typed [`Settings`] snapshot behind an `ArcSwap`: reading a value takes no lock and
+//! allocates nothing, and a change (a `fleetcore_settings` notification) swaps in a new snapshot.
+//!
+//! A stored value wins over the matching [`Config`] field, and the `Config` field wins over the built-in default:
+//! `Config` supplies the *initial default* of the settings that used to be fields (it can hold sub-second values a
+//! setting cannot), and a reset puts a setting back to it.
+
+use crate::rules::CertPolicy;
+use crate::{App, AppError, Config, Result};
+use fc_domain::{EnrollmentId, Event, EventKind};
+use fc_store::settings::{self as store, StoredSetting};
+use fc_store::events;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use time::OffsetDateTime;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingType {
+    Bool,
+    Integer,
+    /// A whole number of seconds.
+    DurationSeconds,
+    String,
+    /// One of a fixed set of strings ([`SettingDef::allowed`]).
+    Enum,
+}
+
+impl SettingType {
+    /// The name the management API shows.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::Integer => "integer",
+            Self::DurationSeconds => "duration_seconds",
+            Self::String => "string",
+            Self::Enum => "enum",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultValue {
+    Bool(bool),
+    Int(i64),
+    Str(&'static str),
+}
+
+/// A setting: its key, type, default and limits.
+#[derive(Debug, Clone, Copy)]
+pub struct SettingDef {
+    pub key: &'static str,
+    pub ty: SettingType,
+    /// The built-in default (see the module docs for `Config`).
+    pub default: DefaultValue,
+    pub description: &'static str,
+    /// For an enum: the values allowed.
+    pub allowed: &'static [&'static str],
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    /// For a string: it must start with one of these (empty: anything).
+    pub prefixes: &'static [&'static str],
+    /// A change takes effect only after instances restart.
+    pub restart_required: bool,
+    /// Its value is left out of events.
+    pub sensitive: bool,
+}
+
+const MAX_STRING: usize = 2048;
+
+impl SettingDef {
+    const fn base(key: &'static str, ty: SettingType, default: DefaultValue, description: &'static str) -> Self {
+        Self { key, ty, default, description, allowed: &[], min: None, max: None, prefixes: &[], restart_required: false, sensitive: false }
+    }
+
+    const fn int(key: &'static str, default: i64, min: i64, max: i64, description: &'static str) -> Self {
+        Self { min: Some(min), max: Some(max), ..Self::base(key, SettingType::Integer, DefaultValue::Int(default), description) }
+    }
+
+    const fn seconds(key: &'static str, default: i64, min: i64, max: i64, description: &'static str) -> Self {
+        Self { min: Some(min), max: Some(max), ..Self::base(key, SettingType::DurationSeconds, DefaultValue::Int(default), description) }
+    }
+
+    const fn text(key: &'static str, default: &'static str, description: &'static str) -> Self {
+        Self::base(key, SettingType::String, DefaultValue::Str(default), description)
+    }
+
+    const fn choice(key: &'static str, default: &'static str, allowed: &'static [&'static str], description: &'static str) -> Self {
+        Self { allowed, ..Self::base(key, SettingType::Enum, DefaultValue::Str(default), description) }
+    }
+
+    const fn restart(self) -> Self {
+        Self { restart_required: true, ..self }
+    }
+
+    const fn starting_with(self, prefixes: &'static [&'static str]) -> Self {
+        Self { prefixes, ..self }
+    }
+
+    pub fn default_json(&self) -> Value {
+        match self.default {
+            DefaultValue::Bool(b) => json!(b),
+            DefaultValue::Int(i) => json!(i),
+            DefaultValue::Str(s) => json!(s),
+        }
+    }
+
+    /// What this setting accepts, in words.
+    pub fn requirement(&self) -> String {
+        match self.ty {
+            SettingType::Bool => "use true or false".into(),
+            SettingType::Enum => format!("use one of: {}", self.allowed.join(", ")),
+            SettingType::Integer | SettingType::DurationSeconds => {
+                let unit = if self.ty == SettingType::DurationSeconds { "a whole number of seconds" } else { "a whole number" };
+                match (self.min, self.max) {
+                    (Some(lo), Some(hi)) => format!("use {unit} from {lo} to {hi}"),
+                    (Some(lo), None) => format!("use {unit} of at least {lo}"),
+                    (None, Some(hi)) => format!("use {unit} of at most {hi}"),
+                    (None, None) => format!("use {unit}"),
+                }
+            }
+            SettingType::String if self.prefixes.is_empty() => format!("use text of 1 to {MAX_STRING} characters"),
+            SettingType::String => format!("use text starting with {}", self.prefixes.join(" or ")),
+        }
+    }
+
+    /// Checks a proposed JSON value. The error names the key and says what is allowed.
+    pub fn validate(&self, v: &Value) -> std::result::Result<(), String> {
+        let bad = || {
+            let mut shown = v.to_string();
+            if shown.len() > 60 {
+                shown.truncate(shown.char_indices().nth(57).map_or(shown.len(), |(i, _)| i));
+                shown.push_str("...");
+            }
+            Err(format!("setting {}: {shown} is not valid; {}", self.key, self.requirement()))
+        };
+        match self.ty {
+            SettingType::Bool => {
+                if v.is_boolean() {
+                    Ok(())
+                } else {
+                    bad()
+                }
+            }
+            SettingType::Integer | SettingType::DurationSeconds => match v.as_i64() {
+                Some(n) if self.min.is_none_or(|lo| n >= lo) && self.max.is_none_or(|hi| n <= hi) => Ok(()),
+                _ => bad(),
+            },
+            SettingType::String => match v.as_str() {
+                Some(s) if !s.is_empty() && s.len() <= MAX_STRING && (self.prefixes.is_empty() || self.prefixes.iter().any(|p| s.starts_with(p))) => {
+                    Ok(())
+                }
+                _ => bad(),
+            },
+            SettingType::Enum => match v.as_str() {
+                Some(s) if self.allowed.contains(&s) => Ok(()),
+                _ => bad(),
+            },
+        }
+    }
+}
+
+/// Every setting there is.
+pub static DEFINITIONS: &[SettingDef] = &[
+    SettingDef::choice(
+        "auth.duplicate_certificates",
+        "review",
+        &["refuse", "review", "allow"],
+        "What happens when an Authenticate arrives with a certificate that already serves another device. refuse: refuse it. \
+         review: refuse it and keep it for a person to approve or deny (an approval lets the next attempt through). allow: accept it.",
+    ),
+    SettingDef::choice(
+        "auth.missing_certificate",
+        "review",
+        &["refuse", "review", "allow"],
+        "What happens when an enrolled device with no certificate on record (for example one imported from another server) \
+         makes a request. refuse: refuse it. review: refuse it and keep it for a person to approve or deny. \
+         allow: accept it and put its certificate on record.",
+    ),
+    SettingDef::seconds(
+        "auth.cache_ttl_seconds",
+        60,
+        1,
+        86_400,
+        "How long this instance remembers a successful certificate check. It only bounds memory: a revoked certificate is \
+         dropped by notification, never left to expire.",
+    ),
+    SettingDef::seconds(
+        "events.idle_interval_seconds",
+        300,
+        1,
+        86_400,
+        "A device that reports nothing produces at most one idle event per this many seconds (per instance).",
+    ),
+    SettingDef::int("events.retention_days", 7, 1, 3650, "How many days of events are kept. Older day partitions are dropped."),
+    SettingDef::seconds(
+        "device.last_seen_interval_seconds",
+        5,
+        1,
+        3600,
+        "How often the devices heard from are written to their last-seen time, in one batch per instance.",
+    ),
+    SettingDef::choice(
+        "device.cert_source",
+        "signature",
+        &["signature", "header", "mtls"],
+        "Where a device request carries its identity certificate: signature (the Mdm-Signature header), header (a proxy \
+         passes the client certificate in a header) or mtls (fleetcore ends TLS itself).",
+    ),
+    SettingDef::int(
+        "device.max_body_bytes",
+        10_485_760,
+        1024,
+        1_073_741_824,
+        "The largest device request body accepted, in bytes.",
+    ),
+    SettingDef::int("push.batch", 500, 1, 5000, "Wake-ups one instance claims and sends per round."),
+    SettingDef::seconds(
+        "push.lease_seconds",
+        60,
+        1,
+        3600,
+        "How long a claimed wake-up stays invisible to other instances. It only covers a worker that crashes mid-round; \
+         failed pushes are rescheduled with backoff.",
+    ),
+    SettingDef::int("push.max_attempts", 5, 1, 100, "Times a wake-up is tried before it is given up."),
+    SettingDef::int("push.poll_interval_ms", 1000, 10, 60_000, "How long the push worker sleeps, in milliseconds, when no wake-up is due."),
+    SettingDef::seconds(
+        "push.repush_after_seconds",
+        3600,
+        0,
+        2_592_000,
+        "An enabled device that has had a command waiting longer than this is woken again, and again at this interval \
+         while the command waits. 0 turns it off.",
+    ),
+    SettingDef::text("push.apns_url", "https://api.push.apple.com", "The APNs endpoint wake-ups are sent to.")
+        .starting_with(&["https://", "http://"])
+        .restart(),
+    SettingDef::seconds("housekeeping.interval_seconds", 3600, 10, 86_400, "How often one instance creates and drops event partitions and prunes old idempotency keys."),
+    SettingDef::int("idempotency.retention_days", 7, 1, 365, "How many days a management call's idempotency key is remembered."),
+    SettingDef::choice("log.format", "json", &["json", "text"], "How the process writes its logs.").restart(),
+];
+
+pub fn definition(key: &str) -> Option<&'static SettingDef> {
+    DEFINITIONS.iter().find(|d| d.key == key)
+}
+
+fn ceil_secs(d: Duration) -> i64 {
+    (d.as_secs() + u64::from(d.subsec_nanos() > 0)) as i64
+}
+
+fn ceil_days(d: Duration) -> i64 {
+    ((ceil_secs(d) + 86_399) / 86_400).max(1)
+}
+
+/// The default of a setting for a process started with `cfg`: the built-in one, except where a `Config` field
+/// says otherwise.
+fn default_for(def: &SettingDef, cfg: &Config) -> Value {
+    match def.key {
+        "auth.missing_certificate" if cfg.allow_retroactive => json!("allow"),
+        "auth.cache_ttl_seconds" => json!(ceil_secs(cfg.auth_cache_ttl)),
+        "events.idle_interval_seconds" => json!(ceil_secs(cfg.idle_event_interval)),
+        "events.retention_days" => json!(ceil_days(cfg.event_retention)),
+        "device.last_seen_interval_seconds" => json!(ceil_secs(cfg.last_seen_interval)),
+        "push.batch" => json!(cfg.push_batch),
+        "push.lease_seconds" => json!(ceil_secs(cfg.push_lease)),
+        "push.max_attempts" => json!(cfg.push_max_attempts),
+        "push.poll_interval_ms" => json!(cfg.push_poll_interval.as_millis() as i64),
+        "housekeeping.interval_seconds" => json!(ceil_secs(cfg.housekeeping_interval)),
+        "idempotency.retention_days" => json!(ceil_days(cfg.idempotency_retention)),
+        _ => def.default_json(),
+    }
+}
+
+/// The settings in effect on this instance, typed. Cheap to read; replaced whole when a setting changes.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// `auth.duplicate_certificates`
+    pub duplicate_certificates: CertPolicy,
+    /// `auth.missing_certificate`
+    pub missing_certificate: CertPolicy,
+    /// `auth.cache_ttl_seconds`
+    pub auth_cache_ttl: Duration,
+    /// `events.idle_interval_seconds`
+    pub idle_event_interval: Duration,
+    /// `events.retention_days`
+    pub event_retention: Duration,
+    /// `device.last_seen_interval_seconds`
+    pub last_seen_interval: Duration,
+    /// `push.batch`
+    pub push_batch: i64,
+    /// `push.lease_seconds`
+    pub push_lease: Duration,
+    /// `push.max_attempts`
+    pub push_max_attempts: i32,
+    /// `push.poll_interval_ms`
+    pub push_poll_interval: Duration,
+    /// `push.repush_after_seconds`; zero means the sweeper is off.
+    pub push_repush_after: Duration,
+    /// `housekeeping.interval_seconds`
+    pub housekeeping_interval: Duration,
+    /// `idempotency.retention_days`
+    pub idempotency_retention: Duration,
+    cert_source: String,
+    max_body_bytes: u64,
+    apns_url: String,
+    log_format: String,
+    values: BTreeMap<&'static str, Value>,
+}
+
+impl Settings {
+    /// Builds the snapshot from the stored values over the defaults. A stored value that no longer validates (the
+    /// definition changed, or someone wrote the table by hand) is ignored and logged.
+    pub fn build(cfg: &Config, stored: &[StoredSetting]) -> Self {
+        let mut good: HashMap<&str, &Value> = HashMap::new();
+        for s in stored {
+            match definition(&s.key) {
+                Some(d) => match d.validate(&s.value) {
+                    Ok(()) => {
+                        good.insert(d.key, &s.value);
+                    }
+                    Err(why) => tracing::warn!(%why, "ignoring a stored setting that is no longer valid"),
+                },
+                None => tracing::warn!(key = %s.key, "ignoring a stored setting nobody defines"),
+            }
+        }
+        let values: BTreeMap<&'static str, Value> =
+            DEFINITIONS.iter().map(|d| (d.key, good.get(d.key).map_or_else(|| default_for(d, cfg), |v| (*v).clone()))).collect();
+        // Config can hold sub-second values; use it exactly when nothing is stored.
+        let dur = |key: &str, from_config: Duration, unit: u64| -> Duration {
+            match good.get(key).and_then(|v| v.as_i64()) {
+                Some(n) => Duration::from_secs(n.max(0) as u64 * unit),
+                None => from_config,
+            }
+        };
+        let int = |key: &str| values[key].as_i64().unwrap_or_default();
+        let text = |key: &str| values[key].as_str().unwrap_or_default().to_owned();
+        let policy = |key: &str| CertPolicy::parse(values[key].as_str().unwrap_or_default()).unwrap_or(CertPolicy::Review);
+        Self {
+            duplicate_certificates: policy("auth.duplicate_certificates"),
+            missing_certificate: policy("auth.missing_certificate"),
+            auth_cache_ttl: dur("auth.cache_ttl_seconds", cfg.auth_cache_ttl, 1),
+            idle_event_interval: dur("events.idle_interval_seconds", cfg.idle_event_interval, 1),
+            event_retention: dur("events.retention_days", cfg.event_retention, 86_400),
+            last_seen_interval: dur("device.last_seen_interval_seconds", cfg.last_seen_interval, 1),
+            push_batch: int("push.batch"),
+            push_lease: dur("push.lease_seconds", cfg.push_lease, 1),
+            push_max_attempts: int("push.max_attempts") as i32,
+            push_poll_interval: match good.get("push.poll_interval_ms").and_then(|v| v.as_i64()) {
+                Some(ms) => Duration::from_millis(ms.max(0) as u64),
+                None => cfg.push_poll_interval,
+            },
+            push_repush_after: dur("push.repush_after_seconds", Duration::from_secs(3600), 1),
+            housekeeping_interval: dur("housekeeping.interval_seconds", cfg.housekeeping_interval, 1),
+            idempotency_retention: dur("idempotency.retention_days", cfg.idempotency_retention, 86_400),
+            cert_source: text("device.cert_source"),
+            max_body_bytes: int("device.max_body_bytes") as u64,
+            apns_url: text("push.apns_url"),
+            log_format: text("log.format"),
+            values,
+        }
+    }
+
+    /// `device.cert_source`: `signature`, `header` or `mtls`.
+    pub fn cert_source(&self) -> &str {
+        &self.cert_source
+    }
+
+    /// `device.max_body_bytes`
+    pub fn max_body_bytes(&self) -> u64 {
+        self.max_body_bytes
+    }
+
+    /// `push.apns_url`
+    pub fn apns_url(&self) -> &str {
+        &self.apns_url
+    }
+
+    /// `log.format`: `json` or `text`.
+    pub fn log_format(&self) -> &str {
+        &self.log_format
+    }
+
+    /// Any setting's value in effect, by key.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.values.get(key)
+    }
+
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.get(key)?.as_bool()
+    }
+
+    pub fn get_i64(&self, key: &str) -> Option<i64> {
+        self.get(key)?.as_i64()
+    }
+
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.get(key)?.as_str()
+    }
+}
+
+/// One setting as the management API lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingInfo {
+    pub key: &'static str,
+    /// The value in effect.
+    pub value: Value,
+    /// What the value is when nothing is stored.
+    pub default: Value,
+    pub description: &'static str,
+    pub ty: SettingType,
+    pub allowed: &'static [&'static str],
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    /// Nothing is stored for it.
+    pub is_default: bool,
+    pub restart_required: bool,
+    pub updated_at: Option<OffsetDateTime>,
+    pub updated_by: String,
+}
+
+fn infos(cfg: &Config, stored: &[StoredSetting], prefix: &str) -> Vec<SettingInfo> {
+    let by_key: HashMap<&str, &StoredSetting> =
+        stored.iter().filter(|s| definition(&s.key).is_some_and(|d| d.validate(&s.value).is_ok())).map(|s| (s.key.as_str(), s)).collect();
+    DEFINITIONS
+        .iter()
+        .filter(|d| d.key.starts_with(prefix))
+        .map(|d| {
+            let default = default_for(d, cfg);
+            let s = by_key.get(d.key);
+            SettingInfo {
+                key: d.key,
+                value: s.map_or_else(|| default.clone(), |s| s.value.clone()),
+                default,
+                description: d.description,
+                ty: d.ty,
+                allowed: d.allowed,
+                min: d.min,
+                max: d.max,
+                is_default: s.is_none(),
+                restart_required: d.restart_required,
+                updated_at: s.map(|s| s.updated_at),
+                updated_by: s.map(|s| s.updated_by.clone()).unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+fn event(payload: Value) -> Event {
+    Event { kind: EventKind::SettingsChanged, enrollment_id: EnrollmentId(String::new()), payload, raw: None }
+}
+
+impl App {
+    /// The settings in effect on this instance.
+    pub fn settings(&self) -> Arc<Settings> {
+        self.inner.settings.load_full()
+    }
+
+    /// One setting's value in effect, by key.
+    pub fn setting(&self, key: &str) -> Option<Value> {
+        self.inner.settings.load().get(key).cloned()
+    }
+
+    /// Reads the settings table and swaps in a new snapshot. The listener does this at start and on every
+    /// `fleetcore_settings` notification; call it once before serving when no listener runs.
+    pub async fn reload_settings(&self) -> Result<()> {
+        let stored = {
+            let mut c = self.inner.pool.acquire().await?;
+            store::load_all(&mut c).await?
+        };
+        self.inner.settings.store(Arc::new(Settings::build(&self.inner.cfg, &stored)));
+        self.inner.settings_loaded.store(true, Ordering::Release);
+        self.inner.settings_version.send_modify(|v| *v += 1);
+        Ok(())
+    }
+
+    /// Loads the settings once if nothing has yet. Called on the slow paths that need a policy.
+    pub(crate) async fn ensure_settings(&self) -> Result<()> {
+        if self.inner.settings_loaded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.reload_settings().await
+    }
+
+    /// Every setting whose key starts with `prefix` (empty: all), read from the database.
+    pub async fn list_settings(&self, prefix: &str) -> Result<Vec<SettingInfo>> {
+        let stored = {
+            let mut c = self.inner.pool.acquire().await?;
+            store::load_all(&mut c).await?
+        };
+        Ok(infos(&self.inner.cfg, &stored, prefix))
+    }
+
+    /// Changes settings, all or nothing: one unknown key or invalid value (`AppError::Invalid`, naming the key and
+    /// what is allowed) changes none. Returns every setting as it is afterwards. `actor` is who asked (the
+    /// `X-Actor` header of the call).
+    pub async fn update_settings(&self, changes: &[(String, Value)], actor: &str) -> Result<Vec<SettingInfo>> {
+        let mut seen = HashSet::new();
+        for (key, value) in changes {
+            let def = definition(key).ok_or_else(|| AppError::Invalid(format!("unknown setting {key}")))?;
+            def.validate(value).map_err(AppError::Invalid)?;
+            if !seen.insert(key.as_str()) {
+                return Err(AppError::Invalid(format!("setting {key} is given twice")));
+            }
+        }
+        if !changes.is_empty() {
+            let values: serde_json::Map<String, Value> =
+                changes.iter().filter(|(k, _)| definition(k).is_some_and(|d| !d.sensitive)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let keys: Vec<&str> = changes.iter().map(|(k, _)| k.as_str()).collect();
+            let mut tx = self.inner.pool.begin().await?;
+            store::upsert_many(&mut tx, changes, actor).await?;
+            events::append(&mut tx, &event(json!({ "action": "updated", "keys": keys, "actor": actor, "values": values }))).await?;
+            tx.commit().await?;
+            self.reload_settings().await?;
+        }
+        self.list_settings("").await
+    }
+
+    /// Puts settings back to their defaults (a key with nothing stored is left as it is). An unknown key is
+    /// `AppError::Invalid`. Returns every setting as it is afterwards.
+    pub async fn reset_settings(&self, keys: &[String], actor: &str) -> Result<Vec<SettingInfo>> {
+        if keys.is_empty() {
+            return Err(AppError::Invalid("name the settings to reset".into()));
+        }
+        for key in keys {
+            definition(key).ok_or_else(|| AppError::Invalid(format!("unknown setting {key}")))?;
+        }
+        let mut tx = self.inner.pool.begin().await?;
+        let removed = store::delete_many(&mut tx, keys).await?;
+        if removed > 0 {
+            events::append(&mut tx, &event(json!({ "action": "reset", "keys": keys, "actor": actor }))).await?;
+        }
+        tx.commit().await?;
+        if removed > 0 {
+            self.reload_settings().await?;
+        }
+        self.list_settings("").await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def(key: &str) -> &'static SettingDef {
+        definition(key).unwrap_or_else(|| panic!("no setting {key}"))
+    }
+
+    #[test]
+    fn keys_are_unique_and_defaults_are_valid() {
+        let mut seen = HashSet::new();
+        for d in DEFINITIONS {
+            assert!(seen.insert(d.key), "{} is defined twice", d.key);
+            assert!(!d.description.is_empty());
+            assert_eq!(d.validate(&d.default_json()), Ok(()), "the default of {} must be valid", d.key);
+            if d.ty == SettingType::Enum {
+                assert!(!d.allowed.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn an_enum_accepts_only_its_values() {
+        let d = def("auth.duplicate_certificates");
+        for ok in ["refuse", "review", "allow"] {
+            assert_eq!(d.validate(&json!(ok)), Ok(()));
+        }
+        let e = d.validate(&json!("maybe")).unwrap_err();
+        assert!(e.contains("auth.duplicate_certificates") && e.contains("refuse, review, allow"), "{e}");
+        assert!(d.validate(&json!(1)).is_err());
+        assert!(d.validate(&json!(null)).is_err());
+    }
+
+    #[test]
+    fn integers_are_whole_and_in_range() {
+        let d = def("push.batch");
+        assert_eq!(d.validate(&json!(1)), Ok(()));
+        assert_eq!(d.validate(&json!(5000)), Ok(()));
+        for bad in [json!(0), json!(5001), json!(1.5), json!("7"), json!(-3), json!(true)] {
+            let e = d.validate(&bad).unwrap_err();
+            assert!(e.contains("push.batch") && e.contains("1 to 5000"), "{e}");
+        }
+        // 2.0 is a float in JSON, not a whole number.
+        assert!(d.validate(&json!(2.0)).is_err());
+    }
+
+    #[test]
+    fn durations_are_seconds_in_range() {
+        let d = def("push.repush_after_seconds");
+        assert_eq!(d.validate(&json!(0)), Ok(()), "zero turns it off");
+        assert!(d.validate(&json!(-1)).is_err());
+        assert!(d.validate(&json!(2_592_001)).is_err());
+        assert!(def("auth.cache_ttl_seconds").validate(&json!(0)).is_err());
+    }
+
+    #[test]
+    fn strings_are_checked_for_shape() {
+        let d = def("push.apns_url");
+        assert_eq!(d.validate(&json!("https://api.sandbox.push.apple.com")), Ok(()));
+        assert!(d.validate(&json!("ftp://x")).unwrap_err().contains("https://"));
+        assert!(d.validate(&json!("")).is_err());
+        assert!(d.validate(&json!(5)).is_err());
+        assert!(d.validate(&json!(format!("https://{}", "a".repeat(3000)))).is_err());
+    }
+
+    #[test]
+    fn bools_are_bools() {
+        let d = SettingDef::base("x", SettingType::Bool, DefaultValue::Bool(false), "x");
+        assert_eq!(d.validate(&json!(true)), Ok(()));
+        assert!(d.validate(&json!("true")).is_err());
+        assert!(d.validate(&json!(0)).is_err());
+    }
+
+    #[test]
+    fn a_long_bad_value_is_cut_in_the_message() {
+        let e = def("push.batch").validate(&json!("x".repeat(500))).unwrap_err();
+        assert!(e.len() < 200, "{e}");
+    }
+
+    fn stored(key: &str, v: Value) -> StoredSetting {
+        StoredSetting { key: key.into(), value: v, updated_at: OffsetDateTime::UNIX_EPOCH, updated_by: "t".into() }
+    }
+
+    #[test]
+    fn defaults_come_from_config_and_stored_values_win() {
+        let s = Settings::build(&Config::default(), &[]);
+        assert_eq!(s.duplicate_certificates, CertPolicy::Review);
+        assert_eq!(s.missing_certificate, CertPolicy::Review);
+        assert_eq!((s.push_batch, s.push_max_attempts), (500, 5));
+        assert_eq!(s.push_repush_after, Duration::from_secs(3600));
+        assert_eq!(s.event_retention, Duration::from_secs(7 * 86_400));
+        assert_eq!(s.apns_url(), "https://api.push.apple.com");
+        assert_eq!(s.cert_source(), "signature");
+        assert_eq!(s.get_i64("push.batch"), Some(500));
+
+        let cfg = Config { allow_retroactive: true, push_lease: Duration::from_millis(400), push_batch: 40, ..Config::default() };
+        let s = Settings::build(&cfg, &[]);
+        assert_eq!(s.missing_certificate, CertPolicy::Allow, "allow_retroactive is the initial default of auth.missing_certificate");
+        assert_eq!(s.push_lease, Duration::from_millis(400), "Config keeps sub-second values");
+        assert_eq!(s.push_batch, 40);
+
+        let s = Settings::build(
+            &cfg,
+            &[stored("push.batch", json!(7)), stored("push.lease_seconds", json!(9)), stored("auth.missing_certificate", json!("refuse"))],
+        );
+        assert_eq!((s.push_batch, s.push_lease, s.missing_certificate), (7, Duration::from_secs(9), CertPolicy::Refuse));
+        assert_eq!(s.get("push.batch"), Some(&json!(7)));
+    }
+
+    #[test]
+    fn a_stored_value_that_is_invalid_or_unknown_is_ignored() {
+        let s = Settings::build(&Config::default(), &[stored("push.batch", json!(0)), stored("nope", json!(1)), stored("auth.duplicate_certificates", json!("x"))]);
+        assert_eq!(s.push_batch, 500);
+        assert_eq!(s.duplicate_certificates, CertPolicy::Review);
+        assert!(s.get("nope").is_none());
+    }
+
+    #[test]
+    fn listing_filters_by_prefix_and_shows_what_is_stored() {
+        let cfg = Config::default();
+        let all = infos(&cfg, &[], "");
+        assert_eq!(all.len(), DEFINITIONS.len());
+        assert!(all.iter().all(|i| i.is_default && i.updated_at.is_none() && i.value == i.default));
+        let push = infos(&cfg, &[stored("push.batch", json!(9))], "push.");
+        assert!(push.iter().all(|i| i.key.starts_with("push.")));
+        let batch = push.iter().find(|i| i.key == "push.batch").unwrap();
+        assert_eq!((&batch.value, &batch.default, batch.is_default, batch.updated_by.as_str()), (&json!(9), &json!(500), false, "t"));
+        assert!(push.iter().find(|i| i.key == "push.apns_url").unwrap().restart_required);
+    }
+}

@@ -4,23 +4,30 @@
 //! crates translate. Postgres is the one detail used directly (through `fc-store`), by decision: see ARCHITECTURE.md.
 
 mod app;
+mod cert_exceptions;
 mod checkin;
+mod coherence;
 mod config;
 mod error;
+mod listener;
 mod manage;
 pub mod ports;
 mod push_certs;
 mod report;
 pub mod rules;
+pub mod settings;
 mod workers;
 
 pub use app::App;
+pub use cert_exceptions::{CertException, CertExceptionReason, CertExceptionState, DecideTarget, ExceptionDecision, CERT_SUBJECT_NOT_PROVIDED};
 pub use checkin::CheckInReply;
+pub use coherence::ListenerStatus;
 pub use config::Config;
 pub use error::AppError;
 pub use manage::{EnqueueOutcome, PushAccepted, PushCertInfo, QueueSummary};
 pub use push_certs::StoredPushCertSource;
-pub use workers::{Background, HousekeepingReport, PushRound};
+pub use settings::{SettingDef, SettingInfo, SettingType, Settings};
+pub use workers::{Background, HousekeepingReport, PushRound, RepushReport};
 
 /// Rows the store returns, re-exported so the edge does not need `fc-store` for their types.
 pub use fc_store::commands::QueueEntry;

@@ -1,6 +1,6 @@
 use crate::rules::clamp_limit;
 use crate::{App, AppError, Result};
-use fc_domain::{Command, EnrollmentId, EventKind};
+use fc_domain::{Command, EnrollmentId, Event, EventKind};
 use fc_store::events::{self, StoredEvent};
 use fc_store::push_certs::{self, PushCert};
 use fc_store::{commands, enrollments, idempotency, push};
@@ -139,16 +139,21 @@ impl App {
         Ok(enrollments::list(&mut c, clamp_limit(limit, MAX_PAGE), after, enabled_only, devices_only).await?)
     }
 
-    /// Deletes the enrollment, its user channels, its certificate records, queue rows and wake-ups. This instance
-    /// stops accepting its certificates at once; others within `auth_cache_ttl`.
+    /// Deletes the enrollment, its user channels, its certificate records and exceptions, queue rows and
+    /// wake-ups, and writes an `enrollment_forgotten` event. Every instance stops accepting its certificates at
+    /// once (this one immediately, the others when the notification the delete sent arrives).
     pub async fn forget_enrollment(&self, id: &EnrollmentId) -> Result<()> {
         let existed = {
             let mut tx = self.inner.pool.begin().await?;
             let existed = enrollments::forget(&mut tx, id).await?;
+            if existed {
+                let e = Event { kind: EventKind::EnrollmentForgotten, enrollment_id: id.clone(), payload: json!({}), raw: None };
+                events::append(&mut tx, &e).await?;
+            }
             tx.commit().await?;
             existed
         };
-        self.forget_cached(id);
+        self.forget_cached(fc_store::notify::device_of(id)).await;
         if existed {
             Ok(())
         } else {

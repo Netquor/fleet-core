@@ -1,6 +1,7 @@
 //! fleetcore, assembled. This crate is the composition root: the only place that builds concrete adapters.
 //! `main` calls [`serve`]; tests call [`assemble`] to run instances in-process with a fake pusher.
 
+pub mod authority;
 pub mod config;
 pub mod logging;
 pub mod pusher;
@@ -85,6 +86,9 @@ pub struct Options {
     pub app: Option<fc_app::Config>,
     /// Adjusts the HTTP tunables after the settings have been applied.
     pub http: Option<HttpTweak>,
+    /// Replaces the authority's cryptography (tests inject a small-key factory). Default: [`authority::PkiFactory`],
+    /// whose keys are always 4096 bits and which refuses a smaller stored one.
+    pub authority: Option<Arc<dyn fc_app::ports::AuthorityFactory>>,
 }
 
 /// Builds the app, reads the settings, starts the background workers and builds the router.
@@ -123,6 +127,9 @@ pub async fn assemble(pool: PgPool, settings: &Settings, opts: Options) -> anyho
     if let Some(tweak) = opts.http {
         tweak(&mut http_cfg);
     }
+    // Created by the first instance to get here; the others wait for it and load it. Nothing is served before it exists.
+    app.set_authority_factory(opts.authority.unwrap_or_else(|| Arc::new(authority::PkiFactory)));
+    app.ensure_authority().await.context("cannot create or load the certificate authority")?;
     let http = fc_http::build(app.clone(), http_cfg).context("cannot build the HTTP server")?;
     let background = app.spawn_background();
     Ok(Running { app, router: http.router.clone(), http, background, apns_watch })

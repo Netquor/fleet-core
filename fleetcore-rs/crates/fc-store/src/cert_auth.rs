@@ -78,6 +78,8 @@ pub struct CertFacts {
     pub others: Vec<EnrollmentId>,
     /// The state of the exception recorded for this device and certificate, if any.
     pub decision: Option<ExceptionState>,
+    /// The certificate is one the authority issued and has since revoked.
+    pub revoked: bool,
 }
 
 /// One statement, all index lookups: the primary key of `cert_auth`, `cert_auth_hash`, the unique key of
@@ -89,7 +91,8 @@ pub async fn facts(conn: &mut PgConnection, device: &EnrollmentId, sha256: &[u8]
                 EXISTS (SELECT 1 FROM cert_auth WHERE enrollment_id = $1) AS has_any,
                 ARRAY(SELECT enrollment_id FROM cert_auth WHERE cert_sha256 = $2 AND enrollment_id <> $1
                       ORDER BY enrollment_id LIMIT 50) AS others,
-                (SELECT state FROM cert_exceptions WHERE enrollment_id = $1 AND cert_sha256 = $2) AS decision",
+                (SELECT state FROM cert_exceptions WHERE enrollment_id = $1 AND cert_sha256 = $2) AS decision,
+                EXISTS (SELECT 1 FROM issued_certs WHERE sha256 = $2 AND revoked_at IS NOT NULL) AS revoked",
     )
     .bind(device.as_str())
     .bind(sha256)
@@ -105,5 +108,6 @@ pub async fn facts(conn: &mut PgConnection, device: &EnrollmentId, sha256: &[u8]
         decision: decision
             .map(|s| ExceptionState::parse(&s).ok_or_else(|| crate::StoreError::Corrupt(format!("exception state {s:?}"))))
             .transpose()?,
+        revoked: row.try_get("revoked")?,
     })
 }

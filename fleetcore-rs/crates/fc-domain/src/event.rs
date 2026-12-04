@@ -26,6 +26,15 @@ pub enum EventKind {
     CertException,
     /// An enrollment (and its user channels) was deleted by an operator.
     EnrollmentForgotten,
+    /// The certificate authority was created (once, by the first instance to start).
+    AuthorityCreated,
+    /// An enrollment code was minted. The payload never holds the code.
+    EnrollmentLinkMinted,
+    EnrollmentLinkRevoked,
+    /// The authority issued a device certificate (enrollment or renewal).
+    CertificateIssued,
+    /// Issued certificates were revoked.
+    CertificateRevoked,
 }
 
 impl EventKind {
@@ -41,6 +50,11 @@ impl EventKind {
             Self::SettingsChanged => "settings_changed",
             Self::CertException => "cert_exception",
             Self::EnrollmentForgotten => "enrollment_forgotten",
+            Self::AuthorityCreated => "authority_created",
+            Self::EnrollmentLinkMinted => "enrollment_link_minted",
+            Self::EnrollmentLinkRevoked => "enrollment_link_revoked",
+            Self::CertificateIssued => "certificate_issued",
+            Self::CertificateRevoked => "certificate_revoked",
         }
     }
 
@@ -56,6 +70,11 @@ impl EventKind {
             "settings_changed" => Self::SettingsChanged,
             "cert_exception" => Self::CertException,
             "enrollment_forgotten" => Self::EnrollmentForgotten,
+            "authority_created" => Self::AuthorityCreated,
+            "enrollment_link_minted" => Self::EnrollmentLinkMinted,
+            "enrollment_link_revoked" => Self::EnrollmentLinkRevoked,
+            "certificate_issued" => Self::CertificateIssued,
+            "certificate_revoked" => Self::CertificateRevoked,
             _ => return None,
         })
     }
@@ -112,6 +131,11 @@ mod tests {
             EventKind::SettingsChanged,
             EventKind::CertException,
             EventKind::EnrollmentForgotten,
+            EventKind::AuthorityCreated,
+            EventKind::EnrollmentLinkMinted,
+            EventKind::EnrollmentLinkRevoked,
+            EventKind::CertificateIssued,
+            EventKind::CertificateRevoked,
         ];
         for k in all {
             assert_eq!(EventKind::parse(k.as_str()), Some(k));

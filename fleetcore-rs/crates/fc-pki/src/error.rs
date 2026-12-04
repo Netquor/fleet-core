@@ -8,6 +8,8 @@ pub enum CaError {
     Key(String),
     #[error("the CA key does not belong to the CA certificate")]
     KeyMismatch,
+    #[error("the CA key is {bits} bits; an authority needs at least {required}")]
+    WeakKey { bits: usize, required: usize },
     #[error("invalid CA certificate: {0}")]
     Certificate(String),
     #[error("could not build the certificate: {0}")]

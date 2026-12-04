@@ -94,6 +94,12 @@ impl Sealer for PlainSealer {
     }
 }
 
+/// These tests use hand-made certificates, which the default `auth.require_own_certificates` would refuse; the
+/// own-certificate rules have their own tests (tests/identity.rs).
+fn test_config() -> Config {
+    Config { require_own_certificates: false, ..Default::default() }
+}
+
 async fn pool() -> PgPool {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
     let pool = sqlx::postgres::PgPoolOptions::new().max_connections(30).connect(&url).await.unwrap();
@@ -111,7 +117,7 @@ struct Rig {
 
 async fn build(f: impl FnOnce(&mut Config), guard: Box<dyn std::any::Any + Send>) -> Rig {
     let pool = pool().await;
-    let mut cfg = Config::default();
+    let mut cfg = test_config();
     f(&mut cfg);
     let pusher = Arc::new(FakePusher::default());
     let clock = Arc::new(FakeClock(Mutex::new(OffsetDateTime::now_utc())));
@@ -456,7 +462,7 @@ async fn two_workers_never_push_the_same_enrollment_twice() {
     }
     assert_eq!(r.app.push(&ids).await.unwrap().accepted, 200);
     // A second instance sharing the pool and the pusher.
-    let other = App::new(r.pool.clone(), r.pusher.clone(), r.clock.clone(), Arc::new(PlainSealer), Config { push_batch: 40, ..Config::default() });
+    let other = App::new(r.pool.clone(), r.pusher.clone(), r.clock.clone(), Arc::new(PlainSealer), Config { push_batch: 40, ..test_config() });
     let drain = |app: App| async move {
         let mut total = 0;
         loop {
@@ -547,7 +553,7 @@ async fn housekeeping_runs_under_a_lease() {
     let a = rig_with(|c| c.holder_id = uniq("a")).await;
     // The background worker of another test also takes this lease. (Always take the rig before this lock.)
     let _g = PUSH_LOCK.lock().await;
-    let b = instance(&a, Config { holder_id: uniq("b"), ..Config::default() });
+    let b = instance(&a, Config { holder_id: uniq("b"), ..test_config() });
     sqlx::query("DELETE FROM leases WHERE name = 'housekeeping'").execute(&a.pool).await.unwrap();
     // An old day partition that retention should drop.
     let old = OffsetDateTime::now_utc() - time::Duration::days(20);
@@ -657,7 +663,7 @@ async fn a_dead_database_is_unavailable() {
         .acquire_timeout(Duration::from_secs(2))
         .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
         .unwrap();
-    let app = App::new(pool, Arc::new(FakePusher::default()), Arc::new(FakeClock(Mutex::new(OffsetDateTime::now_utc()))), Arc::new(PlainSealer), Config::default());
+    let app = App::new(pool, Arc::new(FakePusher::default()), Arc::new(FakeClock(Mutex::new(OffsetDateTime::now_utc()))), Arc::new(PlainSealer), test_config());
     let c = cert(9);
     let a = app.check_in(&dev("x"), auth_msg(), b"", DeviceCert::sha(&c)).await;
     assert!(matches!(a, Err(AppError::Unavailable(_))), "{a:?}");
@@ -817,7 +823,7 @@ async fn settings_are_validated_stored_and_reset() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_settings_change_reaches_the_other_instances() {
     let r = exclusive().await;
-    let b = instance(&r, Config::default());
+    let b = instance(&r, test_config());
     let (la, lb) = (r.app.spawn_listener(), b.spawn_listener());
     listening(&r.app).await;
     listening(&b).await;
@@ -852,7 +858,7 @@ async fn a_settings_change_reaches_the_other_instances() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revocation_on_one_instance_is_felt_by_the_other_at_once() {
     let r = rig().await;
-    let b = instance(&r, Config::default()); // its ttl is a minute: only the notification can explain a quick refusal
+    let b = instance(&r, test_config()); // its ttl is a minute: only the notification can explain a quick refusal
     let (la, lb) = (r.app.spawn_listener(), b.spawn_listener());
     listening(&r.app).await;
     listening(&b).await;
@@ -906,7 +912,7 @@ async fn the_cache_is_used_only_while_the_listener_is_connected() {
     // It sends the notification that drops every instance's whole cache, which would also drop the entries other
     // tests are counting on, so nothing else runs meanwhile.
     let r = exclusive().await;
-    let b = instance(&r, Config::default());
+    let b = instance(&r, test_config());
     let d = uniq("cache");
     let c = enroll(&r, &d).await;
 
@@ -957,7 +963,7 @@ async fn a_listener_that_loses_its_connection_comes_back_with_an_empty_cache() {
     let url = std::env::var("DATABASE_URL").unwrap();
     let opts = <sqlx::postgres::PgConnectOptions as std::str::FromStr>::from_str(&url).unwrap().application_name(&name);
     let pool = sqlx::postgres::PgPoolOptions::new().max_connections(10).connect_with(opts).await.unwrap();
-    let c_app = App::new(pool, r.pusher.clone(), r.clock.clone(), Arc::new(PlainSealer), Config::default());
+    let c_app = App::new(pool, r.pusher.clone(), r.clock.clone(), Arc::new(PlainSealer), test_config());
     let lc = c_app.spawn_listener();
     listening(&c_app).await;
     let d = uniq("reconnect");
@@ -1164,7 +1170,7 @@ async fn a_device_in_a_loop_costs_one_row_and_one_write() {
     assert_eq!(events, 1, "one alert, not one per attempt");
     assert_eq!(r.app.cert_exception_writes() - writes_before, 1, "1 000 refused requests, one write");
     // A second instance has its own throttle but the statement is guarded too: still one row, and attempts do not move.
-    let b = instance(&r, Config::default());
+    let b = instance(&r, test_config());
     assert!(refused(&b, &d, &c).await);
     let row = exception_row(&r.pool, &d, &c).await.unwrap();
     assert_eq!(row.2, 1, "written less than a minute ago: not touched");
@@ -1185,7 +1191,7 @@ async fn a_wrong_certificate_for_a_device_with_certificates_is_not_an_exception(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_push_is_counted_on_its_row_across_instances() {
-    let cfg = || Config { push_max_attempts: 3, ..Config::default() };
+    let cfg = || Config { push_max_attempts: 3, ..test_config() };
     let r = rig_with(|c| *c = cfg()).await;
     let b = instance(&r, cfg());
     let _g = PUSH_LOCK.lock().await;
@@ -1248,7 +1254,7 @@ async fn the_sweeper_wakes_devices_with_old_pending_commands_in_batches_under_a_
         c.holder_id = uniq("sweeper-a");
     })
     .await;
-    let other = instance(&r, Config { holder_id: uniq("sweeper-b"), ..Config::default() });
+    let other = instance(&r, Config { holder_id: uniq("sweeper-b"), ..test_config() });
     let _g = PUSH_LOCK.lock().await;
     sqlx::query("DELETE FROM push_queue").execute(&r.pool).await.unwrap();
     sqlx::query("DELETE FROM leases WHERE name = 'repush'").execute(&r.pool).await.unwrap();

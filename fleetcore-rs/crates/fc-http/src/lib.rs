@@ -6,6 +6,7 @@
 mod api;
 mod config;
 mod device;
+mod enroll;
 
 pub use config::HttpConfig;
 
@@ -66,6 +67,8 @@ pub fn build(app: App, cfg: HttpConfig) -> Result<Http, BuildError> {
     let router = Router::new()
         .route("/mdm", put(device::mdm).post(device::mdm))
         .route("/checkin", put(device::checkin).post(device::checkin))
+        .route("/enroll", get(enroll::enroll))
+        .route("/scep", get(enroll::scep).post(enroll::scep))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .with_state(shared.clone())
@@ -99,6 +102,9 @@ async fn readyz(State(s): State<Arc<Shared>>) -> (StatusCode, &'static str) {
     if !listener.connected {
         tracing::warn!(last_error = ?listener.last_error, "not ready: the notification listener is not connected");
         return (StatusCode::SERVICE_UNAVAILABLE, "notification listener not connected");
+    }
+    if s.app.authority_expected() && !s.app.authority_ready() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "certificate authority not ready");
     }
     (StatusCode::OK, "ready")
 }

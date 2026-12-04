@@ -13,8 +13,15 @@ path = "src/lib.rs"
 name = "fleetcore"
 path = "src/main.rs"
 
+[features]
+# Test builds only (the crate lists itself as a dev-dependency to turn it on): a small-key authority factory and the
+# fc-pki constructors it needs. No build of the server enables it; the authority's key is always 4096 bits.
+test-util = ["fc-pki/test-util"]
+
 [dependencies]
 fc-app.workspace = true
+fc-apple.workspace = true
+fc-pki.workspace = true
 fc-http.workspace = true
 fc-push.workspace = true
 fc-store.workspace = true
@@ -26,20 +33,30 @@ axum.workspace = true
 base64.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
+sha1 = { version = "0.10", features = ["oid"] }
+time.workspace = true
+zeroize = "1"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+fleetcore = { path = ".", features = ["test-util"] }
 fc-api.workspace = true
 cms = "0.2.3"
 der = { version = "0.7", features = ["pem", "oid"] }
 futures.workspace = true
+plist.workspace = true
 rcgen = "0.14"
 reqwest = "0.13"
 sha2.workspace = true
 spki = "0.7"
-time.workspace = true
 uuid.workspace = true
 x509-cert = "0.2.5"
 serde_json.workspace = true
+# The SCEP client of fc-pki's tests is included as test code (tests/e2e.rs, `scep_client`); it needs these.
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc", "std"] }
+des = "0.8"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rsa = "0.9"

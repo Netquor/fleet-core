@@ -17,6 +17,7 @@ bytes.workspace = true
 futures.workspace = true
 http-body-util = "0.1"
 serde_json.workspace = true
+serde_urlencoded = "0.7"
 sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true

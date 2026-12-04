@@ -10,6 +10,7 @@ mod coherence;
 mod config;
 mod error;
 mod event_signals;
+mod identity;
 mod listener;
 mod manage;
 pub mod ports;
@@ -25,6 +26,7 @@ pub use checkin::CheckInReply;
 pub use coherence::ListenerStatus;
 pub use config::Config;
 pub use error::AppError;
+pub use identity::{AuthorityInfo, CertFilter, EnrollmentLink, IssuedCert, MintedLink, NewLink, ProfileHandout, RevokeTarget, MAX_SCEP_MESSAGE};
 pub use event_signals::EventSignals;
 pub use manage::{EnqueueOutcome, PushAccepted, PushCertInfo, QueueSummary};
 pub use push_certs::StoredPushCertSource;
@@ -32,6 +34,8 @@ pub use settings::{SettingDef, SettingInfo, SettingType, Settings};
 pub use workers::{Background, HousekeepingReport, PushRound, RepushReport};
 
 /// Rows the store returns, re-exported so the edge does not need `fc-store` for their types.
+pub use fc_domain::link::{LinkState, Params as LinkParams};
+pub use fc_store::certs::CertState;
 pub use fc_store::commands::QueueEntry;
 pub use fc_store::enrollments::Enrollment;
 pub use fc_store::events::StoredEvent;

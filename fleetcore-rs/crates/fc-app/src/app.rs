@@ -1,17 +1,18 @@
 use crate::coherence::{Coherence, ListenerStatus};
-use crate::ports::{Clock, Pusher, Sealer};
+use crate::identity::AuthorityHolder;
+use crate::ports::{AuthorityFactory, Clock, Pusher, Sealer};
 use crate::rules::{self, CertCase, CertPolicies, CertVerdict};
 use crate::settings::Settings;
 use crate::EventSignals;
 use crate::{AppError, Config, Result};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use fc_domain::{EnrollmentId, Resolved};
 use fc_store::cert_auth::{self, CertFacts};
 use fc_store::{enrollments, PgConnection, PgPool};
 use moka::future::Cache;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 
@@ -36,10 +37,14 @@ pub(crate) struct Inner {
     pub exception_writes: AtomicU64,
     pub push_wake: Notify,
     pub events: Arc<EventSignals>,
+    /// Set once by the binary; without it the instance has no authority and enrollment is not available.
+    pub authority_factory: OnceLock<Arc<dyn AuthorityFactory>>,
+    /// The opened authority, loaded at start and reloaded when it is replaced.
+    pub authority: ArcSwapOption<AuthorityHolder>,
 }
 
-/// The certificate a device request came with, as the edge read it. Plain data: the use cases never parse
-/// certificates.
+/// The certificate a device request came with, as the edge read it, and the URL parameters it was sent to. Plain
+/// data: the use cases never parse certificates or URLs.
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceCert<'a> {
     /// SHA-256 of the certificate's DER: what is recorded for an enrollment.
@@ -47,16 +52,30 @@ pub struct DeviceCert<'a> {
     /// The certificate's subject for a person to read, when the edge has it. It is stored with a certificate
     /// exception and nowhere else; `None` records [`crate::CERT_SUBJECT_NOT_PROVIDED`].
     pub subject: Option<&'a str>,
+    /// The certificate's DER, when the edge has it. An Authenticate under `auth.require_own_certificates` needs it
+    /// to check the certificate against the authority; without it such an Authenticate is refused.
+    pub der: Option<&'a [u8]>,
+    /// The query parameters of the URL the device called (the ones an enrollment link put in the profile). They go
+    /// into the payload of the events the request produces as `url_params`.
+    pub params: Option<&'a std::collections::BTreeMap<String, String>>,
 }
 
 impl<'a> DeviceCert<'a> {
     /// A certificate known only by its hash.
     pub fn sha(sha256: &'a [u8; 32]) -> Self {
-        Self { sha256, subject: None }
+        Self { sha256, subject: None, der: None, params: None }
     }
 
     pub fn with_subject(sha256: &'a [u8; 32], subject: &'a str) -> Self {
-        Self { sha256, subject: Some(subject).filter(|s| !s.is_empty()) }
+        Self { sha256, subject: Some(subject).filter(|s| !s.is_empty()), der: None, params: None }
+    }
+
+    pub fn with_der(self, der: &'a [u8]) -> Self {
+        Self { der: Some(der), ..self }
+    }
+
+    pub fn with_params(self, params: &'a std::collections::BTreeMap<String, String>) -> Self {
+        Self { params: Some(params).filter(|p| !p.is_empty()), ..self }
     }
 }
 
@@ -93,6 +112,8 @@ impl App {
                 exception_writes: AtomicU64::new(0),
                 push_wake: Notify::new(),
                 events: Arc::new(EventSignals::new()),
+                authority_factory: OnceLock::new(),
+                authority: ArcSwapOption::empty(),
             }),
         }
     }
@@ -189,16 +210,24 @@ impl App {
         let device = who.parent.as_ref().unwrap_or(&who.id);
         if is_authenticate && who.kind.is_device_channel() {
             self.ensure_settings().await?;
+            let own = self.check_own_certificate(cert).await?;
             let policies = self.policies();
             let mut tx = self.inner.pool.begin().await?;
             lock_cert(&mut tx, cert.sha256).await?;
-            let facts = cert_auth::facts(&mut tx, device, cert.sha256).await?;
+            let mut facts = cert_auth::facts(&mut tx, device, cert.sha256).await?;
+            if let Some(refused) = self.revoked_or_bound_elsewhere(&mut facts, own.as_ref(), device) {
+                let _ = tx.rollback().await;
+                return Err(refused);
+            }
             let verdict = rules::certificate_verdict(&policies, &case(&facts, true));
             match verdict {
                 CertVerdict::Accept => {}
                 CertVerdict::AcceptAndAssociate => {
                     if facts.enrolled {
                         cert_auth::replace(&mut tx, device, cert.sha256).await?;
+                        if own.is_some() {
+                            fc_store::certs::bind(&mut tx, cert.sha256, device).await?;
+                        }
                     }
                 }
                 refused => {
@@ -247,6 +276,10 @@ impl App {
             let mut c = self.inner.pool.acquire().await?;
             cert_auth::facts(&mut c, device, cert.sha256).await?
         };
+        // A certificate the authority issued and then revoked is never let back in, whatever the policies say.
+        if facts.revoked {
+            return Err(AppError::Unauthorized("this certificate has been revoked".into()));
+        }
         match rules::certificate_verdict(&policies, &case(&facts, false)) {
             // It was recorded between the two reads.
             CertVerdict::Accept => Ok(()),
@@ -255,6 +288,10 @@ impl App {
                 let mut tx = self.inner.pool.begin().await?;
                 lock_cert(&mut tx, cert.sha256).await?;
                 let facts = cert_auth::facts(&mut tx, device, cert.sha256).await?;
+                if facts.revoked {
+                    let _ = tx.rollback().await;
+                    return Err(AppError::Unauthorized("this certificate has been revoked".into()));
+                }
                 match rules::certificate_verdict(&policies, &case(&facts, false)) {
                     CertVerdict::Accept => {}
                     CertVerdict::AcceptAndAssociate => cert_auth::associate(&mut tx, device, cert.sha256).await?,
@@ -287,6 +324,22 @@ impl App {
             (false, false) => "no such certificate is on record for this enrollment",
         };
         AppError::Unauthorized(msg.into())
+    }
+
+    /// What an Authenticate must not get past, whatever the review settings say: a certificate the authority
+    /// revoked. And a certificate of the authority's that an earlier Authenticate bound to another device counts as
+    /// serving that device (it is added to the devices the certificate "already serves"), so the duplicate rules
+    /// decide, even when a check-out has since cleared the other device's record in `cert_auth`.
+    pub(crate) fn revoked_or_bound_elsewhere(&self, facts: &mut CertFacts, own: Option<&fc_store::certs::IssuedCert>, device: &EnrollmentId) -> Option<AppError> {
+        if facts.revoked {
+            return Some(AppError::Unauthorized("this certificate has been revoked".into()));
+        }
+        if let Some(bound) = own.and_then(|r| r.enrollment_id.as_ref()) {
+            if bound != device && !facts.others.contains(bound) {
+                facts.others.push(bound.clone());
+            }
+        }
+        None
     }
 
     /// Stops accepting what this instance cached for the device, at once. Other instances learn through the

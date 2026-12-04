@@ -7,7 +7,8 @@
 //! Reference behavior is the Go depot (micromdm/scep with smallstep/scep): the PKIOperation message is SignedData
 //! whose content is an EnvelopedData holding the PKCS#10 request; the CertRep is SignedData signed by the CA
 //! certificate whose content is an EnvelopedData (to the requester's signing certificate) holding a certs-only
-//! SignedData with the issued certificate alone.
+//! SignedData with the issued certificate alone. The outer SignedData also carries the issued certificate beside the
+//! CA's own, as the Go server's does.
 
 use crate::algs::*;
 use crate::ca::CertificateAuthority;
@@ -128,8 +129,11 @@ fn pki_attrs(transaction_id: &str, status: &str, fail: Option<FailInfo>, recipie
     Ok(v)
 }
 
-fn sign_reply(ca: &CertificateAuthority, content: &[u8], attach: bool, attrs: Vec<x509_cert::attr::Attribute>) -> Result<Vec<u8>, ScepError> {
-    sign(SignRequest { signer: &ca.cert, key: &ca.key, certs: vec![&ca.cert], content, attach, extra_attrs: attrs, signing_time: None }).map_err(|e| ScepError::Reply(e.to_string()))
+/// `leading` certificates ride in the message beside the CA's own.
+fn sign_reply(ca: &CertificateAuthority, leading: &[&Certificate], content: &[u8], attach: bool, attrs: Vec<x509_cert::attr::Attribute>) -> Result<Vec<u8>, ScepError> {
+    let mut certs = leading.to_vec();
+    certs.push(&ca.cert);
+    sign(SignRequest { signer: &ca.cert, key: &ca.key, certs, content, attach, extra_attrs: attrs, signing_time: None }).map_err(|e| ScepError::Reply(e.to_string()))
 }
 
 /// The CertRep with pkiStatus SUCCESS: the issued certificate, in a certs-only SignedData, enveloped to the
@@ -146,7 +150,10 @@ pub fn scep_success(ca: &CertificateAuthority, req: &ScepRequest, issued: &Issue
         other => ScepError::Reply(other.to_string()),
     })?;
     let attrs = pki_attrs(&req.transaction_id, "0", None, &req.sender_nonce).map_err(|e| ScepError::Reply(e.to_string()))?;
-    sign_reply(ca, &enveloped, true, attrs)
+    // The Go server's reply carries the issued certificate and the CA's in the outer SignedData: the same two here.
+    // DER sorts a SET OF by encoding, so the order they appear in is not ours to choose; readers match the signer by
+    // issuer and serial number (RFC 5652).
+    sign_reply(ca, &[&leaf], &enveloped, true, attrs)
 }
 
 /// The CertRep with pkiStatus FAILURE and the given failInfo. It has no content.
@@ -167,7 +174,7 @@ pub fn scep_failure_for_message(ca: &CertificateAuthority, message: &[u8], fail:
 
 fn scep_failure_parts(ca: &CertificateAuthority, tid: &str, nonce: &[u8], fail: FailInfo) -> Result<Vec<u8>, ScepError> {
     let attrs = pki_attrs(tid, "2", Some(fail), nonce).map_err(|e| ScepError::Reply(e.to_string()))?;
-    sign_reply(ca, &[], false, attrs)
+    sign_reply(ca, &[], &[], false, attrs)
 }
 
 /// The GetCACaps answer: what this implementation does.

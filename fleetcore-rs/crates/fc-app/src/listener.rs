@@ -13,6 +13,7 @@
 //! transaction mode.
 
 use crate::App;
+use fc_store::authority::NOTIFY_CHANNEL as AUTHORITY_CHANNEL;
 use fc_store::events::NOTIFY_CHANNEL as EVENTS_CHANNEL;
 use fc_store::notify::{self, HEARTBEAT_CHANNEL, INVALIDATE_CHANNEL, SETTINGS_CHANNEL};
 use sqlx::postgres::PgListener;
@@ -55,12 +56,16 @@ pub(crate) async fn run(app: App, mut stop: watch::Receiver<bool>) {
 /// One connection's life. `Ok` means stopped on request; `Err` means start over.
 async fn session(app: &App, stop: &mut watch::Receiver<bool>, ever_connected: &mut bool, backoff: &mut Duration) -> Result<(), String> {
     let mut l = PgListener::connect_with(&app.inner.pool).await.map_err(|e| e.to_string())?;
-    l.listen_all([INVALIDATE_CHANNEL, SETTINGS_CHANNEL, HEARTBEAT_CHANNEL, EVENTS_CHANNEL]).await.map_err(|e| e.to_string())?;
+    l.listen_all([INVALIDATE_CHANNEL, SETTINGS_CHANNEL, HEARTBEAT_CHANNEL, EVENTS_CHANNEL, AUTHORITY_CHANNEL]).await.map_err(|e| e.to_string())?;
     // LISTEN is in place, so every change from here on is announced. Whatever was cached before is suspect (we may
     // have missed announcements), and the settings may have changed meanwhile.
     app.inner.co.drop_all();
     app.inner.idle_seen.invalidate_all();
     app.reload_settings().await.map_err(|e| e.to_string())?;
+    // The authority may have been replaced while the connection was down.
+    if let Err(e) = app.reload_authority().await {
+        tracing::warn!(error = %e, "could not reload the certificate authority");
+    }
     if *ever_connected {
         app.inner.co.note_reconnect();
     }
@@ -92,6 +97,11 @@ async fn session(app: &App, stop: &mut watch::Receiver<bool>, ever_connected: &m
                     INVALIDATE_CHANNEL => invalidate(app, n.payload()).await,
                     SETTINGS_CHANNEL => settings_stale = !reload(app).await,
                     EVENTS_CHANNEL => app.inner.events.wake_payload(n.payload()),
+                    AUTHORITY_CHANNEL => {
+                        if let Err(e) = app.reload_authority().await {
+                            tracing::warn!(error = %e, "could not reload the certificate authority; the old one stays in use");
+                        }
+                    }
                     _ => {}
                 }
             }

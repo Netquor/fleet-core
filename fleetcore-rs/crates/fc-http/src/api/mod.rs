@@ -1,10 +1,12 @@
 //! The management API: the generated Connect services over [`fc_app::App`].
 
 mod auth;
+mod authority;
 mod cert_exceptions;
 mod command;
 mod convert;
 mod enrollment;
+mod enrollment_link;
 mod events;
 mod pushcert;
 mod settings;
@@ -26,5 +28,7 @@ pub(crate) fn connect_router(shared: Arc<Shared>) -> Router {
         .add_service(Arc::new(events::Events(shared.clone())))
         .add_service(Arc::new(settings::Settings(shared.clone())))
         .add_service(Arc::new(cert_exceptions::CertExceptions(shared.clone())))
+        .add_service(Arc::new(enrollment_link::EnrollmentLinks(shared.clone())))
+        .add_service(Arc::new(authority::Authorities(shared.clone())))
         .add_service(Arc::new(system::System))
 }

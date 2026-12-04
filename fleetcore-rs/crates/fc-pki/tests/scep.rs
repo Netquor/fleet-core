@@ -55,6 +55,23 @@ fn round_trip_for_every_cipher_and_digest() {
             assert_eq!(rep.sender_nonce.len(), 16);
             assert_ne!(rep.sender_nonce, sent.sender_nonce, "a fresh senderNonce");
 
+            // The outer SignedData carries the issued certificate beside the CA's, as the Go server's reply does.
+            {
+                use der::{Decode, Encode};
+                let sd: cms::signed_data::SignedData = cms::content_info::ContentInfo::from_der(&reply).unwrap().content.decode_as().unwrap();
+                let outer: Vec<Vec<u8>> = sd
+                    .certificates
+                    .unwrap()
+                    .0
+                    .iter()
+                    .map(|c| match c {
+                        cms::cert::CertificateChoices::Certificate(c) => c.to_der().unwrap(),
+                        _ => panic!("not a certificate"),
+                    })
+                    .collect();
+                assert_eq!(outer.len(), 2);
+                assert!(outer.contains(&issued.cert_der) && outer.contains(&ca_der));
+            }
             let cert = extract_certificate(&rep, &signer, device_key(0));
             assert_eq!(cert, issued.cert_der);
             issued_by(&ca_der, &cert, now()).unwrap();
@@ -141,7 +158,7 @@ fn wrong_signer_is_refused() {
 fn a_request_for_another_ca_is_refused() {
     let (_, ca) = test_ca();
     let (_, _, sent, _) = request(ContentCipher::Aes128, Digest1::Sha256, "19", None);
-    let other = generate_ca_with_bits("Other CA", "Example", 1, now(), 2048).unwrap().open().unwrap();
+    let other = generate_ca_with_bits("Other CA", "Example", 1, now(), 2048).unwrap().open_with_min_bits(2048).unwrap();
     let err = scep_open(&other, &sent.message).unwrap_err();
     assert!(matches!(err, ScepError::NotForThisCa), "{err}");
     assert_eq!(err.fail_info(), FailInfo::BadCertId);

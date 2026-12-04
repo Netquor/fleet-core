@@ -16,6 +16,14 @@ pub enum CheckInReply {
     NotImplemented,
 }
 
+/// Adds the URL parameters of the request (the ones an enrollment link put in the profile) to an event payload as
+/// `url_params`, so a product can attribute an enrollment.
+pub(crate) fn with_params(payload: &mut serde_json::Value, cert: DeviceCert<'_>) {
+    if let (Some(p), Some(obj)) = (cert.params, payload.as_object_mut()) {
+        obj.insert("url_params".into(), serde_json::json!(p));
+    }
+}
+
 fn event(kind: EventKind, id: &EnrollmentId, payload: serde_json::Value, raw: Option<&[u8]>) -> Event {
     Event { kind, enrollment_id: id.clone(), payload, raw: raw.map(<[u8]>::to_vec) }
 }
@@ -50,14 +58,18 @@ impl App {
                 let mut tx = self.inner.pool.begin().await?;
                 let tally = enrollments::token_update(&mut tx, &who, &info).await?;
                 let raw = if t.unlock_token.is_some() { None } else { Some(raw) };
-                events::append(&mut tx, &event(EventKind::TokenUpdate, id, serde_json::json!({ "first": tally == 1 }), raw)).await?;
+                let mut payload = serde_json::json!({ "first": tally == 1 });
+                with_params(&mut payload, cert);
+                events::append(&mut tx, &event(EventKind::TokenUpdate, id, payload, raw)).await?;
                 tx.commit().await?;
                 Ok(CheckInReply::Empty)
             }
             CheckIn::CheckOut => {
                 let mut tx = self.inner.pool.begin().await?;
                 if enrollments::checkout(&mut tx, id).await? {
-                    events::append(&mut tx, &event(EventKind::Checkout, id, serde_json::json!({}), Some(raw))).await?;
+                    let mut payload = serde_json::json!({});
+                    with_params(&mut payload, cert);
+                    events::append(&mut tx, &event(EventKind::Checkout, id, payload, Some(raw))).await?;
                 }
                 tx.commit().await?;
                 // The device's certificates were deleted with the check-out.
@@ -70,7 +82,9 @@ impl App {
                 if !enrollments::set_bootstrap_token(&mut tx, id, &sealed).await? {
                     return Err(AppError::NotFound(format!("enrollment {id}")));
                 }
-                events::append(&mut tx, &event(EventKind::BootstrapToken, id, serde_json::json!({}), None)).await?;
+                let mut payload = serde_json::json!({});
+                with_params(&mut payload, cert);
+                events::append(&mut tx, &event(EventKind::BootstrapToken, id, payload, None)).await?;
                 tx.commit().await?;
                 Ok(CheckInReply::Empty)
             }
@@ -107,11 +121,18 @@ impl App {
         } else {
             self.ensure_settings().await?;
         }
+        // Under `auth.require_own_certificates` only a certificate this authority issued gets this far; nothing is
+        // recorded for one that does not.
+        let own = if who.kind.is_device_channel() { self.check_own_certificate(cert).await? } else { None };
         let policies = self.policies();
         let mut tx = self.inner.pool.begin().await?;
         if who.kind.is_device_channel() {
             lock_cert(&mut tx, cert.sha256).await?;
-            let facts = cert_auth::facts(&mut tx, device, cert.sha256).await?;
+            let mut facts = cert_auth::facts(&mut tx, device, cert.sha256).await?;
+            if let Some(refused) = self.revoked_or_bound_elsewhere(&mut facts, own.as_ref(), device) {
+                let _ = tx.rollback().await;
+                return Err(refused);
+            }
             match rules::certificate_verdict(&policies, &case(&facts, true)) {
                 CertVerdict::Accept | CertVerdict::AcceptAndAssociate => {}
                 refused => {
@@ -121,10 +142,17 @@ impl App {
             }
         }
         enrollments::authenticate(&mut tx, who, info).await?;
+        let mut payload = serde_json::json!({});
         if who.kind.is_device_channel() {
             cert_auth::replace(&mut tx, device, cert.sha256).await?;
+            if let Some(own) = &own {
+                // The first Authenticate binds the certificate to the device; the event says which code it came from.
+                fc_store::certs::bind(&mut tx, cert.sha256, device).await?;
+                payload["link_id"] = serde_json::json!(own.link_id);
+            }
         }
-        events::append(&mut tx, &event(EventKind::Authenticate, &who.id, serde_json::json!({}), Some(raw))).await?;
+        with_params(&mut payload, cert);
+        events::append(&mut tx, &event(EventKind::Authenticate, &who.id, payload, Some(raw))).await?;
         tx.commit().await?;
         self.forget_cached(device.as_str()).await;
         self.touch(&who.id);

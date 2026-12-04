@@ -17,6 +17,9 @@ pub struct Config {
     /// When true the initial default of `auth.missing_certificate` is `allow` (NanoMDM's `-retro`) instead of
     /// `review`. Default false.
     pub allow_retroactive: bool,
+    /// Initial default of `auth.require_own_certificates`: an Authenticate is accepted only from a certificate this
+    /// server's own authority issued. Default true.
+    pub require_own_certificates: bool,
     /// Initial default of `events.idle_interval_seconds`: an enrollment's `idle` event is written at most this often
     /// per instance. Default 5 minutes.
     pub idle_event_interval: Duration,
@@ -59,6 +62,7 @@ impl Default for Config {
             auth_cache_ttl: Duration::from_secs(60),
             auth_cache_capacity: 250_000,
             allow_retroactive: false,
+            require_own_certificates: true,
             idle_event_interval: Duration::from_secs(300),
             idle_cache_capacity: 500_000,
             last_seen_interval: Duration::from_secs(5),

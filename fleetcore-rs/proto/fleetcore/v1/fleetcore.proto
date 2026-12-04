@@ -351,3 +351,190 @@ message DecideCertExceptionsResponse {
   // Ids that do not exist.
   repeated uint64 unknown_ids = 2;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Identity: enrollment links and the certificate authority.
+// ---------------------------------------------------------------------------------------------------------------
+
+// Enrollment codes. A code is random, shown once (in the response of Mint) and stored only as a hash. A device
+// presents it to GET /enroll?code=... and receives a signed enrollment profile.
+service EnrollmentLinkService {
+  rpc Mint(MintEnrollmentLinkRequest) returns (MintEnrollmentLinkResponse);
+  rpc List(ListEnrollmentLinksRequest) returns (ListEnrollmentLinksResponse);
+  // Stops a code and its unused challenges from working. Repeatable. Certificates already issued stay valid; revoke
+  // them with AuthorityService/RevokeCertificates.
+  rpc Revoke(RevokeEnrollmentLinkRequest) returns (RevokeEnrollmentLinkResponse);
+  // The enrollment profile for a code, as a device would get it from /enroll, so a product can serve it itself. It
+  // counts as a use of the code.
+  rpc Profile(EnrollmentLinkProfileRequest) returns (EnrollmentLinkProfileResponse);
+}
+
+service AuthorityService {
+  rpc Get(GetAuthorityRequest) returns (Authority);
+  rpc ListCertificates(ListCertificatesRequest) returns (ListCertificatesResponse);
+  // Revokes issued certificates by serial number, by device enrollment or by enrollment link. A revoked certificate is
+  // refused on every instance within moments. Repeatable.
+  rpc RevokeCertificates(RevokeCertificatesRequest) returns (RevokeCertificatesResponse);
+}
+
+enum EnrollmentLinkState {
+  ENROLLMENT_LINK_STATE_UNSPECIFIED = 0;
+  ENROLLMENT_LINK_STATE_ACTIVE = 1;
+  ENROLLMENT_LINK_STATE_EXPIRED = 2;
+  ENROLLMENT_LINK_STATE_USED_UP = 3;
+  ENROLLMENT_LINK_STATE_REVOKED = 4;
+}
+
+enum EnrollmentLinkMode {
+  ENROLLMENT_LINK_MODE_UNSPECIFIED = 0;
+  // A device enrolled with a profile: full management. The default.
+  ENROLLMENT_LINK_MODE_DEVICE = 1;
+  // User Enrollment (needs managed_apple_id). Stored; completed in a later milestone.
+  ENROLLMENT_LINK_MODE_USER_ENROLLMENT = 2;
+  // Account-driven device enrollment (needs managed_apple_id). Stored; completed in a later milestone.
+  ENROLLMENT_LINK_MODE_ACCOUNT_DRIVEN_DEVICE = 3;
+}
+
+message EnrollmentLink {
+  string id = 1;
+  EnrollmentLinkState state = 2;
+  EnrollmentLinkMode mode = 3;
+  string managed_apple_id = 4;
+  // The parameters given at mint, as a JSON object of strings.
+  string params_json = 5;
+  uint32 max_uses = 6;
+  uint32 uses = 7;
+  google.protobuf.Timestamp expires_at = 8;
+  google.protobuf.Timestamp created_at = 9;
+  string created_by = 10;
+  google.protobuf.Timestamp revoked_at = 11;
+  string revoked_by = 12;
+  string note = 13;
+}
+
+message MintEnrollmentLinkRequest {
+  // Unspecified: device.
+  EnrollmentLinkMode mode = 1;
+  string managed_apple_id = 2;
+  // A small JSON object (at most 16 keys; names of letters, digits, '_', '-' and '.'; values strings, numbers or
+  // booleans of at most 256 characters). It is carried into the profile's MDM and check-in URLs as query parameters and
+  // returned as "url_params" in the payload of the device's events.
+  string params_json = 3;
+  // 0: one hour. At most 30 days.
+  uint32 expires_in_seconds = 4;
+  // 0: one use.
+  uint32 max_uses = 5;
+  string note = 6;
+}
+
+message MintEnrollmentLinkResponse {
+  EnrollmentLink link = 1;
+  // The code. It is not stored and cannot be shown again.
+  string code = 2;
+  // The URL a device opens, when server.public_url is set.
+  string enroll_url = 3;
+}
+
+message ListEnrollmentLinksRequest {
+  // Unspecified: every state.
+  EnrollmentLinkState state = 1;
+  uint32 limit = 2;
+  string page_token = 3;
+}
+
+message ListEnrollmentLinksResponse {
+  repeated EnrollmentLink links = 1;
+  string next_page_token = 2;
+}
+
+message RevokeEnrollmentLinkRequest {
+  string id = 1;
+}
+
+message RevokeEnrollmentLinkResponse {
+  // False when it was revoked before.
+  bool revoked = 1;
+}
+
+message EnrollmentLinkProfileRequest {
+  string code = 1;
+}
+
+message EnrollmentLinkProfileResponse {
+  // The .mobileconfig, signed by the authority when enroll.sign_profiles is true.
+  bytes profile = 1;
+  string content_type = 2;
+  string link_id = 3;
+  bool signed = 4;
+}
+
+message GetAuthorityRequest {}
+
+message Authority {
+  string cert_pem = 1;
+  string subject = 2;
+  // Hex SHA-256 of the certificate's DER.
+  string fingerprint_sha256 = 3;
+  // Hex SHA-1 of the certificate's DER: what the profile's CAFingerprint carries.
+  string fingerprint_sha1 = 4;
+  google.protobuf.Timestamp not_after = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+enum CertificateState {
+  CERTIFICATE_STATE_UNSPECIFIED = 0;
+  CERTIFICATE_STATE_ACTIVE = 1;
+  CERTIFICATE_STATE_REVOKED = 2;
+  CERTIFICATE_STATE_EXPIRED = 3;
+}
+
+message IssuedCertificate {
+  // Uppercase hex.
+  string serial = 1;
+  // Hex SHA-256 of the certificate's DER.
+  string sha256 = 2;
+  string subject = 3;
+  string common_name = 4;
+  CertificateState state = 5;
+  google.protobuf.Timestamp issued_at = 6;
+  google.protobuf.Timestamp not_after = 7;
+  // The enrollment link (code) it was issued for; empty for an open enrollment.
+  string link_id = 8;
+  // The device the certificate is bound to (set by its first Authenticate).
+  string enrollment_id = 9;
+  // The serial of the certificate this one renewed.
+  string renewed_from = 10;
+  google.protobuf.Timestamp revoked_at = 11;
+  string revoked_by = 12;
+  string revoke_note = 13;
+}
+
+message ListCertificatesRequest {
+  // Unspecified: every state.
+  CertificateState state = 1;
+  // Only certificates bound to this device enrollment.
+  string enrollment_id = 2;
+  // Only certificates issued for this enrollment link.
+  string link_id = 3;
+  uint32 limit = 4;
+  string page_token = 5;
+}
+
+message ListCertificatesResponse {
+  repeated IssuedCertificate certificates = 1;
+  string next_page_token = 2;
+}
+
+message RevokeCertificatesRequest {
+  // Exactly one of serial, enrollment_id and link_id.
+  string serial = 1;
+  string enrollment_id = 2;
+  string link_id = 3;
+  string note = 4;
+}
+
+message RevokeCertificatesResponse {
+  // Certificates that were active and are now revoked.
+  uint32 revoked = 1;
+  repeated string serials = 2;
+}

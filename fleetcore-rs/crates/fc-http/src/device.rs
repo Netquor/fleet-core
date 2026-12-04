@@ -5,7 +5,7 @@
 
 use crate::Shared;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{RawQuery, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -14,6 +14,7 @@ use fc_app::settings::Settings;
 use fc_app::{AppError, CheckInReply, DeviceCert};
 use fc_domain::{CheckIn, Identity};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const CHECKIN_TYPE: &str = "application/x-apple-aspen-mdm-checkin";
@@ -23,19 +24,19 @@ const CHECKIN_TYPE: &str = "application/x-apple-aspen-mdm-checkin";
 /// A device told 400 simply tries again later, which is also right once a person has approved a certificate exception.
 const NOT_AUTHENTICATED: StatusCode = StatusCode::BAD_REQUEST;
 
-pub(crate) async fn mdm(State(s): State<Arc<Shared>>, headers: HeaderMap, body: Body) -> Response {
+pub(crate) async fn mdm(State(s): State<Arc<Shared>>, headers: HeaderMap, RawQuery(query): RawQuery, body: Body) -> Response {
     let checkin = headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.trim_start().as_bytes().get(..CHECKIN_TYPE.len()).is_some_and(|p| p.eq_ignore_ascii_case(CHECKIN_TYPE.as_bytes())));
-    handle(&s, &headers, body, checkin).await
+    handle(&s, &headers, query.as_deref(), body, checkin).await
 }
 
-pub(crate) async fn checkin(State(s): State<Arc<Shared>>, headers: HeaderMap, body: Body) -> Response {
-    handle(&s, &headers, body, true).await
+pub(crate) async fn checkin(State(s): State<Arc<Shared>>, headers: HeaderMap, RawQuery(query): RawQuery, body: Body) -> Response {
+    handle(&s, &headers, query.as_deref(), body, true).await
 }
 
-async fn handle(s: &Shared, headers: &HeaderMap, body: Body, checkin: bool) -> Response {
+async fn handle(s: &Shared, headers: &HeaderMap, query: Option<&str>, body: Body, checkin: bool) -> Response {
     // One snapshot per request: a settings change applies to the next request, never half way through this one.
     let settings = s.app.settings();
     let max = usize::try_from(settings.max_body_bytes()).unwrap_or(usize::MAX);
@@ -54,7 +55,8 @@ async fn handle(s: &Shared, headers: &HeaderMap, body: Body, checkin: bool) -> R
         }
     };
     let hash = fc_apple::cert_sha256(&signer.der);
-    let cert = DeviceCert::with_subject(&hash, &signer.subject);
+    let params = url_params(query);
+    let cert = DeviceCert::with_subject(&hash, &signer.subject).with_der(&signer.der).with_params(&params);
     if checkin {
         check_in(s, &body, cert).await
     } else {
@@ -118,7 +120,21 @@ fn certificate(settings: &Settings, headers: &HeaderMap, body: &[u8]) -> Result<
     }
 }
 
-async fn read_body(headers: &HeaderMap, body: Body, max: usize) -> Result<Bytes, StatusCode> {
+/// The query parameters of the URL the device called, as an enrollment link put them in the profile. Bounded: a
+/// query that is too long or has too many parameters is read as far as the bounds allow, never refused, since these
+/// only decorate events. The first value of a repeated name wins.
+pub(crate) fn url_params(query: Option<&str>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(q) = query.filter(|q| !q.is_empty() && q.len() <= 4096) else { return out };
+    for (k, v) in serde_urlencoded::from_str::<Vec<(String, String)>>(q).unwrap_or_default() {
+        if out.len() < 32 && k.len() <= 64 && v.len() <= 256 {
+            out.entry(k).or_insert(v);
+        }
+    }
+    out
+}
+
+pub(crate) async fn read_body(headers: &HeaderMap, body: Body, max: usize) -> Result<Bytes, StatusCode> {
     let declared = headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|n| n > max as u64) {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
@@ -144,7 +160,7 @@ pub(crate) fn status_of(e: &AppError) -> StatusCode {
     match e {
         AppError::Unauthorized(_) => NOT_AUTHENTICATED,
         AppError::Invalid(_) | AppError::NotFound(_) => StatusCode::BAD_REQUEST,
-        AppError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        AppError::Unavailable(_) | AppError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
         AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

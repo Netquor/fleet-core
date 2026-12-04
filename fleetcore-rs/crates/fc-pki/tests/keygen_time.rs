@@ -13,7 +13,7 @@ fn ca_generation_times() {
             let t = Instant::now();
             let id = generate_ca_with_bits("Time CA", "Example", 10, OffsetDateTime::now_utc(), bits).unwrap();
             times.push(t.elapsed());
-            let ca = id.open().unwrap();
+            let ca = id.open_with_min_bits(2048).unwrap();
             let _ = ca;
         }
         // One enrollment costs one private-key operation (unwrapping the request key) and two signatures.
@@ -32,5 +32,5 @@ fn ca_generation_times() {
     let t = Instant::now();
     let (_, ca) = (0, generate_ca("Time CA", "Example", 10, OffsetDateTime::now_utc()).unwrap().open().unwrap());
     let _ = ca;
-    eprintln!("default ({} bits) incl. open: {:?}", DEFAULT_CA_KEY_BITS, t.elapsed());
+    eprintln!("default ({} bits) incl. open: {:?}", CA_KEY_BITS, t.elapsed());
 }

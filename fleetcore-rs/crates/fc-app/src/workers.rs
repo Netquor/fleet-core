@@ -40,6 +40,10 @@ pub struct HousekeepingReport {
     pub partitions_created: Vec<String>,
     pub partitions_dropped: Vec<String>,
     pub idempotency_pruned: u64,
+    /// Expired SCEP challenges deleted.
+    pub challenges_pruned: u64,
+    /// Enrollment codes deleted (expired or revoked more than a day ago).
+    pub links_pruned: u64,
 }
 
 /// What one re-push sweep did.
@@ -152,7 +156,8 @@ impl App {
         let partitions_created = events::ensure_partitions(&mut c, now, cfg.partitions_ahead).await?;
         let partitions_dropped = events::drop_partitions_older_than(&mut c, cutoff).await?;
         let idempotency_pruned = idempotency::prune(&mut c, s.idempotency_retention).await?;
-        Ok(Some(HousekeepingReport { partitions_created, partitions_dropped, idempotency_pruned }))
+        let (challenges_pruned, links_pruned) = fc_store::links::prune(&mut c, crate::identity::LINK_GRACE_SECS).await?;
+        Ok(Some(HousekeepingReport { partitions_created, partitions_dropped, idempotency_pruned, challenges_pruned, links_pruned }))
     }
 
     /// One re-push sweep under the `repush` lease: `None` when `push.repush_after_seconds` is 0 or another
@@ -308,7 +313,7 @@ async fn push_loop(app: App, mut rx: watch::Receiver<bool>) {
 async fn housekeeping_loop(app: App, mut rx: watch::Receiver<bool>) {
     loop {
         match app.housekeeping_round().await {
-            Ok(Some(r)) => tracing::info!(created = ?r.partitions_created, dropped = ?r.partitions_dropped, pruned = r.idempotency_pruned, "housekeeping"),
+            Ok(Some(r)) => tracing::info!(created = ?r.partitions_created, dropped = ?r.partitions_dropped, pruned = r.idempotency_pruned, challenges = r.challenges_pruned, links = r.links_pruned, "housekeeping"),
             Ok(None) => tracing::debug!("housekeeping lease held elsewhere"),
             // A lock timeout (a long transaction blocks partition DDL) lands here too: try again next round.
             Err(e) => tracing::warn!(error = %e, "housekeeping failed; will retry next round"),

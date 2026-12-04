@@ -225,6 +225,7 @@ pub async fn forget(conn: &mut PgConnection, id: &EnrollmentId) -> Result<bool> 
               q AS (DELETE FROM command_queue WHERE enrollment_id IN (SELECT id FROM ids)),
               p AS (DELETE FROM push_queue WHERE enrollment_id IN (SELECT id FROM ids)),
               x AS (DELETE FROM cert_exceptions WHERE enrollment_id IN (SELECT id FROM ids)),
+              b AS (UPDATE issued_certs SET enrollment_id = NULL WHERE enrollment_id IN (SELECT id FROM ids)),
               e AS (DELETE FROM enrollments WHERE id = $1 RETURNING id)
          SELECT (SELECT count(*) FROM e), ",
         invalidate_sql!("$2::text")

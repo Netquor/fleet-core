@@ -35,7 +35,9 @@ impl App {
             }
             let res = async {
                 let mut tx = self.inner.pool.begin().await?;
-                let e = Event { kind: EventKind::Idle, enrollment_id: id.clone(), payload: serde_json::json!({}), raw: Some(report.raw.clone()) };
+                let mut payload = serde_json::json!({});
+                crate::checkin::with_params(&mut payload, cert);
+                let e = Event { kind: EventKind::Idle, enrollment_id: id.clone(), payload, raw: Some(report.raw.clone()) };
                 events::append(&mut tx, &e).await?;
                 let next = commands::next(&mut tx, id, include).await?;
                 tx.commit().await?;
@@ -55,12 +57,9 @@ impl App {
         if let Some((current, request_type)) = commands::state_for_update(&mut tx, id, uuid).await? {
             if let Some(to) = current.after(report.status) {
                 commands::finish(&mut tx, id, uuid, to, &report.raw).await?;
-                let e = Event {
-                    kind: EventKind::CommandResult,
-                    enrollment_id: id.clone(),
-                    payload: serde_json::json!({ "command_uuid": uuid, "status": status_str(report.status), "request_type": request_type }),
-                    raw: Some(report.raw),
-                };
+                let mut payload = serde_json::json!({ "command_uuid": uuid, "status": status_str(report.status), "request_type": request_type });
+                crate::checkin::with_params(&mut payload, cert);
+                let e = Event { kind: EventKind::CommandResult, enrollment_id: id.clone(), payload, raw: Some(report.raw) };
                 events::append(&mut tx, &e).await?;
             }
         }

@@ -8,6 +8,7 @@ use der::Decode;
 use rand_core::OsRng;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
+use rsa::traits::PublicKeyParts;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use spki::SubjectPublicKeyInfoOwned;
 use std::fmt;
@@ -19,10 +20,11 @@ use x509_cert::time::Validity;
 use zeroize::Zeroizing;
 
 /// RSA modulus size of a generated CA key. SCEP encrypts every request to the CA certificate with RSA, so the CA
-/// key must be RSA. 3072 bits (about 128 bits of security) generates in 0.1 to 1 second on the build VM (prime
-/// search is random, so it varies) and a private-key operation takes about 3.5 ms, against 7.4 ms at 4096 and
-/// 1.2 ms at 2048; an enrollment needs one such operation to unwrap the request and one to sign the reply.
-pub const DEFAULT_CA_KEY_BITS: usize = 3072;
+/// key must be RSA. 4096 bits generates in a few seconds on the build VM (prime search is random, so it varies
+/// widely; callers generate on a blocking thread) and a private-key operation takes about 7.4 ms, against about
+/// 3.5 ms at 3072 and 1.2 ms at 2048; an enrollment needs one such operation to unwrap the request and one to sign
+/// the reply. A CA lives for years and signs every device identity, so it gets the larger key.
+pub const CA_KEY_BITS: usize = 4096;
 
 /// The CA certificate is valid from this long before `now`, so a device with a slightly slow clock accepts it.
 pub(crate) const BACKDATE_SECS: i64 = 600;
@@ -42,9 +44,15 @@ impl fmt::Debug for CaIdentity {
 }
 
 impl CaIdentity {
-    /// Parses the identity once so it can be used for many requests.
+    /// Parses the identity once so it can be used for many requests. Refuses a key smaller than [`CA_KEY_BITS`].
     pub fn open(&self) -> Result<CertificateAuthority, CaError> {
         CertificateAuthority::from_der(&self.cert_der, &self.key_pkcs8_der)
+    }
+
+    /// [`CaIdentity::open`] accepting keys down to `min_bits`: for tests, which cannot wait for a 4096-bit key.
+    #[cfg(feature = "test-util")]
+    pub fn open_with_min_bits(&self, min_bits: usize) -> Result<CertificateAuthority, CaError> {
+        CertificateAuthority::from_der_with_min_bits(&self.cert_der, &self.key_pkcs8_der, min_bits)
     }
 }
 
@@ -63,8 +71,19 @@ impl fmt::Debug for CertificateAuthority {
 }
 
 impl CertificateAuthority {
-    /// `key_der` is PKCS#8, or PKCS#1 (what the Go depot stored). It must be the key of `cert_der`.
+    /// `key_der` is PKCS#8, or PKCS#1 (what the Go depot stored). It must be the key of `cert_der`, and an RSA key
+    /// of at least [`CA_KEY_BITS`] bits: a weaker authority is refused however it came to be stored.
     pub fn from_der(cert_der: &[u8], key_der: &[u8]) -> Result<Self, CaError> {
+        Self::load(cert_der, key_der, CA_KEY_BITS)
+    }
+
+    /// [`CertificateAuthority::from_der`] accepting keys down to `min_bits`: for tests only.
+    #[cfg(feature = "test-util")]
+    pub fn from_der_with_min_bits(cert_der: &[u8], key_der: &[u8], min_bits: usize) -> Result<Self, CaError> {
+        Self::load(cert_der, key_der, min_bits)
+    }
+
+    fn load(cert_der: &[u8], key_der: &[u8], min_bits: usize) -> Result<Self, CaError> {
         let cert = parse_cert(cert_der).map_err(CaError::Certificate)?;
         let key = RsaPrivateKey::from_pkcs8_der(key_der)
             .or_else(|_| RsaPrivateKey::from_pkcs1_der(key_der))
@@ -73,6 +92,10 @@ impl CertificateAuthority {
         let cert_key = rsa_public_key(spki).ok_or_else(|| CaError::Certificate("the CA certificate does not hold an RSA key".into()))?;
         if RsaPublicKey::from(&key) != cert_key {
             return Err(CaError::KeyMismatch);
+        }
+        let bits = cert_key.n().bits();
+        if bits < min_bits {
+            return Err(CaError::WeakKey { bits, required: min_bits });
         }
         let key_id = cert
             .tbs_certificate
@@ -105,7 +128,8 @@ pub(crate) fn add_years(t: OffsetDateTime, years: u32) -> OffsetDateTime {
     })
 }
 
-/// Generates a CA with a [`DEFAULT_CA_KEY_BITS`] RSA key.
+/// Generates a CA with a [`CA_KEY_BITS`] (4096-bit) RSA key. The size is fixed: nothing in production code can choose
+/// another. It takes a few seconds; call it on a blocking thread.
 ///
 /// The certificate is self-signed (sha256WithRSAEncryption), a CA with path length 0, with key usages
 /// digitalSignature, keyEncipherment, keyCertSign and cRLSign: the same certificate is the SCEP recipient (devices
@@ -114,11 +138,17 @@ pub(crate) fn add_years(t: OffsetDateTime, years: u32) -> OffsetDateTime {
 /// RFC 8894 section 2.2 asks for it of the RA certificate). It has a random positive serial and a subject key
 /// identifier.
 pub fn generate_ca(common_name: &str, organization: &str, validity_years: u32, now: OffsetDateTime) -> Result<CaIdentity, CaError> {
-    generate_ca_with_bits(common_name, organization, validity_years, now, DEFAULT_CA_KEY_BITS)
+    generate(common_name, organization, validity_years, now, CA_KEY_BITS)
 }
 
-/// [`generate_ca`] with a chosen modulus size (2048 to 8192).
+/// [`generate_ca`] with a chosen modulus size (2048 to 8192): for tests, which cannot wait for a 4096-bit key. It
+/// exists only under the `test-util` feature, which no production build enables.
+#[cfg(feature = "test-util")]
 pub fn generate_ca_with_bits(common_name: &str, organization: &str, validity_years: u32, now: OffsetDateTime, bits: usize) -> Result<CaIdentity, CaError> {
+    generate(common_name, organization, validity_years, now, bits)
+}
+
+fn generate(common_name: &str, organization: &str, validity_years: u32, now: OffsetDateTime, bits: usize) -> Result<CaIdentity, CaError> {
     if !(2048..=8192).contains(&bits) {
         return Err(CaError::Params("a CA key is 2048 to 8192 bits".into()));
     }

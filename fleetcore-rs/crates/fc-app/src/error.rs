@@ -12,6 +12,10 @@ pub enum AppError {
     /// The request is malformed or breaks a protocol rule (400, `invalid_argument`).
     #[error("{0}")]
     Invalid(String),
+    /// The server is not set up for this yet: a setting is missing, or there is no push certificate or authority
+    /// (503, `failed_precondition`). The message says what to do and is safe to show.
+    #[error("{0}")]
+    NotConfigured(String),
     /// The database is down, unreachable, out of connections or timed out (503, `unavailable`). Worth a retry.
     #[error("service unavailable: {0}")]
     Unavailable(String),

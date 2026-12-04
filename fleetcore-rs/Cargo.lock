@@ -890,12 +890,14 @@ dependencies = [
  "fc-store",
  "moka",
  "serde_json",
+ "sha2",
  "sqlx",
  "thiserror",
  "time",
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -934,7 +936,10 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -961,6 +966,7 @@ dependencies = [
  "futures",
  "http-body-util",
  "serde_json",
+ "serde_urlencoded",
  "sha2",
  "sqlx",
  "thiserror",
@@ -980,6 +986,7 @@ dependencies = [
  "cms",
  "der",
  "des",
+ "fc-pki",
  "p256",
  "rand_core 0.6.4",
  "rsa",
@@ -1063,23 +1070,33 @@ dependencies = [
 name = "fleetcore"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aes-gcm",
  "anyhow",
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "cbc",
  "cms",
  "der",
+ "des",
  "fc-api",
  "fc-app",
+ "fc-apple",
  "fc-domain",
  "fc-http",
+ "fc-pki",
  "fc-push",
  "fc-store",
+ "fleetcore",
  "futures",
+ "plist",
+ "rand_core 0.6.4",
  "rcgen",
  "reqwest",
+ "rsa",
  "serde_json",
+ "sha1",
  "sha2",
  "spki",
  "sqlx",
@@ -1090,6 +1107,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]

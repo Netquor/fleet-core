@@ -140,3 +140,64 @@ fn device_statuses() {
     assert_eq!(status_of(&AppError::Unavailable("x".into())), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(status_of(&AppError::Internal("x".into())), StatusCode::INTERNAL_SERVER_ERROR);
 }
+
+#[tokio::test]
+async fn scep_answers_what_it_can_without_an_authority_and_refuses_the_rest_plainly() {
+    let r = router();
+    // No authority is loaded on this instance (and no database): the answer says the server is not ready, not 500.
+    for op in ["GetCACaps", "GetCACert"] {
+        let (status, _) = send(&r, Request::get(format!("/scep?operation={op}")).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{op}");
+    }
+    // What is not SCEP at all is a 400, whatever is loaded.
+    for uri in ["/scep", "/scep?operation=Nonsense", "/scep?operation=PKIOperation", "/scep?operation=PKIOperation&message=!!!"] {
+        let (status, _) = send(&r, Request::get(uri).body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+    }
+    let (status, _) = send(&r, Request::post("/scep?operation=PKIOperation").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "an empty POST");
+    // A POST over the size limit is refused before it is read.
+    let big = Request::post("/scep?operation=PKIOperation").header(header::CONTENT_LENGTH, "10000000").body(Body::from(vec![0u8; 1000])).unwrap();
+    assert_eq!(send(&r, big).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn enroll_is_open_to_devices_and_never_echoes_the_code() {
+    let r = router();
+    // The database is not there, so the use case cannot answer: 503, and the body does not contain the code.
+    let (status, body) = send(&r, Request::get("/enroll?code=SECRET-CODE-123").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!body.contains("SECRET-CODE-123"), "{body}");
+    // It does not take the API key, and it is GET only.
+    assert_eq!(send(&r, Request::post("/enroll").body(Body::empty()).unwrap()).await.0, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn the_identity_services_need_the_key() {
+    let r = router();
+    for path in [
+        "EnrollmentLinkService/Mint",
+        "EnrollmentLinkService/List",
+        "EnrollmentLinkService/Revoke",
+        "EnrollmentLinkService/Profile",
+        "AuthorityService/Get",
+        "AuthorityService/ListCertificates",
+        "AuthorityService/RevokeCertificates",
+    ] {
+        let req = Request::post(format!("/fleetcore.v1.{path}")).header(header::CONTENT_TYPE, "application/json").body(Body::from("{}")).unwrap();
+        let (status, body) = send(&r, req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
+    }
+}
+
+#[test]
+fn url_parameters_are_read_with_bounds() {
+    use crate::device::url_params;
+    assert!(url_params(None).is_empty() && url_params(Some("")).is_empty());
+    let p = url_params(Some("team=ops&batch=7&team=again&sp=a%20b"));
+    assert_eq!((p["team"].as_str(), p["batch"].as_str(), p["sp"].as_str()), ("ops", "7", "a b"), "the first value of a name wins");
+    assert!(url_params(Some(&format!("a={}", "x".repeat(300)))).is_empty(), "a value that is too long is left out");
+    let many: String = (0..50).map(|i| format!("k{i}=v")).collect::<Vec<_>>().join("&");
+    assert_eq!(url_params(Some(&many)).len(), 32);
+    assert!(url_params(Some(&"a=b&".repeat(2000))).is_empty(), "a query that is too long is ignored");
+}

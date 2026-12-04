@@ -36,7 +36,7 @@ pub fn test_ca() -> &'static (CaIdentity, CertificateAuthority) {
     CA.get_or_init(|| {
         let t = std::time::Instant::now();
         let id = fc_pki::generate_ca("Test CA", "Example", 10, OffsetDateTime::now_utc()).unwrap();
-        eprintln!("generate_ca (default {} bits): {:?}", fc_pki::DEFAULT_CA_KEY_BITS, t.elapsed());
+        eprintln!("generate_ca (default {} bits): {:?}", fc_pki::CA_KEY_BITS, t.elapsed());
         let ca = id.open().unwrap();
         (id, ca)
     })

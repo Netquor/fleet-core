@@ -56,6 +56,26 @@ fn ca_serials_differ_and_parameters_are_checked() {
 }
 
 #[test]
+fn the_authority_key_is_4096_bits_and_a_smaller_one_is_refused_when_loaded() {
+    use rsa::pkcs1::DecodeRsaPublicKey;
+    // The real path: generate_ca takes no size and makes a 4096-bit key.
+    let (id, _) = test_ca();
+    let cert = Certificate::from_der(&id.cert_der).unwrap();
+    let key = rsa::RsaPublicKey::from_pkcs1_der(cert.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes()).unwrap();
+    assert_eq!(rsa::traits::PublicKeyParts::n(&key).bits(), 4096);
+    assert_eq!(CA_KEY_BITS, 4096);
+    // A weaker authority, however it got into storage, is refused with a clear error, by from_der and by open.
+    let weak = generate_ca_with_bits("Weak", "O", 1, now(), 3072).unwrap();
+    for e in [CertificateAuthority::from_der(&weak.cert_der, &weak.key_pkcs8_der).unwrap_err(), weak.open().unwrap_err()] {
+        assert!(matches!(e, CaError::WeakKey { bits: 3072, required: 4096 }), "{e}");
+        assert_eq!(e.to_string(), "the CA key is 3072 bits; an authority needs at least 4096");
+    }
+    // The test-only constructor is how tests load a small one.
+    weak.open_with_min_bits(3072).unwrap();
+    assert!(matches!(weak.open_with_min_bits(4096), Err(CaError::WeakKey { .. })));
+}
+
+#[test]
 fn a_ca_loads_from_pkcs1_too_and_refuses_a_mismatched_key() {
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use rsa::pkcs8::DecodePrivateKey;

@@ -31,6 +31,14 @@ use tokio::task::JoinHandle;
 use x509_cert::attr::Attribute;
 use x509_cert::Certificate;
 
+// The SCEP client fc-pki's own tests use, written from the RFC and independent of fc-pki's builders: included here as
+// test code, so a device in these tests enrolls the way a real one does.
+#[path = "../../fc-pki/tests/common/mod.rs"]
+mod scep_client;
+use fc_pki::ContentCipher;
+use scep_client::{CsrOpts, Digest1, ReqOpts};
+use std::sync::OnceLock;
+
 const API_KEY: &str = "e2e-api-key-0123456789abcdef0123456789";
 const MASTER_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const DEVICE_KEY: &str = include_str!("fixtures/device_key.pem");
@@ -106,6 +114,12 @@ fn settings() -> Settings {
 /// Starts one instance on its own pool and port. `event_poll` is how often its open event streams re-read when
 /// no notification comes.
 async fn start_node(event_poll: Duration) -> Node {
+    start_node_with(event_poll, false).await
+}
+
+/// `real_authority`: the production authority (RSA 4096, a few seconds to make the first time). Otherwise the
+/// authority is made with a 2048-bit key (`SmallKeyFactory`, which exists only in test builds), so tests do not wait.
+async fn start_node_with(event_poll: Duration, real_authority: bool) -> Node {
     let pool = fleetcore::connect(&db()).await.unwrap();
     let pusher = Arc::new(FakePusher::default());
     let app_cfg = fc_app::Config {
@@ -117,6 +131,7 @@ async fn start_node(event_poll: Duration) -> Node {
         pusher: Some(pusher.clone()),
         app: Some(app_cfg),
         http: Some(Box::new(move |c| c.event_poll_interval = event_poll)),
+        authority: (!real_authority).then(|| Arc::new(fleetcore::authority::SmallKeyFactory { bits: 2048 }) as Arc<dyn fc_app::ports::AuthorityFactory>),
     };
     let running = fleetcore::assemble(pool, &settings(), opts).await.unwrap();
     // Until the listener is connected the instance would not cache certificates or hear about changes.
@@ -174,6 +189,8 @@ struct Api {
     system: SystemServiceClient<HttpClient>,
     settings: SettingsServiceClient<HttpClient>,
     exceptions: CertExceptionServiceClient<HttpClient>,
+    links: EnrollmentLinkServiceClient<HttpClient>,
+    authority: AuthorityServiceClient<HttpClient>,
 }
 
 impl Api {
@@ -191,6 +208,8 @@ impl Api {
         Self {
             settings: SettingsServiceClient::new(HttpClient::plaintext(), cfg()),
             exceptions: CertExceptionServiceClient::new(HttpClient::plaintext(), cfg()),
+            links: EnrollmentLinkServiceClient::new(HttpClient::plaintext(), cfg()),
+            authority: AuthorityServiceClient::new(HttpClient::plaintext(), cfg()),
             commands: CommandServiceClient::new(HttpClient::plaintext(), cfg()),
             enrollments: EnrollmentServiceClient::new(HttpClient::plaintext(), cfg()),
             push_certs: PushCertServiceClient::new(HttpClient::plaintext(), cfg()),
@@ -365,27 +384,41 @@ struct Prepared {
     sig: String,
     body: Vec<u8>,
     checkin: bool,
+    /// The query of the URL the profile gave the device (an enrollment link's parameters), without the `?`.
+    query: String,
 }
 
 struct Sim {
     udid: String,
     key: Arc<KeyPair>,
     cert: Certificate,
+    query: String,
 }
 
 impl Sim {
     fn new(key: Arc<KeyPair>, udid: &str, cn: &str) -> Self {
         let der = self_signed(&key, |p| p.distinguished_name.push(DnType::CommonName, cn)).der().to_vec();
-        Self { udid: udid.to_owned(), key, cert: Certificate::from_der(&der).unwrap() }
+        Self { udid: udid.to_owned(), key, cert: Certificate::from_der(&der).unwrap(), query: String::new() }
+    }
+
+    /// A device whose identity is the certificate the authority issued for `key`, the way a real device has it.
+    fn issued(key: &rsa::RsaPrivateKey, udid: &str, cert_der: &[u8], query: &str) -> Self {
+        use rsa::pkcs8::EncodePrivateKey;
+        let pem = key.to_pkcs8_pem(Default::default()).unwrap();
+        Self::with_cert(rsa_key(&pem), udid, cert_der, query)
+    }
+
+    fn with_cert(key: Arc<KeyPair>, udid: &str, cert_der: &[u8], query: &str) -> Self {
+        Self { udid: udid.to_owned(), key, cert: Certificate::from_der(cert_der).unwrap(), query: query.to_owned() }
     }
 
     /// The same certificate, speaking for another device.
     fn as_device(&self, udid: &str) -> Self {
-        Self { udid: udid.to_owned(), key: self.key.clone(), cert: self.cert.clone() }
+        Self { udid: udid.to_owned(), key: self.key.clone(), cert: self.cert.clone(), query: self.query.clone() }
     }
 
     fn sign(&self, body: Vec<u8>, checkin: bool) -> Prepared {
-        Prepared { sig: mdm_signature(&self.key, &self.cert, &body), body, checkin }
+        Prepared { sig: mdm_signature(&self.key, &self.cert, &body), body, checkin, query: self.query.clone() }
     }
 
     fn authenticate(&self) -> Prepared {
@@ -469,11 +502,19 @@ fn http_client() -> reqwest::Client {
     reqwest::Client::builder().no_proxy().build().unwrap()
 }
 
+fn url_of(base: &str, path: &str, query: &str) -> String {
+    if query.is_empty() {
+        format!("{base}/{path}")
+    } else {
+        format!("{base}/{path}?{query}")
+    }
+}
+
 /// Sends a prepared request to `base` (PUT /mdm, as devices do) and returns the status and body.
 async fn send(http: &reqwest::Client, base: &str, p: &Prepared) -> (u16, Vec<u8>) {
     let content_type = if p.checkin { "application/x-apple-aspen-mdm-checkin" } else { "application/x-apple-aspen-mdm" };
     let r = http
-        .put(format!("{base}/mdm"))
+        .put(url_of(base, "mdm", &p.query))
         .header("Content-Type", content_type)
         .header("Mdm-Signature", &p.sig)
         .body(p.body.clone())
@@ -485,7 +526,7 @@ async fn send(http: &reqwest::Client, base: &str, p: &Prepared) -> (u16, Vec<u8>
 
 /// Sends a request the way a proxy that ended TLS would pass it: no signature, the certificate in `header`.
 async fn send_with_header(http: &reqwest::Client, base: &str, p: &Prepared, header: &str, value: &str) -> u16 {
-    http.put(format!("{base}/mdm"))
+    http.put(url_of(base, "mdm", &p.query))
         .header("Content-Type", if p.checkin { "application/x-apple-aspen-mdm-checkin" } else { "application/x-apple-aspen-mdm" })
         .header(header, value)
         .body(p.body.clone())
@@ -499,6 +540,202 @@ async fn send_with_header(http: &reqwest::Client, base: &str, p: &Prepared, head
 async fn ok_empty(http: &reqwest::Client, base: &str, p: &Prepared, what: &str) {
     let (status, body) = send(http, base, p).await;
     assert_eq!((status, body.len()), (200, 0), "{what}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Enrolling the real way: a code minted through the management API, the profile fetched from /enroll, a SCEP exchange
+// with a key the device generated, and the issued certificate as the device's identity.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A few 2048-bit device keys, generated once per test binary (a real device generates its own).
+fn device_key(i: usize) -> &'static rsa::RsaPrivateKey {
+    static KEYS: OnceLock<Vec<rsa::RsaPrivateKey>> = OnceLock::new();
+    &KEYS.get_or_init(|| (0..8).map(|_| rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 2048).unwrap()).collect())[i % 8]
+}
+
+/// What a test needs to enroll devices: it mints on node B, fetches the profile and speaks SCEP to node A.
+struct Ctx {
+    http: reqwest::Client,
+    a: String,
+    api_b: Api,
+    ca_der: Vec<u8>,
+}
+
+fn pem_to_der(pem: &str) -> Vec<u8> {
+    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    STANDARD.decode(body).unwrap()
+}
+
+impl Ctx {
+    async fn new(a: &Node, b: &Node) -> Ctx {
+        let api_a = Api::as_actor(&a.base, "e2e");
+        // Enrollment refuses until the server knows the address devices use; the profile carries it, and a device
+        // here reaches the nodes by their own addresses regardless.
+        api_a.settings.update(UpdateSettingsRequest { changes: vec![change("server.public_url", "\"https://mdm.e2e.example\"")], ..Default::default() }).await.unwrap();
+        let ca_der = pem_to_der(&api_a.authority.get(GetAuthorityRequest::default()).await.unwrap().into_owned().cert_pem);
+        Ctx { http: http_client(), a: a.base.clone(), api_b: Api::as_actor(&b.base, "e2e-mint"), ca_der }
+    }
+}
+
+struct Minted {
+    id: String,
+    code: String,
+}
+
+async fn mint(api: &Api, params_json: &str, max_uses: u32, expires_in_seconds: u32) -> Minted {
+    let m = api
+        .links
+        .mint(MintEnrollmentLinkRequest { params_json: params_json.to_owned(), max_uses, expires_in_seconds, ..Default::default() })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(m.link.state, EnrollmentLinkState::ENROLLMENT_LINK_STATE_ACTIVE);
+    Minted { id: m.link.id.clone(), code: m.code }
+}
+
+/// `GET /enroll?code=...`: the status and body.
+async fn get_profile(http: &reqwest::Client, base: &str, code: Option<&str>) -> (u16, Vec<u8>) {
+    let url = match code {
+        Some(c) => format!("{base}/enroll?code={c}"),
+        None => format!("{base}/enroll"),
+    };
+    let r = http.get(url).send().await.unwrap();
+    let status = r.status().as_u16();
+    if status == 200 {
+        assert_eq!(r.headers()["content-type"], "application/x-apple-aspen-config");
+    }
+    (status, r.bytes().await.unwrap().to_vec())
+}
+
+struct ParsedProfile {
+    challenge: String,
+    scep_url: String,
+    server_url: String,
+    check_in_url: String,
+    topic: String,
+    ca_fingerprint: Vec<u8>,
+    identifier: String,
+}
+
+/// Checks the profile is signed by the authority (when `signed`) and reads what a device reads from it.
+fn parse_profile(bytes: &[u8], ca_der: &[u8], signed: bool) -> ParsedProfile {
+    let plain = if signed {
+        let v = fc_pki::cms_verify(bytes, None).expect("the profile is a CMS signature that verifies");
+        assert_eq!(v.signer_cert_der, ca_der, "the profile is signed by the authority");
+        v.content.expect("the profile is attached to its signature")
+    } else {
+        bytes.to_vec()
+    };
+    let root = plist::Value::from_reader_xml(plain.as_slice()).expect("the profile is an XML property list");
+    let root = root.as_dictionary().unwrap();
+    assert_eq!(root.get("PayloadType").and_then(|v| v.as_string()), Some("Configuration"));
+    let payloads = root.get("PayloadContent").unwrap().as_array().unwrap();
+    let of_type = |t: &str| payloads.iter().filter_map(|p| p.as_dictionary()).find(|d| d.get("PayloadType").and_then(|v| v.as_string()) == Some(t)).unwrap_or_else(|| panic!("no {t} payload"));
+    let scep = of_type("com.apple.security.scep");
+    let content = scep.get("PayloadContent").unwrap().as_dictionary().unwrap();
+    let mdm = of_type("com.apple.mdm");
+    assert_eq!(mdm.get("IdentityCertificateUUID"), scep.get("PayloadUUID"), "the MDM payload names the SCEP identity");
+    let text = |d: &plist::Dictionary, k: &str| d.get(k).and_then(|v| v.as_string()).unwrap_or_else(|| panic!("no {k}")).to_owned();
+    ParsedProfile {
+        challenge: text(content, "Challenge"),
+        scep_url: text(content, "URL"),
+        server_url: text(mdm, "ServerURL"),
+        check_in_url: text(mdm, "CheckInURL"),
+        topic: text(mdm, "Topic"),
+        ca_fingerprint: content.get("CAFingerprint").and_then(|v| v.as_data()).expect("a CA fingerprint").to_vec(),
+        identifier: text(root, "PayloadIdentifier"),
+    }
+}
+
+/// What the SCEP server answered.
+#[derive(Debug)]
+struct ScepAnswer {
+    status: String,
+    fail_info: Option<String>,
+    /// The issued certificate, for a success.
+    cert: Option<Vec<u8>>,
+}
+
+impl ScepAnswer {
+    /// The issued certificate; the test fails, saying why, when the authority refused.
+    fn granted(self) -> Vec<u8> {
+        match self.cert {
+            Some(c) => c,
+            None => panic!("the authority refused: status {}, failInfo {:?}", self.status, self.fail_info),
+        }
+    }
+}
+
+/// What a device puts in a SCEP message: a CSR for `csr_key`, signed by `signer` (a throwaway self-signed certificate
+/// for an enrollment, the certificate being renewed for a renewal).
+struct ScepReq<'a> {
+    signer_cert: &'a [u8],
+    signer_key: &'a rsa::RsaPrivateKey,
+    csr_key: &'a rsa::RsaPrivateKey,
+    cn: &'a str,
+    challenge: Option<&'a str>,
+    /// "19" (PKCSReq) or "17" (RenewalReq).
+    message_type: &'a str,
+}
+
+fn scep_message(ca_der: &[u8], r: &ScepReq) -> scep_client::Sent {
+    let csr = scep_client::build_csr(r.csr_key, &CsrOpts { cn: r.cn, challenge: r.challenge, with_extensions: false });
+    scep_client::pkcs_req(&ReqOpts {
+        ca_cert_der: ca_der,
+        signer_cert_der: r.signer_cert,
+        signer_key: r.signer_key,
+        csr_der: &csr,
+        message_type: r.message_type,
+        cipher: ContentCipher::Aes256,
+        digest: Digest1::Sha256,
+        transaction_id: &uuid::Uuid::new_v4().simple().to_string(),
+    })
+}
+
+fn scep_answer(reply: &[u8], ca_der: &[u8], sent: &scep_client::Sent, r: &ScepReq) -> ScepAnswer {
+    let rep = scep_client::parse_certrep(reply, ca_der);
+    assert_eq!(rep.recipient_nonce, sent.sender_nonce, "the reply answers this request");
+    let cert = (rep.status == "0").then(|| scep_client::extract_certificate(&rep, r.signer_cert, r.signer_key));
+    ScepAnswer { status: rep.status, fail_info: rep.fail_info, cert }
+}
+
+/// One SCEP exchange: POST to `{base}/scep`. A refusal is an HTTP 200 with a failure CertRep, so the status is
+/// asserted here.
+async fn scep_exchange(http: &reqwest::Client, base: &str, ca_der: &[u8], r: &ScepReq<'_>) -> ScepAnswer {
+    let sent = scep_message(ca_der, r);
+    let resp = http.post(format!("{base}/scep?operation=PKIOperation")).header("Content-Type", "application/x-pki-message").body(sent.message.clone()).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "SCEP answers a refusal as a failure CertRep, not as an HTTP error");
+    assert_eq!(resp.headers()["content-type"], "application/x-pki-message");
+    let reply = resp.bytes().await.unwrap();
+    scep_answer(&reply, ca_der, &sent, r)
+}
+
+/// Enrolls a device with `challenge`: a first SCEP exchange with a throwaway self-signed certificate.
+async fn scep_enroll(ctx: &Ctx, base: &str, key: &rsa::RsaPrivateKey, cn: &str, challenge: &str) -> ScepAnswer {
+    let throwaway = scep_client::self_signed(key, cn);
+    scep_exchange(&ctx.http, base, &ctx.ca_der, &ScepReq { signer_cert: &throwaway, signer_key: key, csr_key: key, cn, challenge: Some(challenge), message_type: "19" }).await
+}
+
+/// Renews with the certificate being renewed: no challenge.
+async fn scep_renew(ctx: &Ctx, base: &str, key: &rsa::RsaPrivateKey, cn: &str, cert: &[u8]) -> ScepAnswer {
+    scep_exchange(&ctx.http, base, &ctx.ca_der, &ScepReq { signer_cert: cert, signer_key: key, csr_key: key, cn, challenge: None, message_type: "17" }).await
+}
+
+/// A device with the certificate the authority issued it: code minted on B (with `params_json`), profile from A,
+/// SCEP with A. Not yet authenticated.
+async fn new_device_with(ctx: &Ctx, udid: &str, params_json: &str, key_index: usize) -> Sim {
+    let m = mint(&ctx.api_b, params_json, 1, 0).await;
+    let (status, bytes) = get_profile(&ctx.http, &ctx.a, Some(&m.code)).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let profile = parse_profile(&bytes, &ctx.ca_der, true);
+    let key = device_key(key_index);
+    let answer = scep_enroll(ctx, &ctx.a, key, udid, &profile.challenge).await;
+    let cert = answer.granted();
+    Sim::issued(key, udid, &cert, profile.server_url.split_once('?').map_or("", |(_, q)| q))
+}
+
+async fn new_device(ctx: &Ctx, udid: &str) -> Sim {
+    new_device_with(ctx, udid, "", 0).await
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -519,7 +756,11 @@ async fn two_instances_one_database_one_device() {
 
     let run = uuid::Uuid::new_v4().simple().to_string();
     let udid = format!("E2E-{run}");
-    let device = Sim::new(rsa_key(DEVICE_KEY), &udid, &format!("device {run}"));
+    // The device enrolls the real way: a code minted through B, the profile from A, SCEP with A, and the issued
+    // certificate as its identity. `auth.require_own_certificates` is at its default (true) throughout.
+    let ctx = Ctx::new(&a, &b).await;
+    let device = new_device_with(&ctx, &udid, r#"{"team":"ops","batch":7}"#, 0).await;
+    assert_eq!(device.query, "batch=7&team=ops", "the parameters given at mint ride in the profile's URLs");
     let shard = fc_domain::event::shard_of(&EnrollmentId(udid.clone()));
 
     // 8. Health first: both instances are up and ready.
@@ -593,19 +834,22 @@ async fn two_instances_one_database_one_device() {
 
     // 5. The event stream on B, from the start of the shard.
     let (mut rx, task_b) = open_stream(&b.base, u32::from(shard), None, &[]);
-    let first_events = gather(&mut rx, &udid, 4, Duration::from_secs(10)).await;
+    let first_events = gather(&mut rx, &udid, 5, Duration::from_secs(10)).await;
     let kinds: Vec<_> = first_events.iter().map(|e| e.kind.as_str()).collect();
-    assert_eq!(kinds, ["authenticate", "token_update", "idle", "command_result"]);
-    assert_eq!(first_events[1].payload["first"], true);
-    assert_eq!(first_events[3].payload["command_uuid"], command_uuid.as_str());
-    assert_eq!(first_events[3].payload["status"], "Acknowledged");
-    let stored_cursor = first_events[3].cursor;
+    assert_eq!(kinds, ["certificate_issued", "authenticate", "token_update", "idle", "command_result"]);
+    assert_eq!(first_events[2].payload["first"], true);
+    assert_eq!(first_events[2].payload["url_params"], serde_json::json!({"team": "ops", "batch": "7"}), "the parameters given at mint come back on the first token_update");
+    assert_eq!(first_events[0].payload["params"]["team"], "ops", "and on the event that says the certificate was issued");
+    assert_eq!(first_events[1].payload["link_id"], first_events[0].payload["link_id"], "the authenticate names the code the certificate came from");
+    assert_eq!(first_events[4].payload["command_uuid"], command_uuid.as_str());
+    assert_eq!(first_events[4].payload["status"], "Acknowledged");
+    let stored_cursor = first_events[4].cursor;
 
     // While the stream stays open, a new event produced through A reaches it. B re-reads only when notified.
     let at = Instant::now();
     let p = device.token_update(&[0xCD; 32]);
     let r = http
-        .put(format!("{}/checkin", a.base))
+        .put(url_of(&a.base, "checkin", &p.query))
         .header("Content-Type", "application/x-apple-aspen-mdm-checkin")
         .header("Mdm-Signature", &p.sig)
         .body(p.body)
@@ -731,6 +975,21 @@ async fn fresh_state(pool: &PgPool) {
     for sql in ["DELETE FROM settings", "DELETE FROM cert_exceptions", "DELETE FROM push_queue", "DELETE FROM push_certs"] {
         sqlx::query(sql).execute(pool).await.unwrap();
     }
+    store_push_cert(pool).await;
+}
+
+/// The push certificate an enrollment profile needs for its topic, stored the way the management API stores it.
+async fn store_push_cert(pool: &PgPool) {
+    use fc_app::ports::Sealer;
+    let master: [u8; 32] = STANDARD.decode(MASTER_KEY).unwrap().try_into().unwrap();
+    let sealed = fleetcore::sealer::AesGcmSealer::new(&master).seal(PUSH_KEY.as_bytes());
+    let key = rsa_key(PUSH_KEY);
+    let cert = self_signed(&key, |p| {
+        p.distinguished_name.push(DnType::CustomDnType(vec![0, 9, 2342, 19_200_300, 100, 1, 1]), TOPIC);
+        p.distinguished_name.push(DnType::CommonName, "APSP:e2e");
+    });
+    let row = fc_store::push_certs::PushCert { topic: TOPIC.to_owned(), cert_pem: cert.pem(), key_sealed: sealed, not_after: time::OffsetDateTime::now_utc() + time::Duration::days(300) };
+    fc_store::push_certs::put(&mut pool.acquire().await.unwrap(), &row).await.unwrap();
 }
 
 /// Polls `f` until it is true; fails after `within`. Returns how long it took.
@@ -828,9 +1087,10 @@ async fn a_revoked_device_is_refused_by_the_other_instance_within_moments() {
     let http = http_client();
     let api_a = Api::as_actor(&a.base, "e2e");
     let run = uuid::Uuid::new_v4().simple().to_string();
+    let ctx = Ctx::new(&a, &b).await;
 
     // Forget through A.
-    let forgotten = Sim::new(rsa_key(DEVICE_KEY), &format!("REVOKE-{run}-forget"), &format!("revoke forget {run}"));
+    let forgotten = new_device(&ctx, &format!("REVOKE-{run}-forget")).await;
     enroll(&http, &a.base, &forgotten).await;
     // Both instances accept the device, so B has the certificate in its cache.
     for n in [&a, &b] {
@@ -842,7 +1102,7 @@ async fn a_revoked_device_is_refused_by_the_other_instance_within_moments() {
     assert_eq!(send(&http, &a.base, &forgotten.idle()).await.0, 400, "the instance that forgot it refuses it at once");
 
     // A check-out sent to A.
-    let left = Sim::new(rsa_key(DEVICE_KEY), &format!("REVOKE-{run}-checkout"), &format!("revoke checkout {run}"));
+    let left = new_device_with(&ctx, &format!("REVOKE-{run}-checkout"), "", 1).await;
     enroll(&http, &a.base, &left).await;
     for n in [&a, &b] {
         assert_eq!(send(&http, &n.base, &left.idle()).await.0, 200);
@@ -923,7 +1183,8 @@ async fn settings_are_shared_validated_and_live() {
     eventually(Duration::from_secs(2), "B accepting a large body again", || async { status(big.clone()).await == 400 }).await;
 
     // Live: the certificate can come from a header, under the name the setting gives.
-    let device = Sim::new(rsa_key(DEVICE_KEY), &format!("HDR-{}", uuid::Uuid::new_v4().simple()), "behind a proxy");
+    let ctx = Ctx::new(&a, &b).await;
+    let device = new_device(&ctx, &format!("HDR-{}", uuid::Uuid::new_v4().simple())).await;
     enroll(&http, &a.base, &device).await;
     let idle = device.idle();
     let by_header = |name: &'static str| {
@@ -953,10 +1214,13 @@ async fn certificate_exceptions_are_reviewed_and_the_policy_is_a_setting() {
     let api_a = Api::as_actor(&a.base, "alice");
     let api_b = Api::as_actor(&b.base, "carol");
     let run = uuid::Uuid::new_v4().simple().to_string();
-    let cn = format!("shared identity {run}");
+    let ctx = Ctx::new(&a, &b).await;
+    let cn = format!("EXC-{run}-first");
 
     // One device enrolls. A second device that authenticates with the first one's certificate is refused with 400.
-    let first = Sim::new(rsa_key(DEVICE_KEY), &format!("EXC-{run}-first"), &cn);
+    // (The certificate is one the authority issued, so `auth.require_own_certificates` lets it through to the
+    // duplicate rule, which is what is under test here.)
+    let first = new_device(&ctx, &cn).await;
     enroll(&http, &a.base, &first).await;
     let second = first.as_device(&format!("EXC-{run}-second"));
     for _ in 0..3 {
@@ -1052,6 +1316,19 @@ async fn certificate_exceptions_are_reviewed_and_the_policy_is_a_setting() {
     assert!(exceptions_of(&api_a, &refused.udid).await.is_empty(), "`refuse` records nothing");
     api_a.settings.reset(ResetSettingsRequest { keys: vec!["auth.duplicate_certificates".into()], ..Default::default() }).await.unwrap();
 
+    // The review flow also covers devices whose identity did not come from this authority, once
+    // `auth.require_own_certificates` is false: a hand-made (self-signed) certificate is what these cases need, and
+    // it is refused outright while the setting is on.
+    let hand_made = Sim::new(rsa_key(OTHER_KEY), &format!("EXC-{run}-hand"), "hand made");
+    assert_eq!(send(&http, &a.base, &hand_made.authenticate()).await.0, 400, "a self-signed certificate is refused while the default holds");
+    assert!(exceptions_of(&api_a, &hand_made.udid).await.is_empty(), "and nothing is kept for review");
+    update(&api_a, vec![change("auth.require_own_certificates", "false")]).await;
+    eventually(Duration::from_secs(2), "B accepting a self-signed Authenticate with the rule off", || async { send(&http, &b.base, &hand_made.authenticate()).await.0 == 200 }).await;
+    let shared = hand_made.as_device(&format!("EXC-{run}-hand-twin"));
+    assert_eq!(send(&http, &a.base, &shared.authenticate()).await.0, 400, "the duplicate rule still applies to it");
+    assert_eq!(exceptions_of(&api_a, &shared.udid).await.len(), 1, "and keeps the request for review");
+    api_a.settings.reset(ResetSettingsRequest { keys: vec!["auth.require_own_certificates".into()], ..Default::default() }).await.unwrap();
+
     a.stop().await;
     b.stop().await;
 }
@@ -1066,7 +1343,8 @@ async fn with_push_turned_off_wake_ups_wait_and_go_out_when_it_is_turned_on() {
     let http = http_client();
     let api_a = Api::as_actor(&a.base, "alice");
     let api_b = Api::as_actor(&b.base, "bob");
-    let device = Sim::new(rsa_key(DEVICE_KEY), &format!("PUSH-{}", uuid::Uuid::new_v4().simple()), "push switch");
+    let ctx = Ctx::new(&a, &b).await;
+    let device = new_device(&ctx, &format!("PUSH-{}", uuid::Uuid::new_v4().simple())).await;
     enroll(&http, &a.base, &device).await;
     let wakes = || a.pusher.count(&device.udid) + b.pusher.count(&device.udid);
     let queued = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM push_queue WHERE enrollment_id = $1").bind(&device.udid).fetch_one(&pool);
@@ -1099,6 +1377,8 @@ async fn the_binary_shuts_down_gracefully_on_sigterm() {
     let _serial = SERIAL.lock().await;
     let pool = migrated_pool().await;
     fresh_state(&pool).await;
+    // No authority yet: the binary makes the real one, RSA 4096, before it serves anything.
+    sqlx::query("DELETE FROM authority").execute(&pool).await.unwrap();
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
@@ -1115,16 +1395,58 @@ async fn the_binary_shuts_down_gracefully_on_sigterm() {
         .spawn()
         .expect("the fleetcore binary starts");
     let http = http_client();
+    let started = Instant::now();
 
-    eventually(Duration::from_secs(30), "the binary becoming ready", || {
+    // It is not ready while the authority is being generated: /readyz never answers 200 before the authority exists.
+    eventually(Duration::from_secs(180), "the binary becoming ready", || {
         let exited = child.try_wait().ok().flatten();
-        let (http, url) = (http.clone(), format!("{base}/readyz"));
+        let (http, url, pool) = (http.clone(), format!("{base}/readyz"), pool.clone());
         async move {
             if let Some(status) = exited {
                 panic!("the binary exited early: {status}");
             }
-            matches!(http.get(url).send().await, Ok(r) if r.status().as_u16() == 200)
+            match http.get(url).send().await {
+                Ok(r) if r.status().as_u16() == 200 => {
+                    let exists: i64 = sqlx::query_scalar("SELECT count(*) FROM authority").fetch_one(&pool).await.unwrap();
+                    assert_eq!(exists, 1, "ready only once the authority exists");
+                    true
+                }
+                _ => false,
+            }
         }
+    })
+    .await;
+    println!("the binary was ready, with a new RSA 4096 authority, {:?} after it started", started.elapsed());
+
+    // The authority really is 4096 bits, whatever the settings say: there is no setting for it.
+    let authority = http
+        .post(format!("{base}/fleetcore.v1.AuthorityService/Get"))
+        .bearer_auth(API_KEY)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let authority: serde_json::Value = serde_json::from_slice(&authority).unwrap();
+    assert_eq!(rsa_bits_of(&pem_to_der(authority["certPem"].as_str().unwrap())), 4096);
+    let settings_list = http.post(format!("{base}/fleetcore.v1.SettingsService/List")).bearer_auth(API_KEY).header("Content-Type", "application/json").body(r#"{"prefix":"ca."}"#).send().await.unwrap().text().await.unwrap();
+    assert!(!settings_list.contains("key_bits"), "{settings_list}");
+    // A device with a self-signed certificate needs the own-certificate rule off (it is on by default).
+    let off = http
+        .post(format!("{base}/fleetcore.v1.SettingsService/Update"))
+        .bearer_auth(API_KEY)
+        .header("Content-Type", "application/json")
+        .body(r#"{"changes":[{"key":"auth.require_own_certificates","valueJson":"false"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(off.status().as_u16(), 200);
+    eventually(Duration::from_secs(5), "the rule being off on the binary", || {
+        let (http, url) = (http.clone(), format!("{base}/fleetcore.v1.SettingsService/List"));
+        async move { http.post(url).bearer_auth(API_KEY).header("Content-Type", "application/json").body(r#"{"prefix":"auth.require"}"#).send().await.unwrap().text().await.unwrap().contains("\"valueJson\":\"false\"") }
     })
     .await;
 
@@ -1169,6 +1491,437 @@ async fn the_binary_shuts_down_gracefully_on_sigterm() {
     .expect("the event stream ends");
     assert!(matches!(ended, Some(Msg::Ended | Msg::Failed(_)) | None), "{ended:?}");
     task.abort();
+    // Leave no 4096-bit authority behind: the other tests make a small one for speed.
+    sqlx::query("DELETE FROM authority").execute(&pool).await.unwrap();
+}
+
+fn rsa_bits_of(cert_der: &[u8]) -> usize {
+    use rsa::pkcs1::DecodeRsaPublicKey;
+    use rsa::traits::PublicKeyParts;
+    let cert = Certificate::from_der(cert_der).unwrap();
+    rsa::RsaPublicKey::from_pkcs1_der(cert.tbs_certificate.subject_public_key_info.subject_public_key.raw_bytes()).unwrap().n().bits()
+}
+
+/// A weaker authority than 4096 bits cannot be slipped in through the database: the server refuses to start with it,
+/// and says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_authority_under_4096_bits_is_refused() {
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    sqlx::query("DELETE FROM authority").execute(&pool).await.unwrap();
+    let weak = fc_pki::generate_ca_with_bits("Weak CA", "Example", 1, time::OffsetDateTime::now_utc(), 3072).unwrap();
+    use fc_app::ports::Sealer;
+    let master: [u8; 32] = STANDARD.decode(MASTER_KEY).unwrap().try_into().unwrap();
+    let sealed = fleetcore::sealer::AesGcmSealer::new(&master).seal(&weak.key_pkcs8_der);
+    assert!(fc_store::authority::create(&mut pool.acquire().await.unwrap(), &weak.cert_der, &sealed, "test").await.unwrap());
+
+    // The production authority code (no small-key factory injected).
+    let app_pool = fleetcore::connect(&db()).await.unwrap();
+    let outcome = fleetcore::assemble(app_pool.clone(), &settings(), Options { pusher: Some(Arc::new(FakePusher::default())), ..Default::default() }).await;
+    let Err(e) = outcome else { panic!("an instance started with a 3072-bit authority") };
+    let text = format!("{e:#}");
+    assert!(text.contains("3072 bits") && text.contains("at least 4096"), "{text}");
+    app_pool.close().await;
+    sqlx::query("DELETE FROM authority").execute(&pool).await.unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Enrollment: codes, profiles, SCEP, the authority and its certificates
+// ---------------------------------------------------------------------------------------------------------------
+
+async fn authority_of(api: &Api) -> Authority {
+    api.authority.get(GetAuthorityRequest::default()).await.unwrap().into_owned()
+}
+
+async fn two_nodes() -> (Node, Node) {
+    (start_node(Duration::from_secs(30)).await, start_node(Duration::from_secs(30)).await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_self_signed_certificate_cannot_authenticate_with_the_default_setting() {
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    let (a, b) = two_nodes().await;
+    let http = http_client();
+    let api_a = Api::as_actor(&a.base, "e2e");
+    assert_eq!(setting(&api_a, "auth.require_own_certificates").await.value_json, "true", "the default");
+    let udid = format!("SELF-{}", uuid::Uuid::new_v4().simple());
+    let hand_made = Sim::new(rsa_key(OTHER_KEY), &udid, "hand made");
+    for n in [&a, &b] {
+        assert_eq!(send(&http, &n.base, &hand_made.authenticate()).await.0, 400);
+    }
+    assert_eq!(count_events(&pool, &udid).await, 0, "nothing is recorded");
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM enrollments WHERE id = $1").bind(&udid).fetch_one(&pool).await.unwrap(), 0);
+    assert!(exceptions_of(&api_a, &udid).await.is_empty(), "not even a certificate exception is kept for it");
+    // A certificate that looks like ours (same subject as a real one) but was made by someone else is refused too.
+    let ctx = Ctx::new(&a, &b).await;
+    let real = new_device(&ctx, &format!("{udid}-real")).await;
+    let imposter = Sim::new(rsa_key(DEVICE_KEY), &format!("{udid}-imposter"), &format!("{udid}-real"));
+    assert_eq!(send(&http, &b.base, &imposter.authenticate()).await.0, 400);
+    // The real one works on both.
+    ok_empty(&http, &b.base, &real.authenticate(), "Authenticate with the issued certificate").await;
+    ok_empty(&http, &a.base, &real.token_update(&[3; 32]), "TokenUpdate on the other instance").await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codes_are_spent_expire_and_are_revoked_and_challenges_work_once() {
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    let (a, b) = two_nodes().await;
+    let ctx = Ctx::new(&a, &b).await;
+    let http = &ctx.http;
+    let udid = format!("CODE-{}", uuid::Uuid::new_v4().simple());
+
+    // One use, then 404 on either instance; unknown codes and no code get the same answer, with no detail.
+    let one = mint(&ctx.api_b, "", 1, 0).await;
+    let (status, bytes) = get_profile(http, &a.base, Some(&one.code)).await;
+    assert_eq!(status, 200);
+    let profile = parse_profile(&bytes, &ctx.ca_der, true);
+    assert_eq!(profile.scep_url, "https://mdm.e2e.example/scep");
+    assert_eq!(profile.server_url, "https://mdm.e2e.example/mdm");
+    assert_eq!(profile.check_in_url, "https://mdm.e2e.example/checkin");
+    assert_eq!(profile.topic, TOPIC);
+    assert_eq!(profile.identifier, "example.e2e.mdm.enroll", "derived from the public host");
+    assert_eq!(profile.ca_fingerprint.len(), 20);
+    let ca_fp = {
+        use sha1::Digest;
+        sha1::Sha1::digest(&ctx.ca_der).to_vec()
+    };
+    assert_eq!(profile.ca_fingerprint, ca_fp, "the profile pins the authority");
+    for base in [&a.base, &b.base] {
+        let (status, body) = get_profile(http, base, Some(&one.code)).await;
+        assert_eq!((status, body.len()), (404, 0), "used up");
+    }
+    let unknown = get_profile(http, &b.base, Some("not-a-code")).await;
+    let none = get_profile(http, &b.base, None).await;
+    assert_eq!((unknown.0, unknown.1.len(), none.0, none.1.len()), (404, 0, 404, 0));
+
+    // Expiry.
+    let short = mint(&ctx.api_b, "", 5, 1).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(get_profile(http, &a.base, Some(&short.code)).await.0, 404, "expired");
+    // Revocation, seen by the other instance.
+    let revoked = mint(&ctx.api_b, "", 5, 0).await;
+    assert!(ctx.api_b.links.revoke(RevokeEnrollmentLinkRequest { id: revoked.id.clone(), ..Default::default() }).await.unwrap().into_owned().revoked);
+    assert!(!ctx.api_b.links.revoke(RevokeEnrollmentLinkRequest { id: revoked.id.clone(), ..Default::default() }).await.unwrap().into_owned().revoked, "repeatable");
+    assert_eq!(get_profile(http, &a.base, Some(&revoked.code)).await.0, 404, "revoked");
+    assert_eq!(code(ctx.api_b.links.revoke(RevokeEnrollmentLinkRequest { id: "no-such-link".into(), ..Default::default() }).await), ErrorCode::NotFound);
+    // The list shows the states.
+    let listed = ctx.api_b.links.list(ListEnrollmentLinksRequest { limit: 1000, ..Default::default() }).await.unwrap().into_owned().links;
+    let state_of = |id: &str| listed.iter().find(|l| l.id == id).and_then(|l| l.state.as_known());
+    assert_eq!(state_of(&one.id), Some(EnrollmentLinkState::ENROLLMENT_LINK_STATE_USED_UP));
+    assert_eq!(state_of(&short.id), Some(EnrollmentLinkState::ENROLLMENT_LINK_STATE_EXPIRED));
+    assert_eq!(state_of(&revoked.id), Some(EnrollmentLinkState::ENROLLMENT_LINK_STATE_REVOKED));
+
+    // A challenge works once. The second use is a failure CertRep (badRequest), over HTTP 200.
+    let key = device_key(2);
+    let first = scep_enroll(&ctx, &a.base, key, &udid, &profile.challenge).await;
+    assert!(first.cert.is_some(), "{first:?}");
+    let again = scep_enroll(&ctx, &b.base, key, &udid, &profile.challenge).await;
+    assert_eq!((again.status.as_str(), again.fail_info.as_deref()), ("2", Some("2")), "{again:?}");
+    assert!(again.cert.is_none());
+    let wrong = scep_enroll(&ctx, &a.base, key, &udid, "not-the-challenge").await;
+    assert_eq!((wrong.status.as_str(), wrong.fail_info.as_deref()), ("2", Some("2")));
+    // A challenge of a revoked code is gone with it.
+    let m = mint(&ctx.api_b, "", 3, 0).await;
+    let p = parse_profile(&get_profile(http, &a.base, Some(&m.code)).await.1, &ctx.ca_der, true);
+    ctx.api_b.links.revoke(RevokeEnrollmentLinkRequest { id: m.id.clone(), ..Default::default() }).await.unwrap();
+    assert_eq!(scep_enroll(&ctx, &b.base, key, &udid, &p.challenge).await.status, "2");
+
+    // Two devices racing for one challenge, one on each instance: one wins.
+    let m = mint(&ctx.api_b, "", 1, 0).await;
+    let p = parse_profile(&get_profile(http, &a.base, Some(&m.code)).await.1, &ctx.ca_der, true);
+    let (ra, rb) = tokio::join!(
+        scep_enroll(&ctx, &a.base, device_key(3), "RACE-A", &p.challenge),
+        scep_enroll(&ctx, &b.base, device_key(4), "RACE-B", &p.challenge)
+    );
+    assert_eq!([ra.cert.is_some(), rb.cert.is_some()].iter().filter(|w| **w).count(), 1, "{ra:?} {rb:?}");
+
+    // Two requests for the last use of a code, one on each instance: one profile.
+    let m = mint(&ctx.api_b, "", 1, 0).await;
+    let (ga, gb) = tokio::join!(get_profile(http, &a.base, Some(&m.code)), get_profile(http, &b.base, Some(&m.code)));
+    let mut statuses = [ga.0, gb.0];
+    statuses.sort();
+    assert_eq!(statuses, [200, 404]);
+
+    // The management API serves the same profile for a code, and counts the use.
+    let m = mint(&ctx.api_b, "", 1, 0).await;
+    let served = ctx.api_b.links.profile(EnrollmentLinkProfileRequest { code: m.code.clone(), ..Default::default() }).await.unwrap().into_owned();
+    assert!(served.signed && served.content_type == "application/x-apple-aspen-config" && served.link_id == m.id);
+    parse_profile(&served.profile, &ctx.ca_der, true);
+    assert_eq!(get_profile(http, &a.base, Some(&m.code)).await.0, 404, "serving it was the one use");
+    assert_eq!(code(ctx.api_b.links.profile(EnrollmentLinkProfileRequest { code: m.code, ..Default::default() }).await), ErrorCode::NotFound);
+
+    // The profile is signed unless the setting says otherwise.
+    update(&Api::as_actor(&a.base, "e2e"), vec![change("enroll.sign_profiles", "false")]).await;
+    eventually(Duration::from_secs(2), "B reading enroll.sign_profiles", || async { setting(&ctx.api_b, "enroll.sign_profiles").await.value_json == "false" }).await;
+    let m = mint(&ctx.api_b, "", 1, 0).await;
+    let (status, plain) = get_profile(http, &b.base, Some(&m.code)).await;
+    assert_eq!(status, 200);
+    parse_profile(&plain, &ctx.ca_der, false);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Polls until the call answers 200; returns what it answered.
+async fn eventually_ok<F, Fut>(within: Duration, mut f: F) -> (u16, Vec<u8>)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = (u16, Vec<u8>)>,
+{
+    let started = Instant::now();
+    loop {
+        let r = f().await;
+        if r.0 == 200 || started.elapsed() > within {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrollment_says_what_is_missing_and_does_not_burn_the_code() {
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    let (a, b) = two_nodes().await;
+    let api_a = Api::as_actor(&a.base, "e2e");
+    let api_b = Api::as_actor(&b.base, "e2e");
+    let http = http_client();
+    let m = mint(&api_b, "", 1, 0).await;
+    // server.public_url is not set.
+    let r = http.get(format!("{}/enroll?code={}", a.base, m.code)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 503);
+    let text = r.text().await.unwrap();
+    assert!(text.contains("server.public_url"), "{text}");
+    assert!(!text.contains(&m.code));
+    let link = api_a.links.list(ListEnrollmentLinksRequest::default()).await.unwrap().into_owned().links.into_iter().find(|l| l.id == m.id).unwrap();
+    assert_eq!(link.uses, 0, "the code was not spent");
+    // The setting must look like an address.
+    for bad in ["\"mdm.example.com\"", "\"https://mdm.example.com/path\"", "\"ftp://x\""] {
+        assert_eq!(failure(api_a.settings.update(UpdateSettingsRequest { changes: vec![change("server.public_url", bad)], ..Default::default() }).await).code, ErrorCode::InvalidArgument, "{bad}");
+    }
+    update(&api_a, vec![change("server.public_url", "\"https://mdm.e2e.example\"")]).await;
+    // No push certificate: the topic is unknown. (B hears about the address within moments.)
+    sqlx::query("DELETE FROM push_certs").execute(&pool).await.unwrap();
+    let url = format!("{}/enroll?code={}", b.base, m.code);
+    eventually(Duration::from_secs(2), "B saying the push certificate is missing", || async {
+        let r = http.get(&url).send().await.unwrap();
+        r.status().as_u16() == 503 && r.text().await.unwrap().contains("push certificate")
+    })
+    .await;
+    // The management call refuses the same way, in words.
+    let e = failure(api_b.links.profile(EnrollmentLinkProfileRequest { code: m.code.clone(), ..Default::default() }).await);
+    assert_eq!(e.code, ErrorCode::FailedPrecondition);
+    assert!(e.message.as_deref().unwrap_or_default().contains("push certificate"), "{e:?}");
+    store_push_cert(&pool).await;
+    assert_eq!(get_profile(&http, &a.base, Some(&m.code)).await.0, 200, "set up at last: the same code works");
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_enrollment_follows_its_setting() {
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    let (a, b) = two_nodes().await;
+    let ctx = Ctx::new(&a, &b).await;
+    let api_a = Api::as_actor(&a.base, "e2e");
+    assert_eq!(setting(&api_a, "enroll.open").await.value_json, "false", "off by default");
+    assert_eq!(get_profile(&ctx.http, &b.base, None).await.0, 404);
+    update(&api_a, vec![change("enroll.open", "true")]).await;
+    let (status, bytes) = eventually_ok(Duration::from_secs(2), || async { get_profile(&ctx.http, &b.base, None).await }).await;
+    assert_eq!(status, 200, "open enrollment works on the other instance within moments");
+    let p = parse_profile(&bytes, &ctx.ca_der, true);
+    let udid = format!("OPEN-{}", uuid::Uuid::new_v4().simple());
+    let cert = scep_enroll(&ctx, &a.base, device_key(5), &udid, &p.challenge).await.cert.expect("an open enrollment's challenge works");
+    let sim = Sim::issued(device_key(5), &udid, &cert, "");
+    let http = http_client();
+    ok_empty(&http, &a.base, &sim.authenticate(), "Authenticate").await;
+    ok_empty(&http, &b.base, &sim.token_update(&[5; 32]), "TokenUpdate").await;
+    // A code still works beside it, and the setting turns it off again.
+    update(&api_a, vec![change("enroll.open", "false")]).await;
+    eventually(Duration::from_secs(2), "open enrollment turning off on B", || async { get_profile(&ctx.http, &b.base, None).await.0 == 404 }).await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_certificate_is_refused_by_the_other_instance_within_two_seconds() {
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    let (a, b) = two_nodes().await;
+    let ctx = Ctx::new(&a, &b).await;
+    let http = &ctx.http;
+    let api_a = Api::as_actor(&a.base, "alice");
+    let api_b = Api::as_actor(&b.base, "bob");
+    let udid = format!("CERTREV-{}", uuid::Uuid::new_v4().simple());
+    let device = new_device(&ctx, &udid).await;
+    enroll(http, &a.base, &device).await;
+    for n in [&a, &b] {
+        assert_eq!(send(http, &n.base, &device.idle()).await.0, 200, "accepted by both, so both cache the certificate");
+    }
+    let listed = api_a.authority.list_certificates(ListCertificatesRequest { enrollment_id: udid.clone(), ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!(listed.certificates.len(), 1);
+    let cert = &listed.certificates[0];
+    assert_eq!(cert.state, CertificateState::CERTIFICATE_STATE_ACTIVE);
+    assert_eq!(cert.enrollment_id, udid, "bound to the device by its Authenticate");
+    assert!(!cert.link_id.is_empty());
+
+    // Revoked through B, refused by A within 2 s (and by B at once).
+    let r = api_b.authority.revoke_certificates(RevokeCertificatesRequest { serial: cert.serial.clone(), note: "stolen laptop".into(), ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!(r.serials, std::slice::from_ref(&cert.serial));
+    let took = eventually(Duration::from_secs(2), "A refusing the revoked certificate", || async { send(http, &a.base, &device.idle()).await.0 == 400 }).await;
+    println!("a certificate revoked on B was refused on A after {took:?}");
+    assert_eq!(send(http, &b.base, &device.idle()).await.0, 400);
+    assert_eq!(send(http, &a.base, &device.token_update(&[9; 32])).await.0, 400);
+    // It cannot authenticate again, and no policy brings it back.
+    update(&api_a, vec![change("auth.missing_certificate", "\"allow\""), change("auth.duplicate_certificates", "\"allow\"")]).await;
+    assert_eq!(send(http, &b.base, &device.authenticate()).await.0, 400);
+    api_a.settings.reset(ResetSettingsRequest { keys: vec!["auth.missing_certificate".into(), "auth.duplicate_certificates".into()], ..Default::default() }).await.unwrap();
+    // It is listed with its state.
+    let revoked = api_b
+        .authority
+        .list_certificates(ListCertificatesRequest { state: CertificateState::CERTIFICATE_STATE_REVOKED.into(), enrollment_id: udid.clone(), ..Default::default() })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(revoked.certificates.len(), 1);
+    assert_eq!((revoked.certificates[0].revoked_by.as_str(), revoked.certificates[0].revoke_note.as_str()), ("bob", "stolen laptop"));
+    assert!(revoked.certificates[0].revoked_at.is_set());
+    // Revoking again is not an error and revokes nothing; an unknown serial is NotFound; the target must be exactly one.
+    assert_eq!(api_a.authority.revoke_certificates(RevokeCertificatesRequest { serial: cert.serial.clone(), ..Default::default() }).await.unwrap().into_owned().revoked, 0);
+    assert_eq!(code(api_a.authority.revoke_certificates(RevokeCertificatesRequest { serial: "FFFF".into(), ..Default::default() }).await), ErrorCode::NotFound);
+    assert_eq!(code(api_a.authority.revoke_certificates(RevokeCertificatesRequest::default()).await), ErrorCode::InvalidArgument);
+    assert_eq!(code(api_a.authority.revoke_certificates(RevokeCertificatesRequest { serial: "1".into(), link_id: "x".into(), ..Default::default() }).await), ErrorCode::InvalidArgument);
+    assert_eq!(count_kind(&pool, &udid, "certificate_revoked").await, 1);
+
+    // Revoking by enrollment, and by code, reach what they name.
+    let other = format!("CERTREV-{}-b", uuid::Uuid::new_v4().simple());
+    let device2 = new_device_with(&ctx, &other, "", 1).await;
+    enroll(http, &a.base, &device2).await;
+    assert_eq!(send(http, &b.base, &device2.idle()).await.0, 200);
+    let r = api_a.authority.revoke_certificates(RevokeCertificatesRequest { enrollment_id: other.clone(), ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!(r.revoked, 1);
+    eventually(Duration::from_secs(2), "B refusing a certificate revoked by enrollment", || async { send(http, &b.base, &device2.idle()).await.0 == 400 }).await;
+    a.stop().await;
+    b.stop().await;
+}
+
+async fn count_kind(pool: &PgPool, enrollment: &str, kind: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM events WHERE enrollment_id = $1 AND kind = $2").bind(enrollment).bind(kind).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewal_over_scep_needs_no_challenge_and_the_new_certificate_works() {
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    let (a, b) = two_nodes().await;
+    let ctx = Ctx::new(&a, &b).await;
+    let http = &ctx.http;
+    let udid = format!("RENEW-{}", uuid::Uuid::new_v4().simple());
+    let old = new_device(&ctx, &udid).await;
+    enroll(http, &a.base, &old).await;
+    let old_der = old.cert.to_der().unwrap();
+
+    // Renewal with the issued certificate, no challenge, on the other instance.
+    let key = device_key(0);
+    let renewed = scep_renew(&ctx, &b.base, key, &udid, &old_der).await;
+    let new_der = renewed.granted();
+    assert_ne!(new_der, old_der);
+    let new = Sim::issued(key, &udid, &new_der, &old.query);
+    // The new certificate works at once, with no new Authenticate, on both instances, alternating.
+    for n in [&a, &b, &a, &b] {
+        assert_eq!(send(http, &n.base, &new.idle()).await.0, 200);
+    }
+    ok_empty(http, &b.base, &new.token_update(&[7; 32]), "TokenUpdate with the renewed certificate").await;
+    // It can authenticate too, and the device may keep using either until the old one expires.
+    ok_empty(http, &a.base, &new.authenticate(), "Authenticate with the renewed certificate").await;
+    ok_empty(http, &b.base, &new.token_update(&[8; 32]), "TokenUpdate again").await;
+    // The authority lists both, the second as a renewal of the first.
+    let api = Api::as_actor(&a.base, "e2e");
+    let all = api.authority.list_certificates(ListCertificatesRequest { enrollment_id: udid.clone(), ..Default::default() }).await.unwrap().into_owned().certificates;
+    assert!(!all.is_empty() && all.iter().any(|c| !c.renewed_from.is_empty()), "{all:?}");
+
+    // A renewal needs a certificate of this authority: a self-signed signer is refused with badCertId, over HTTP 200.
+    let stranger = scep_client::self_signed(device_key(1), &udid);
+    let refused = scep_exchange(http, &a.base, &ctx.ca_der, &ScepReq { signer_cert: &stranger, signer_key: device_key(1), csr_key: device_key(1), cn: &udid, challenge: None, message_type: "17" }).await;
+    assert_eq!((refused.status.as_str(), refused.fail_info.as_deref()), ("2", Some("4")), "{refused:?}");
+    // And it keeps its name: renewing under another name is refused.
+    let other_name = scep_renew(&ctx, &a.base, key, "someone-else", &new_der).await;
+    assert_eq!((other_name.status.as_str(), other_name.fail_info.as_deref()), ("2", Some("2")), "{other_name:?}");
+    // A revoked certificate cannot renew.
+    let serial = all.iter().find(|c| c.renewed_from.is_empty()).unwrap().serial.clone();
+    api.authority.revoke_certificates(RevokeCertificatesRequest { serial, ..Default::default() }).await.unwrap();
+    let revoked = scep_renew(&ctx, &a.base, key, &udid, &old_der).await;
+    assert_eq!((revoked.status.as_str(), revoked.fail_info.as_deref()), ("2", Some("4")), "{revoked:?}");
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_authority_is_shared_and_reloaded_on_every_instance_when_it_is_replaced() {
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    let (a, b) = two_nodes().await;
+    let api_a = Api::as_actor(&a.base, "e2e");
+    let api_b = Api::as_actor(&b.base, "e2e");
+    let (on_a, on_b) = (authority_of(&api_a).await, authority_of(&api_b).await);
+    assert_eq!((on_a.cert_pem.as_str(), on_a.fingerprint_sha256.as_str()), (on_b.cert_pem.as_str(), on_b.fingerprint_sha256.as_str()), "one authority for every instance");
+    assert_eq!(on_a.fingerprint_sha256.len(), 64);
+    assert_eq!(on_a.fingerprint_sha1.len(), 40);
+    assert!(on_a.subject.contains("fleetcore Device CA"), "the default name: {}", on_a.subject);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authority").fetch_one(&pool).await.unwrap(), 1);
+    let created: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE kind = 'authority_created'").fetch_one(&pool).await.unwrap();
+    assert!(created >= 1);
+    // GetCACaps and GetCACert answer on both.
+    let http = http_client();
+    for n in [&a, &b] {
+        let caps = http.get(format!("{}/scep?operation=GetCACaps", n.base)).send().await.unwrap().text().await.unwrap();
+        assert!(caps.contains("POSTPKIOperation") && caps.contains("Renewal") && caps.contains("SHA-256"), "{caps}");
+        let der = http.get(format!("{}/scep?operation=GetCACert", n.base)).send().await.unwrap().bytes().await.unwrap();
+        assert_eq!(der.to_vec(), pem_to_der(&on_a.cert_pem));
+    }
+    assert_eq!(http.get(format!("{}/scep?operation=Nonsense", a.base)).send().await.unwrap().status().as_u16(), 400);
+    assert_eq!(http.get(format!("{}/scep", a.base)).send().await.unwrap().status().as_u16(), 400);
+    assert_eq!(http.get(format!("{}/scep?operation=PKIOperation&message=!!!", a.base)).send().await.unwrap().status().as_u16(), 400);
+    // GET with the message in the query works too.
+    let ctx = Ctx::new(&a, &b).await;
+    let m = mint(&ctx.api_b, "", 1, 0).await;
+    let p = parse_profile(&get_profile(&http, &a.base, Some(&m.code)).await.1, &ctx.ca_der, true);
+    let key = device_key(6);
+    let throwaway = scep_client::self_signed(key, "GET-DEVICE");
+    let req = ScepReq { signer_cert: &throwaway, signer_key: key, csr_key: key, cn: "GET-DEVICE", challenge: Some(&p.challenge), message_type: "19" };
+    let sent = scep_message(&ctx.ca_der, &req);
+    let url = reqwest::Url::parse_with_params(&format!("{}/scep", b.base), [("operation", "PKIOperation"), ("message", &STANDARD.encode(&sent.message))]).unwrap();
+    let reply = http.get(url).send().await.unwrap().bytes().await.unwrap();
+    assert!(scep_answer(&reply, &ctx.ca_der, &sent, &req).cert.is_some(), "a SCEP message sent by GET is answered like one sent by POST");
+
+    // Replace the authority in the database (a small one): both instances reload it within 2 s.
+    use fc_app::ports::Sealer;
+    let master: [u8; 32] = STANDARD.decode(MASTER_KEY).unwrap().try_into().unwrap();
+    let new_ca = fc_pki::generate_ca_with_bits("Replacement CA", "Example", 1, time::OffsetDateTime::now_utc(), 2048).unwrap();
+    let sealed = fleetcore::sealer::AesGcmSealer::new(&master).seal(&new_ca.key_pkcs8_der);
+    fc_store::authority::replace(&mut pool.acquire().await.unwrap(), &new_ca.cert_der, &sealed, "test").await.unwrap();
+    for (name, api) in [("A", &api_a), ("B", &api_b)] {
+        let took = eventually(Duration::from_secs(2), &format!("{name} reloading the replaced authority"), || async { authority_of(api).await.subject.contains("Replacement CA") }).await;
+        println!("the replaced authority was reloaded on {name} after {took:?}");
+    }
+    let der = http.get(format!("{}/scep?operation=GetCACert", b.base)).send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(der.to_vec(), new_ca.cert_der);
+    // Leave a fresh one for the tests after this.
+    sqlx::query("DELETE FROM authority").execute(&pool).await.unwrap();
+    a.stop().await;
+    b.stop().await;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1199,30 +1952,110 @@ struct Plan {
 async fn load_two_instances() {
     let devices = env_number("LOAD_DEVICES", 2000);
     let concurrency = env_number("LOAD_CONCURRENCY", 64);
-    migrated_pool().await;
-    let a = start_node(Duration::from_secs(2)).await;
-    let b = start_node(Duration::from_secs(2)).await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    // The production authority: RSA 4096, made through the real path by the first instance (the second waits for it).
+    sqlx::query("DELETE FROM authority").execute(&pool).await.unwrap();
+    let boot = Instant::now();
+    let (a, b) = tokio::join!(start_node_with(Duration::from_secs(2), true), start_node_with(Duration::from_secs(2), true));
+    println!("two instances started, and the RSA 4096 authority was made once, in {:?}", boot.elapsed());
     let nodes = [a.base.clone(), b.base.clone()];
+    let ctx = Ctx::new(&a, &b).await;
     let http = http_client();
     let run = uuid::Uuid::new_v4().simple().to_string();
     let command_uuid = format!("LOAD-{run}");
-    let key = rsa_key(DEVICE_KEY);
+    let key = device_key(0);
+
+    // Enrollment, the real way: one code for every device, a profile and a SCEP exchange each, all against instance A
+    // alone, so the rate is what one instance sustains. The device's own cryptography is done outside the timings.
+    let m = mint(&ctx.api_b, "", u32::try_from(devices).unwrap(), 0).await;
+    let started = Instant::now();
+    let mut profiles: Vec<Vec<u8>> = Vec::with_capacity(devices);
+    let mut out = futures::stream::iter(0..devices)
+        .map(|_| {
+            let (http, base, code) = (http.clone(), a.base.clone(), m.code.clone());
+            async move {
+                let (status, bytes) = get_profile(&http, &base, Some(&code)).await;
+                assert_eq!(status, 200);
+                bytes
+            }
+        })
+        .buffer_unordered(concurrency);
+    while let Some(p) = out.next().await {
+        profiles.push(p);
+    }
+    drop(out);
+    let secs = started.elapsed().as_secs_f64();
+    println!("profiles: {devices} GET /enroll in {secs:.2} s = {:.0} per second on one instance (each signed with the 4096-bit authority)", devices as f64 / secs);
 
     let prep = Instant::now();
     let mut jobs = Vec::with_capacity(devices);
-    for i in 0..devices {
-        let (key, command_uuid, udid) = (key.clone(), command_uuid.clone(), format!("LOAD-{run}-{i:05}"));
+    for (i, bytes) in profiles.into_iter().enumerate() {
+        let (ca_der, udid) = (ctx.ca_der.clone(), format!("LOAD-{run}-{i:05}"));
         jobs.push(tokio::task::spawn_blocking(move || {
-            // One key for everyone, one certificate each.
-            let sim = Sim::new(key, &udid, &format!("load {udid}"));
-            Plan { auth: sim.authenticate(), token: sim.token_update(&[7; 32]), idle: sim.idle(), ack: sim.acknowledged(&command_uuid), udid }
+            let challenge = parse_profile(&bytes, &ca_der, true).challenge;
+            let throwaway = scep_client::self_signed(key, &udid);
+            let sent = scep_message(&ca_der, &ScepReq { signer_cert: &throwaway, signer_key: key, csr_key: key, cn: &udid, challenge: Some(&challenge), message_type: "19" });
+            (udid, throwaway, sent)
         }));
+    }
+    let mut messages = Vec::with_capacity(devices);
+    for j in jobs {
+        messages.push(j.await.unwrap());
+    }
+    println!("prepared {devices} SCEP requests in {:?}", prep.elapsed());
+
+    let started = Instant::now();
+    let mut replies: Vec<(usize, Vec<u8>, Duration)> = Vec::with_capacity(devices);
+    let mut out = futures::stream::iter(messages.iter().enumerate())
+        .map(|(i, (_, _, sent))| {
+            let (http, url, body) = (http.clone(), format!("{}/scep?operation=PKIOperation", a.base), sent.message.clone());
+            async move {
+                let t = Instant::now();
+                let r = http.post(url).header("Content-Type", "application/x-pki-message").body(body).send().await.unwrap();
+                assert_eq!(r.status().as_u16(), 200);
+                (i, r.bytes().await.unwrap().to_vec(), t.elapsed())
+            }
+        })
+        .buffer_unordered(concurrency);
+    while let Some(r) = out.next().await {
+        replies.push(r);
+    }
+    drop(out);
+    let secs = started.elapsed().as_secs_f64();
+    let mut scep_lat: Vec<Duration> = replies.iter().map(|r| r.2).collect();
+    scep_lat.sort();
+    println!(
+        "SCEP: {devices} enrollments in {secs:.2} s = {:.0} per second on one instance (RSA 4096 authority): p50 {:?}, p99 {:?}",
+        devices as f64 / secs,
+        percentile(&scep_lat, 0.50),
+        percentile(&scep_lat, 0.99)
+    );
+
+    let prep = Instant::now();
+    let mut jobs = Vec::with_capacity(devices);
+    {
+        use rsa::pkcs8::EncodePrivateKey;
+        let pair = rsa_key(&key.to_pkcs8_pem(Default::default()).unwrap());
+        let mut by_index: Vec<Option<Vec<u8>>> = vec![None; devices];
+        for (i, reply, _) in replies {
+            by_index[i] = Some(reply);
+        }
+        for ((udid, throwaway, sent), reply) in messages.into_iter().zip(by_index) {
+            let (ca_der, command_uuid, pair, reply) = (ctx.ca_der.clone(), command_uuid.clone(), pair.clone(), reply.expect("every device was answered"));
+            jobs.push(tokio::task::spawn_blocking(move || {
+                let answer = scep_answer(&reply, &ca_der, &sent, &ScepReq { signer_cert: &throwaway, signer_key: key, csr_key: key, cn: &udid, challenge: None, message_type: "19" });
+                let cert = answer.granted();
+                let sim = Sim::with_cert(pair, &udid, &cert, "");
+                Plan { auth: sim.authenticate(), token: sim.token_update(&[7; 32]), idle: sim.idle(), ack: sim.acknowledged(&command_uuid), udid }
+            }));
+        }
     }
     let mut plans = Vec::with_capacity(devices);
     for j in jobs {
         plans.push(j.await.unwrap());
     }
-    println!("prepared and signed {} requests for {devices} devices in {:?}", devices * 4, prep.elapsed());
+    println!("the devices read their certificates and signed {} requests in {:?}", devices * 4, prep.elapsed());
 
     let mut latencies: Vec<Duration> = Vec::with_capacity(devices * 4);
     let timed = |label: &str, started: Instant, requests: usize| {
@@ -1310,6 +2143,7 @@ async fn load_two_instances() {
         percentile(&latencies, 0.99),
         latencies.last().unwrap()
     );
+    sqlx::query("DELETE FROM authority").execute(&pool).await.unwrap();
     a.stop().await;
     b.stop().await;
 }

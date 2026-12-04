@@ -16,6 +16,7 @@ pub(crate) fn connect_err(e: AppError) -> ConnectError {
         AppError::NotFound(m) => ConnectError::not_found(m),
         AppError::Invalid(m) => ConnectError::invalid_argument(m),
         AppError::Unauthorized(m) => ConnectError::permission_denied(m),
+        AppError::NotConfigured(m) => ConnectError::failed_precondition(m),
         AppError::Unavailable(m) => {
             tracing::warn!(error = %m, "management call failed: unavailable");
             ConnectError::unavailable("the database is not available right now; try again shortly")
@@ -31,7 +32,7 @@ pub(crate) fn ts(t: OffsetDateTime) -> Timestamp {
     Timestamp::from_unix(t.unix_timestamp(), t.nanosecond() as i32)
 }
 
-fn ts_opt(t: Option<OffsetDateTime>) -> MessageField<Timestamp, Inline<Timestamp>> {
+pub(crate) fn ts_opt(t: Option<OffsetDateTime>) -> MessageField<Timestamp, Inline<Timestamp>> {
     t.map(ts).into()
 }
 

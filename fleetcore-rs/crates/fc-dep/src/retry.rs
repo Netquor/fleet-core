@@ -197,7 +197,7 @@ mod tests {
         let t0 = Instant::now();
         let far = t0 + Duration::from_secs(3600);
         l.acquire(far).await.unwrap();
-        // Cancelled after one second of a ten second wait.
+        // Canceled after one second of a ten second wait.
         assert!(tokio::time::timeout(Duration::from_secs(1), l.acquire(far)).await.is_err());
         // Without the refund this would wait another ten seconds (twenty from the start).
         l.acquire(far).await.unwrap();

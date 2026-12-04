@@ -24,7 +24,9 @@ mod scep;
 mod trust;
 mod x509util;
 
-pub use ca::{generate_ca, generate_ca_with_bits, CaIdentity, CertificateAuthority, DEFAULT_CA_KEY_BITS};
+pub use ca::{generate_ca, CaIdentity, CertificateAuthority, CA_KEY_BITS};
+#[cfg(feature = "test-util")]
+pub use ca::generate_ca_with_bits;
 pub use cipher::ContentCipher;
 pub use cmsapi::{cms_decrypt, cms_encrypt, cms_sign, cms_sign_at, cms_verify, smime_unwrap, unwrap_token_json, Verified};
 pub use csr::{inspect_csr, CsrInfo, KeyAlgorithm, MIN_RSA_BITS};

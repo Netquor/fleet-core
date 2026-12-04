@@ -76,13 +76,15 @@ pub struct SettingDef {
     pub restart_required: bool,
     /// Its value is left out of events.
     pub sensitive: bool,
+    /// For a string: the empty string is a value (it means "not set").
+    pub allow_empty: bool,
 }
 
 const MAX_STRING: usize = 2048;
 
 impl SettingDef {
     const fn base(key: &'static str, ty: SettingType, default: DefaultValue, description: &'static str) -> Self {
-        Self { key, ty, default, description, allowed: &[], min: None, max: None, not_yet: &[], prefixes: &[], check: None, restart_required: false, sensitive: false }
+        Self { key, ty, default, description, allowed: &[], min: None, max: None, not_yet: &[], prefixes: &[], check: None, restart_required: false, sensitive: false, allow_empty: false }
     }
 
     const fn boolean(key: &'static str, default: bool, description: &'static str) -> Self {
@@ -103,6 +105,10 @@ impl SettingDef {
 
     const fn choice(key: &'static str, default: &'static str, allowed: &'static [&'static str], description: &'static str) -> Self {
         Self { allowed, ..Self::base(key, SettingType::Enum, DefaultValue::Str(default), description) }
+    }
+
+    const fn empty_ok(self) -> Self {
+        Self { allow_empty: true, ..self }
     }
 
     const fn restart(self) -> Self {
@@ -143,7 +149,7 @@ impl SettingDef {
                     (None, None) => format!("use {unit}"),
                 }
             }
-            SettingType::String if self.prefixes.is_empty() => format!("use text of 1 to {MAX_STRING} characters"),
+            SettingType::String if self.prefixes.is_empty() => format!("use text of {} to {MAX_STRING} characters", u8::from(!self.allow_empty)),
             SettingType::String => format!("use text starting with {}", self.prefixes.join(" or ")),
         }
     }
@@ -171,6 +177,7 @@ impl SettingDef {
                 _ => bad(),
             },
             SettingType::String => match v.as_str() {
+                Some("") if self.allow_empty => Ok(()),
                 Some(s) if !s.is_empty() && s.len() <= MAX_STRING && (self.prefixes.is_empty() || self.prefixes.iter().any(|p| s.starts_with(p))) => {
                     match self.check.map(|check| check(s)) {
                         Some(Err(why)) => Err(format!("setting {}: {s:?} is not valid; {why}", self.key)),
@@ -197,6 +204,10 @@ fn header_name(s: &str) -> std::result::Result<(), &'static str> {
     }
 }
 
+fn public_url(s: &str) -> std::result::Result<(), &'static str> {
+    fc_domain::link::check_public_url(s)
+}
+
 /// Every setting there is.
 pub static DEFINITIONS: &[SettingDef] = &[
     SettingDef::choice(
@@ -213,6 +224,14 @@ pub static DEFINITIONS: &[SettingDef] = &[
         "What happens when an enrolled device with no certificate on record (for example one imported from another server) \
          makes a request. refuse: refuse it. review: refuse it and keep it for a person to approve or deny. \
          allow: accept it and put its certificate on record.",
+    ),
+    SettingDef::boolean(
+        "auth.require_own_certificates",
+        true,
+        "Accept an Authenticate only from a certificate this server's own authority issued (through SCEP), that is on record and \
+         not revoked. The certificate-exception settings above then decide only what remains: a certificate already serving \
+         another device, or an enrolled device with no certificate on record. Turn it off to accept devices whose identity came \
+         from elsewhere (certificates from another authority, imported enrollments); the exception review then covers them.",
     ),
     SettingDef::seconds(
         "auth.cache_ttl_seconds",
@@ -259,6 +278,27 @@ pub static DEFINITIONS: &[SettingDef] = &[
         1_073_741_824,
         "The largest device request body accepted, in bytes.",
     ),
+    SettingDef::text("server.public_url", "", "The address devices use to reach this server, for example https://mdm.example.com (scheme, host and optional port; no path). Enrollment profiles are built from it, and enrollment refuses until it is set. Devices need https; http is for a trial.")
+        .empty_ok()
+        .checked(public_url),
+    SettingDef::text("enroll.organization", "", "The organization shown on the enrollment profile and put in the device certificate's subject. Empty: \"Device Management\".")
+        .empty_ok(),
+    SettingDef::text(
+        "enroll.profile_identifier",
+        "",
+        "The enrollment profile's PayloadIdentifier (reverse DNS). Empty: derived from the host of server.public_url (mdm.example.com gives com.example.mdm.enroll).",
+    )
+    .empty_ok(),
+    SettingDef::boolean("enroll.sign_profiles", true, "Sign enrollment profiles with the certificate authority (CMS), so a device can tell that they were not changed on the way."),
+    SettingDef::boolean(
+        "enroll.open",
+        false,
+        "Let GET /enroll answer without a code (open enrollment): anyone who can reach the server can enroll a device. Leave it off unless the network is the access control.",
+    ),
+    SettingDef::seconds("enroll.challenge_seconds", 86_400, 60, 2_592_000, "How long the one-use SCEP challenge in a profile works after the profile was handed out."),
+    SettingDef::text("ca.common_name", "fleetcore Device CA", "The common name of the certificate authority. Used once, when the authority is created; changing it later changes nothing."),
+    SettingDef::text("ca.organization", "fleetcore", "The organization of the certificate authority. Used once, when the authority is created; changing it later changes nothing."),
+    SettingDef::int("ca.device_cert_days", 365, 1, 3650, "How many days a device certificate issued through SCEP is valid."),
     SettingDef::int("push.batch", 500, 1, 5000, "Wake-ups one instance claims and sends per round."),
     SettingDef::seconds(
         "push.lease_seconds",
@@ -315,6 +355,7 @@ fn default_for(def: &SettingDef, cfg: &Config) -> Value {
     match def.key {
         "auth.missing_certificate" if cfg.allow_retroactive => json!("allow"),
         "auth.cache_ttl_seconds" => json!(ceil_secs(cfg.auth_cache_ttl)),
+        "auth.require_own_certificates" => json!(cfg.require_own_certificates),
         "events.idle_interval_seconds" => json!(ceil_secs(cfg.idle_event_interval)),
         "events.retention_days" => json!(ceil_days(cfg.event_retention)),
         "device.last_seen_interval_seconds" => json!(ceil_secs(cfg.last_seen_interval)),
@@ -335,6 +376,8 @@ pub struct Settings {
     pub duplicate_certificates: CertPolicy,
     /// `auth.missing_certificate`
     pub missing_certificate: CertPolicy,
+    /// `auth.require_own_certificates`
+    pub require_own_certificates: bool,
     /// `auth.cache_ttl_seconds`
     pub auth_cache_ttl: Duration,
     /// `events.idle_interval_seconds`
@@ -397,6 +440,7 @@ impl Settings {
         Self {
             duplicate_certificates: policy("auth.duplicate_certificates"),
             missing_certificate: policy("auth.missing_certificate"),
+            require_own_certificates: values["auth.require_own_certificates"].as_bool().unwrap_or(true),
             auth_cache_ttl: dur("auth.cache_ttl_seconds", cfg.auth_cache_ttl, 1),
             idle_event_interval: dur("events.idle_interval_seconds", cfg.idle_event_interval, 1),
             event_retention: dur("events.retention_days", cfg.event_retention, 86_400),
@@ -444,6 +488,16 @@ impl Settings {
     /// `push.apns_url`
     pub fn apns_url(&self) -> &str {
         &self.apns_url
+    }
+
+    /// `server.public_url`, empty when not set.
+    pub fn public_url(&self) -> &str {
+        self.get_str("server.public_url").unwrap_or_default()
+    }
+
+    /// The text of a string setting, or empty.
+    pub fn text(&self, key: &str) -> &str {
+        self.get_str(key).unwrap_or_default()
     }
 
     /// `log.format`: `json` or `text`.

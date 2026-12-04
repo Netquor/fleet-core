@@ -129,7 +129,7 @@ fn openssl_accepts_the_ca_and_an_issued_certificate() {
     let dir = scratch("chain");
     std::fs::write(dir.join("ca.pem"), pem("CERTIFICATE", &id.cert_der)).unwrap();
     let t = ok(&openssl(&["x509", "-in", s(&dir.join("ca.pem")), "-noout", "-text"]), "x509 on the CA");
-    for want in ["CA:TRUE", "pathlen:0", "Certificate Sign", "CRL Sign", "Digital Signature", "Key Encipherment", "sha256WithRSAEncryption", "Public-Key: (3072 bit)", "Subject Key Identifier", "O = Example", "CN = Test CA"] {
+    for want in ["CA:TRUE", "pathlen:0", "Certificate Sign", "CRL Sign", "Digital Signature", "Key Encipherment", "sha256WithRSAEncryption", "Public-Key: (4096 bit)", "Subject Key Identifier", "O = Example", "CN = Test CA"] {
         assert!(t.contains(want), "CA lacks {want}:\n{t}");
     }
     ok(&openssl(&["verify", "-CAfile", s(&dir.join("ca.pem")), s(&dir.join("ca.pem"))]), "verify the CA");

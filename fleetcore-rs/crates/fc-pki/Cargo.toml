@@ -1,0 +1,29 @@
+[package]
+name = "fc-pki"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The public-key work of fleetcore's own certificate authority: CA, issuing, SCEP (RFC 8894), CMS."
+
+[dependencies]
+base64.workspace = true
+thiserror.workspace = true
+time.workspace = true
+# The RustCrypto line that shares der 0.7 / spki 0.7 / x509-cert 0.2 with fc-apple, so the workspace has one copy.
+cms = "0.2.3"
+x509-cert = "0.2.5"
+der = { version = "0.7", features = ["pem", "oid", "flagset"] }
+spki = "0.7"
+rsa = "0.9"
+sha1 = { version = "0.10", features = ["oid"] }
+sha2 = { workspace = true, features = ["oid"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc", "std"] }
+des = "0.8"
+rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = "1"
+
+[dev-dependencies]
+tiny_http = "0.12"

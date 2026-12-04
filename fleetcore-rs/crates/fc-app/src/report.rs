@@ -1,5 +1,5 @@
 use crate::rules::status_str;
-use crate::{App, AppError, Result};
+use crate::{App, AppError, DeviceCert, Result};
 use fc_domain::command::include_not_now;
 use fc_domain::{Command, CommandReport, Event, EventKind, Identity, ReportStatus};
 use fc_store::{commands, events};
@@ -12,9 +12,9 @@ impl App {
     ///
     /// A report for a command that is unknown or already finished changes nothing and writes no event, but is
     /// still answered with the next command.
-    pub async fn command_report(&self, identity: &Identity, report: CommandReport, cert_sha256: &[u8; 32]) -> Result<Option<Command>> {
+    pub async fn command_report(&self, identity: &Identity, report: CommandReport, cert: DeviceCert<'_>) -> Result<Option<Command>> {
         let who = identity.resolve()?;
-        self.authorize_known(who.parent.as_ref().unwrap_or(&who.id), cert_sha256).await?;
+        self.authorize_known(who.parent.as_ref().unwrap_or(&who.id), cert).await?;
         self.touch(&who.id);
         let id = &who.id;
         let include = include_not_now(report.status);

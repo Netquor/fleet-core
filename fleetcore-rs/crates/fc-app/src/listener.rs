@@ -1,15 +1,19 @@
-//! The notification listener: one task per process, on its own connection to Postgres.
+//! The notification listener: one task per process, on its own connection to Postgres, shared by everything in the
+//! process that wants to hear from the other instances.
 //!
 //! It keeps this instance in step with the others. A `fleetcore_invalidate` notification drops what the instance
-//! cached for a device; a `fleetcore_settings` notification reloads the settings snapshot. While it is not
-//! connected the certificate cache is not used at all, and each time it connects the cache is emptied and the
-//! settings reloaded before the cache is used again.
+//! cached for a device; a `fleetcore_settings` notification reloads the settings snapshot; a `fleetcore_events`
+//! notification wakes the open event streams of that shard ([`crate::EventSignals`]). While it is not connected the
+//! certificate cache is not used at all, and each time it connects the cache is emptied, the settings reloaded and
+//! every event stream woken before the cache is used again.
 //!
 //! The listener holds one connection of the pool for as long as it runs (sqlx's `PgListener` does not detach it),
-//! so size the pool for one more. LISTEN needs a session that lasts: the pool's connection options must reach Postgres directly (or through a
-//! pooler in session mode), not through PgBouncer in transaction mode.
+//! so the pool must have one more connection than the requests need. LISTEN needs a session that lasts: the pool's
+//! connection options must reach Postgres directly (or through a pooler in session mode), not through PgBouncer in
+//! transaction mode.
 
 use crate::App;
+use fc_store::events::NOTIFY_CHANNEL as EVENTS_CHANNEL;
 use fc_store::notify::{self, HEARTBEAT_CHANNEL, INVALIDATE_CHANNEL, SETTINGS_CHANNEL};
 use sqlx::postgres::PgListener;
 use std::time::Duration;
@@ -32,6 +36,8 @@ pub(crate) async fn run(app: App, mut stop: watch::Receiver<bool>) {
             Ok(()) => break,
             Err(why) => {
                 app.inner.co.set_connected(false);
+                // Events may be written while nobody listens: let the streams look.
+                app.inner.events.wake_all();
                 tracing::warn!(error = %why, "notification listener lost; the certificate cache is off until it is back");
                 app.inner.co.note_error(why);
             }
@@ -49,7 +55,7 @@ pub(crate) async fn run(app: App, mut stop: watch::Receiver<bool>) {
 /// One connection's life. `Ok` means stopped on request; `Err` means start over.
 async fn session(app: &App, stop: &mut watch::Receiver<bool>, ever_connected: &mut bool, backoff: &mut Duration) -> Result<(), String> {
     let mut l = PgListener::connect_with(&app.inner.pool).await.map_err(|e| e.to_string())?;
-    l.listen_all([INVALIDATE_CHANNEL, SETTINGS_CHANNEL, HEARTBEAT_CHANNEL]).await.map_err(|e| e.to_string())?;
+    l.listen_all([INVALIDATE_CHANNEL, SETTINGS_CHANNEL, HEARTBEAT_CHANNEL, EVENTS_CHANNEL]).await.map_err(|e| e.to_string())?;
     // LISTEN is in place, so every change from here on is announced. Whatever was cached before is suspect (we may
     // have missed announcements), and the settings may have changed meanwhile.
     app.inner.co.drop_all();
@@ -61,6 +67,8 @@ async fn session(app: &App, stop: &mut watch::Receiver<bool>, ever_connected: &m
     *ever_connected = true;
     *backoff = BACKOFF_FIRST;
     app.inner.co.set_connected(true);
+    // Anything may have been written before LISTEN was in place.
+    app.inner.events.wake_all();
     tracing::info!("notification listener connected");
 
     let mut beat = tokio::time::interval(HEARTBEAT);
@@ -83,6 +91,7 @@ async fn session(app: &App, stop: &mut watch::Receiver<bool>, ever_connected: &m
                 match n.channel() {
                     INVALIDATE_CHANNEL => invalidate(app, n.payload()).await,
                     SETTINGS_CHANNEL => settings_stale = !reload(app).await,
+                    EVENTS_CHANNEL => app.inner.events.wake_payload(n.payload()),
                     _ => {}
                 }
             }

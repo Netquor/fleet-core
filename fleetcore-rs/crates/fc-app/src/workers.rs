@@ -71,6 +71,10 @@ impl App {
     /// after `push.max_attempts` claims, counted on the row so every instance agrees, it is given up.
     pub async fn push_round(&self) -> Result<PushRound> {
         let s = self.settings();
+        if !s.push_enabled() {
+            // Nothing is claimed, so every wake-up stays queued until push is turned on again.
+            return Ok(PushRound::default());
+        }
         let (claimed, info) = {
             let mut c = self.inner.pool.acquire().await?;
             let claimed = push::claim_pushes(&mut c, s.push_batch, s.push_lease).await?;

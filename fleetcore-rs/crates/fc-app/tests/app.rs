@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use fc_app::ports::{Clock, PushOutcome, Pusher, Sealer, SealError, PushCertSource};
-use fc_app::{App, AppError, CertExceptionState, CheckInReply, Config, DecideTarget, ExceptionDecision, StoredPushCertSource};
+use fc_app::{App, AppError, CertExceptionState, CheckInReply, Config, DecideTarget, DeviceCert, ExceptionDecision, StoredPushCertSource};
 use fc_domain::{CheckIn, Command, CommandReport, EnrollmentId, EventKind, Identity, PushInfo, ReportStatus, TokenUpdate};
 use fc_store::PgPool;
 use serde_json::json;
@@ -192,8 +192,8 @@ fn report(status: ReportStatus, uuid: Option<&str>) -> CommandReport {
 /// Enrolls a device completely and returns its certificate.
 async fn enroll(r: &Rig, udid: &str) -> [u8; 32] {
     let c = fresh_cert();
-    r.app.check_in(&dev(udid), auth_msg(), b"auth", &c).await.unwrap();
-    r.app.check_in(&dev(udid), token_msg(b"tok", None), b"tu", &c).await.unwrap();
+    r.app.check_in(&dev(udid), auth_msg(), b"auth", DeviceCert::sha(&c)).await.unwrap();
+    r.app.check_in(&dev(udid), token_msg(b"tok", None), b"tu", DeviceCert::sha(&c)).await.unwrap();
     c
 }
 
@@ -213,18 +213,18 @@ async fn the_life_of_a_device() {
     let id = eid(&d);
     let c = fresh_cert();
 
-    assert_eq!(r.app.check_in(&dev(&d), auth_msg(), b"auth", &c).await.unwrap(), CheckInReply::Empty);
+    assert_eq!(r.app.check_in(&dev(&d), auth_msg(), b"auth", DeviceCert::sha(&c)).await.unwrap(), CheckInReply::Empty);
     let e = r.app.get_enrollment(&id).await.unwrap();
     assert!(!e.enabled);
     assert_eq!(e.serial_number.as_deref(), Some("C02"));
 
-    r.app.check_in(&dev(&d), token_msg(b"tok1", Some(b"unlock")), b"tu1", &c).await.unwrap();
+    r.app.check_in(&dev(&d), token_msg(b"tok1", Some(b"unlock")), b"tu1", DeviceCert::sha(&c)).await.unwrap();
     let e = r.app.get_enrollment(&id).await.unwrap();
     assert!(e.enabled);
     assert_eq!(e.token_update_tally, 1);
     let sealed: Vec<u8> = sqlx::query_scalar("SELECT unlock_token FROM enrollments WHERE id = $1").bind(&d).fetch_one(&r.pool).await.unwrap();
     assert_eq!(sealed, b"sealed:unlock");
-    r.app.check_in(&dev(&d), token_msg(b"tok2", None), b"tu2", &c).await.unwrap();
+    r.app.check_in(&dev(&d), token_msg(b"tok2", None), b"tu2", DeviceCert::sha(&c)).await.unwrap();
 
     let out = r.app.enqueue(cmd(&uniq("c1")), &[id.clone(), eid("nobody-xyz")], true, None).await.unwrap();
     assert_eq!((out.queued, out.unknown.clone()), (1, vec![eid("nobody-xyz")]));
@@ -234,31 +234,31 @@ async fn the_life_of_a_device() {
     r.app.enqueue(cmd(&c1), std::slice::from_ref(&id), true, None).await.unwrap();
     r.app.enqueue(cmd(&c2), std::slice::from_ref(&id), true, None).await.unwrap();
     // Drain the first one queued above so the test reads simply.
-    let first = r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap().unwrap();
-    r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, Some(&first.uuid)), &c).await.unwrap();
+    let first = r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), DeviceCert::sha(&c)).await.unwrap().unwrap();
+    r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, Some(&first.uuid)), DeviceCert::sha(&c)).await.unwrap();
 
-    let got = r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap().unwrap();
+    let got = r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), DeviceCert::sha(&c)).await.unwrap().unwrap();
     assert_eq!(got.uuid, c1);
     assert_eq!(got.payload, format!("plist-{c1}").into_bytes());
-    let got = r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, Some(&c1)), &c).await.unwrap().unwrap();
+    let got = r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, Some(&c1)), DeviceCert::sha(&c)).await.unwrap().unwrap();
     assert_eq!(got.uuid, c2);
     // NotNow: not handed straight back.
-    assert!(r.app.command_report(&dev(&d), report(ReportStatus::NotNow, Some(&c2)), &c).await.unwrap().is_none());
+    assert!(r.app.command_report(&dev(&d), report(ReportStatus::NotNow, Some(&c2)), DeviceCert::sha(&c)).await.unwrap().is_none());
     let state: String = sqlx::query_scalar("SELECT state FROM command_queue WHERE enrollment_id = $1 AND command_uuid = $2").bind(&d).bind(&c2).fetch_one(&r.pool).await.unwrap();
     assert_eq!(state, "not_now");
     // It comes back on the next Idle (throttled idle event: none this time).
-    let got = r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap().unwrap();
+    let got = r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), DeviceCert::sha(&c)).await.unwrap().unwrap();
     assert_eq!(got.uuid, c2);
-    assert!(r.app.command_report(&dev(&d), report(ReportStatus::Error, Some(&c2)), &c).await.unwrap().is_none());
+    assert!(r.app.command_report(&dev(&d), report(ReportStatus::Error, Some(&c2)), DeviceCert::sha(&c)).await.unwrap().is_none());
     // A repeated report changes nothing and writes no event.
-    assert!(r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, Some(&c2)), &c).await.unwrap().is_none());
-    assert!(r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, Some("never-queued")), &c).await.unwrap().is_none());
+    assert!(r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, Some(&c2)), DeviceCert::sha(&c)).await.unwrap().is_none());
+    assert!(r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, Some("never-queued")), DeviceCert::sha(&c)).await.unwrap().is_none());
     let q = r.app.list_queue(&id, 10, None, true).await.unwrap();
     assert_eq!(q[0].command_uuid, c2);
     assert_eq!(q[0].state, fc_domain::QueueState::Error);
     assert_eq!(q[0].result.as_deref(), Some(&b"report-Error-"[..].iter().chain(c2.as_bytes()).copied().collect::<Vec<u8>>()[..]));
 
-    r.app.check_in(&dev(&d), CheckIn::CheckOut, b"co", &c).await.unwrap();
+    r.app.check_in(&dev(&d), CheckIn::CheckOut, b"co", DeviceCert::sha(&c)).await.unwrap();
     assert!(!r.app.get_enrollment(&id).await.unwrap().enabled);
     let list = r.app.list_enrollments(10, Some(&id), false, true).await.unwrap();
     assert!(list.iter().all(|e| e.id > id));
@@ -292,43 +292,43 @@ async fn certificate_rules() {
     // A different certificate is refused everywhere.
     let other = fresh_cert();
     for res in [
-        r.app.check_in(&dev(&a), token_msg(b"x", None), b"", &other).await.map(|_| ()),
-        r.app.command_report(&dev(&a), report(ReportStatus::Idle, None), &other).await.map(|_| ()),
+        r.app.check_in(&dev(&a), token_msg(b"x", None), b"", DeviceCert::sha(&other)).await.map(|_| ()),
+        r.app.command_report(&dev(&a), report(ReportStatus::Idle, None), DeviceCert::sha(&other)).await.map(|_| ()),
     ] {
         assert!(matches!(res, Err(AppError::Unauthorized(_))), "{res:?}");
     }
     // A user channel is accepted with its device's certificate; that is one more enrollment, not another certificate.
-    let ue = r.app.check_in(&user(&a, "U1"), token_msg(b"ut", None), b"", &ca).await;
+    let ue = r.app.check_in(&user(&a, "U1"), token_msg(b"ut", None), b"", DeviceCert::sha(&ca)).await;
     assert_eq!(ue.unwrap(), CheckInReply::Empty);
-    assert!(r.app.command_report(&user(&a, "U1"), report(ReportStatus::Idle, None), &ca).await.is_ok());
+    assert!(r.app.command_report(&user(&a, "U1"), report(ReportStatus::Idle, None), DeviceCert::sha(&ca)).await.is_ok());
     assert!(r.app.get_enrollment(&eid(&format!("{a}:U1"))).await.unwrap().enabled);
     // Someone who never authenticated has no certificate on record.
-    let r2 = r.app.command_report(&dev(&uniq("ghost")), report(ReportStatus::Idle, None), &ca).await;
+    let r2 = r.app.command_report(&dev(&uniq("ghost")), report(ReportStatus::Idle, None), DeviceCert::sha(&ca)).await;
     assert!(matches!(r2, Err(AppError::Unauthorized(_))));
 
     // Another device may not use a certificate that is on record, and is not created by trying.
-    let res = r.app.check_in(&dev(&b), auth_msg(), b"", &ca).await;
+    let res = r.app.check_in(&dev(&b), auth_msg(), b"", DeviceCert::sha(&ca)).await;
     assert!(matches!(res, Err(AppError::Unauthorized(_))), "{res:?}");
     assert!(matches!(r.app.get_enrollment(&eid(&b)).await, Err(AppError::NotFound(_))));
-    let res = r.app.authorize(&fc_domain::Resolved { id: eid(&b), kind: fc_domain::EnrollmentKind::Device, parent: None }, &ca, true).await;
+    let res = r.app.authorize(&fc_domain::Resolved { id: eid(&b), kind: fc_domain::EnrollmentKind::Device, parent: None }, DeviceCert::sha(&ca), true).await;
     assert!(matches!(res, Err(AppError::Unauthorized(_))));
 
     // Re-Authenticate with the same certificate keeps it. With a new one, the new one replaces it: a new
     // Authenticate starts the enrollment afresh, so the old certificate is no longer accepted.
-    r.app.check_in(&dev(&a), auth_msg(), b"", &ca).await.unwrap();
-    r.app.check_in(&dev(&a), token_msg(b"t", None), b"", &ca).await.unwrap();
+    r.app.check_in(&dev(&a), auth_msg(), b"", DeviceCert::sha(&ca)).await.unwrap();
+    r.app.check_in(&dev(&a), token_msg(b"t", None), b"", DeviceCert::sha(&ca)).await.unwrap();
     let new = fresh_cert();
-    r.app.check_in(&dev(&a), auth_msg(), b"", &new).await.unwrap();
-    r.app.check_in(&dev(&a), token_msg(b"t", None), b"", &new).await.unwrap();
-    let old = r.app.check_in(&dev(&a), token_msg(b"t", None), b"", &ca).await;
+    r.app.check_in(&dev(&a), auth_msg(), b"", DeviceCert::sha(&new)).await.unwrap();
+    r.app.check_in(&dev(&a), token_msg(b"t", None), b"", DeviceCert::sha(&new)).await.unwrap();
+    let old = r.app.check_in(&dev(&a), token_msg(b"t", None), b"", DeviceCert::sha(&ca)).await;
     assert!(matches!(old, Err(AppError::Unauthorized(_))), "{old:?}");
     // The old certificate is free again, and being refused for a device that has certificates is no exception.
     assert_eq!(count(&r.pool, "SELECT count(*) FROM cert_exceptions WHERE enrollment_id = $1", &a).await, 0);
-    r.app.check_in(&dev(&uniq("takes-the-old-one")), auth_msg(), b"", &ca).await.unwrap();
+    r.app.check_in(&dev(&uniq("takes-the-old-one")), auth_msg(), b"", DeviceCert::sha(&ca)).await.unwrap();
     // The authenticate-time check also works as a standalone call once the enrollment exists.
     let who = fc_domain::Resolved { id: eid(&a), kind: fc_domain::EnrollmentKind::Device, parent: None };
-    r.app.authorize(&who, &new, true).await.unwrap();
-    r.app.authorize(&who, &new, false).await.unwrap();
+    r.app.authorize(&who, DeviceCert::sha(&new), true).await.unwrap();
+    r.app.authorize(&who, DeviceCert::sha(&new), false).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -384,7 +384,7 @@ async fn push_outcomes_are_settled() {
     for d in [&ok, &bad, &flaky] {
         enroll(&r, d).await;
     }
-    r.app.check_in(&dev(&bare), auth_msg(), b"", &fresh_cert()).await.unwrap();
+    r.app.check_in(&dev(&bare), auth_msg(), b"", DeviceCert::sha(&fresh_cert())).await.unwrap();
     r.pusher.script(&eid(&bad), vec![PushOutcome::TokenInvalid]);
     r.pusher.script(&eid(&flaky), vec![PushOutcome::Failed("503".into())]);
     // `bare` has no token: push() leaves it out, and a wake-up queued by hand is completed without a push.
@@ -446,8 +446,8 @@ async fn two_workers_never_push_the_same_enrollment_twice() {
         tasks.push(tokio::spawn(async move {
             for id in &chunk {
                 let c = fresh_cert();
-                app.check_in(&dev(id.as_str()), auth_msg(), b"", &c).await.unwrap();
-                app.check_in(&dev(id.as_str()), token_msg(b"t", None), b"", &c).await.unwrap();
+                app.check_in(&dev(id.as_str()), auth_msg(), b"", DeviceCert::sha(&c)).await.unwrap();
+                app.check_in(&dev(id.as_str()), token_msg(b"t", None), b"", DeviceCert::sha(&c)).await.unwrap();
             }
         }));
     }
@@ -483,11 +483,11 @@ async fn idle_events_are_throttled() {
     let c = enroll(&r, &d).await;
     let idles = || events_of(&r.pool, &d);
     for _ in 0..5 {
-        r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap();
+        r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), DeviceCert::sha(&c)).await.unwrap();
     }
     assert_eq!(idles().await.iter().filter(|e| e.0 == "idle").count(), 1);
     tokio::time::sleep(Duration::from_millis(700)).await;
-    r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap();
+    r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), DeviceCert::sha(&c)).await.unwrap();
     assert_eq!(idles().await.iter().filter(|e| e.0 == "idle").count(), 2);
 }
 
@@ -498,8 +498,8 @@ async fn last_seen_is_flushed_in_batches() {
     let (c1, c2) = (enroll(&r, &d1).await, enroll(&r, &d2).await);
     let later = OffsetDateTime::now_utc() + time::Duration::hours(1);
     r.clock.set(later);
-    r.app.command_report(&dev(&d1), report(ReportStatus::Idle, None), &c1).await.unwrap();
-    r.app.check_in(&dev(&d2), CheckIn::GetBootstrapToken, b"", &c2).await.unwrap();
+    r.app.command_report(&dev(&d1), report(ReportStatus::Idle, None), DeviceCert::sha(&c1)).await.unwrap();
+    r.app.check_in(&dev(&d2), CheckIn::GetBootstrapToken, b"", DeviceCert::sha(&c2)).await.unwrap();
     let seen = |d: String| {
         let pool = r.pool.clone();
         async move { sqlx::query_scalar::<_, OffsetDateTime>("SELECT last_seen_at FROM enrollments WHERE id = $1").bind(d).fetch_one(&pool).await.unwrap() }
@@ -535,7 +535,7 @@ async fn background_workers_flush_on_shutdown() {
     assert_eq!(r.pusher.calls().iter().filter(|c| c.0 == d).count(), 1);
     let later = OffsetDateTime::now_utc() + time::Duration::hours(2);
     r.clock.set(later);
-    r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap();
+    r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), DeviceCert::sha(&c)).await.unwrap();
     bg.shutdown().await;
     let seen: OffsetDateTime = sqlx::query_scalar("SELECT last_seen_at FROM enrollments WHERE id = $1").bind(&d).fetch_one(&r.pool).await.unwrap();
     assert!((seen - later).abs() < time::Duration::seconds(1));
@@ -566,19 +566,19 @@ async fn forgetting_an_enrollment_removes_it_and_its_certificates() {
     let r = rig().await;
     let d = uniq("forget");
     let c = enroll(&r, &d).await;
-    r.app.check_in(&user(&d, "U"), token_msg(b"u", None), b"", &c).await.unwrap();
-    r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await.unwrap(); // warms the cache
+    r.app.check_in(&user(&d, "U"), token_msg(b"u", None), b"", DeviceCert::sha(&c)).await.unwrap();
+    r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), DeviceCert::sha(&c)).await.unwrap(); // warms the cache
     r.app.forget_enrollment(&eid(&d)).await.unwrap();
     assert!(matches!(r.app.get_enrollment(&eid(&d)).await, Err(AppError::NotFound(_))));
     assert!(matches!(r.app.get_enrollment(&eid(&format!("{d}:U"))).await, Err(AppError::NotFound(_))));
     assert_eq!(count(&r.pool, "SELECT count(*) FROM cert_auth WHERE enrollment_id = $1", &d).await, 0);
-    let res = r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), &c).await;
+    let res = r.app.command_report(&dev(&d), report(ReportStatus::Idle, None), DeviceCert::sha(&c)).await;
     assert!(matches!(res, Err(AppError::Unauthorized(_))), "{res:?}");
     assert!(matches!(r.app.forget_enrollment(&eid(&d)).await, Err(AppError::NotFound(_))));
     let forgotten: Vec<_> = events_of(&r.pool, &d).await.into_iter().filter(|e| e.0 == "enrollment_forgotten").collect();
     assert_eq!(forgotten.len(), 1, "once, and not for the forget that found nothing");
     // The certificate is free again.
-    r.app.check_in(&dev(&uniq("again")), auth_msg(), b"", &c).await.unwrap();
+    r.app.check_in(&dev(&uniq("again")), auth_msg(), b"", DeviceCert::sha(&c)).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -586,19 +586,19 @@ async fn bootstrap_tokens_are_sealed_at_rest() {
     let r = rig().await;
     let d = uniq("bs");
     let c = enroll(&r, &d).await;
-    assert_eq!(r.app.check_in(&dev(&d), CheckIn::GetBootstrapToken, b"", &c).await.unwrap(), CheckInReply::Empty);
-    r.app.check_in(&dev(&d), CheckIn::SetBootstrapToken { token: b"secret".to_vec() }, b"plist-with-secret", &c).await.unwrap();
+    assert_eq!(r.app.check_in(&dev(&d), CheckIn::GetBootstrapToken, b"", DeviceCert::sha(&c)).await.unwrap(), CheckInReply::Empty);
+    r.app.check_in(&dev(&d), CheckIn::SetBootstrapToken { token: b"secret".to_vec() }, b"plist-with-secret", DeviceCert::sha(&c)).await.unwrap();
     let stored: Vec<u8> = sqlx::query_scalar("SELECT bootstrap_token FROM enrollments WHERE id = $1").bind(&d).fetch_one(&r.pool).await.unwrap();
     assert_eq!(stored, b"sealed:secret");
-    assert_eq!(r.app.check_in(&dev(&d), CheckIn::GetBootstrapToken, b"", &c).await.unwrap(), CheckInReply::BootstrapToken(b"secret".to_vec()));
+    assert_eq!(r.app.check_in(&dev(&d), CheckIn::GetBootstrapToken, b"", DeviceCert::sha(&c)).await.unwrap(), CheckInReply::BootstrapToken(b"secret".to_vec()));
     let evs = events_of(&r.pool, &d).await;
     let ev = evs.iter().find(|e| e.0 == "bootstrap_token").unwrap();
     assert_eq!(ev.2, None);
     for m in [CheckIn::DeclarativeManagement { endpoint: "tokens".into(), data: vec![] }, CheckIn::GetToken { service_type: "x".into(), parameters: vec![] }, CheckIn::UserAuthenticate { digest_response: None }] {
-        assert_eq!(r.app.check_in(&dev(&d), m, b"", &c).await.unwrap(), CheckInReply::NotImplemented);
+        assert_eq!(r.app.check_in(&dev(&d), m, b"", DeviceCert::sha(&c)).await.unwrap(), CheckInReply::NotImplemented);
     }
     // The enrollment must be authenticated even for those.
-    let res = r.app.check_in(&dev(&d), CheckIn::UserAuthenticate { digest_response: None }, b"", &fresh_cert()).await;
+    let res = r.app.check_in(&dev(&d), CheckIn::UserAuthenticate { digest_response: None }, b"", DeviceCert::sha(&fresh_cert())).await;
     assert!(matches!(res, Err(AppError::Unauthorized(_))));
 }
 
@@ -659,9 +659,9 @@ async fn a_dead_database_is_unavailable() {
         .unwrap();
     let app = App::new(pool, Arc::new(FakePusher::default()), Arc::new(FakeClock(Mutex::new(OffsetDateTime::now_utc()))), Arc::new(PlainSealer), Config::default());
     let c = cert(9);
-    let a = app.check_in(&dev("x"), auth_msg(), b"", &c).await;
+    let a = app.check_in(&dev("x"), auth_msg(), b"", DeviceCert::sha(&c)).await;
     assert!(matches!(a, Err(AppError::Unavailable(_))), "{a:?}");
-    let b = app.command_report(&dev("x"), report(ReportStatus::Idle, None), &c).await;
+    let b = app.command_report(&dev("x"), report(ReportStatus::Idle, None), DeviceCert::sha(&c)).await;
     assert!(matches!(b, Err(AppError::Unavailable(_))), "{b:?}");
     let e = app.enqueue(cmd("q"), &[eid("x")], false, None).await;
     assert!(matches!(e, Err(AppError::Unavailable(_))), "{e:?}");
@@ -673,9 +673,9 @@ async fn a_report_without_a_command_is_invalid() {
     let r = rig().await;
     let d = uniq("inv");
     let c = enroll(&r, &d).await;
-    let res = r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, None), &c).await;
+    let res = r.app.command_report(&dev(&d), report(ReportStatus::Acknowledged, None), DeviceCert::sha(&c)).await;
     assert!(matches!(res, Err(AppError::Invalid(_))));
-    let res = r.app.check_in(&Identity::default(), CheckIn::CheckOut, b"", &c).await;
+    let res = r.app.check_in(&Identity::default(), CheckIn::CheckOut, b"", DeviceCert::sha(&c)).await;
     assert!(matches!(res, Err(AppError::Invalid(_))));
 }
 
@@ -702,11 +702,11 @@ where
 }
 
 async fn refused(app: &App, d: &str, c: &[u8; 32]) -> bool {
-    matches!(app.command_report(&dev(d), report(ReportStatus::Idle, None), c).await, Err(AppError::Unauthorized(_)))
+    matches!(app.command_report(&dev(d), report(ReportStatus::Idle, None), DeviceCert::sha(c)).await, Err(AppError::Unauthorized(_)))
 }
 
 async fn accepted(app: &App, d: &str, c: &[u8; 32]) -> bool {
-    app.command_report(&dev(d), report(ReportStatus::Idle, None), c).await.is_ok()
+    app.command_report(&dev(d), report(ReportStatus::Idle, None), DeviceCert::sha(c)).await.is_ok()
 }
 
 async fn listening(app: &App) {
@@ -749,7 +749,8 @@ async fn settings_are_validated_stored_and_reset() {
     let push = r.app.list_settings("push.").await.unwrap();
     assert!(!push.is_empty() && push.iter().all(|s| s.key.starts_with("push.")));
     let apns = push.iter().find(|s| s.key == "push.apns_url").unwrap();
-    assert!(apns.restart_required);
+    assert!(!apns.restart_required, "the APNs endpoint is live");
+    assert!(r.app.list_settings("log.").await.unwrap()[0].restart_required);
     assert_eq!((apns.ty.as_str(), apns.value.clone()), ("string", json!("https://api.push.apple.com")));
     let dup = all.iter().find(|s| s.key == "auth.duplicate_certificates").unwrap();
     assert_eq!((dup.ty.as_str(), dup.allowed, dup.value.clone()), ("enum", &["refuse", "review", "allow"][..], json!("review")));
@@ -872,25 +873,25 @@ async fn a_revocation_on_one_instance_is_felt_by_the_other_at_once() {
     let d = uniq("rev-checkout");
     let c = enroll(&r, &d).await;
     assert!(accepted(&r.app, &d, &c).await && accepted(&b, &d, &c).await);
-    r.app.check_in(&dev(&d), CheckIn::CheckOut, b"co", &c).await.unwrap();
+    r.app.check_in(&dev(&d), CheckIn::CheckOut, b"co", DeviceCert::sha(&c)).await.unwrap();
     assert!(until(SOON, || refused(&b, &d, &c)).await, "B kept accepting a device that checked out");
     assert!(refused(&r.app, &d, &c).await);
     // Enrolling again brings it back, on both.
-    r.app.check_in(&dev(&d), auth_msg(), b"auth", &c).await.unwrap();
+    r.app.check_in(&dev(&d), auth_msg(), b"auth", DeviceCert::sha(&c)).await.unwrap();
     assert!(accepted(&r.app, &d, &c).await && accepted(&b, &d, &c).await);
 
     // A re-Authenticate with a different certificate that a person approved.
     let (d, x) = (uniq("rev-reauth"), uniq("rev-holder"));
     let (c_old, c_shared) = (enroll(&r, &d).await, enroll(&r, &x).await);
     assert!(accepted(&r.app, &d, &c_old).await && accepted(&b, &d, &c_old).await);
-    let first = r.app.check_in(&dev(&d), auth_msg(), b"auth", &c_shared).await;
+    let first = r.app.check_in(&dev(&d), auth_msg(), b"auth", DeviceCert::sha(&c_shared)).await;
     assert!(matches!(first, Err(AppError::Unauthorized(_))), "{first:?}: the certificate serves another device");
     assert!(accepted(&b, &d, &c_old).await, "a refused Authenticate changes nothing");
     let (id, state, _) = exception_row(&r.pool, &d, &c_shared).await.expect("the refusal is kept for review");
     assert_eq!(state, "pending");
     let (decided, unknown) = r.app.decide_cert_exceptions(DecideTarget::Ids(vec![id]), ExceptionDecision::Approve, "fine", "root").await.unwrap();
     assert_eq!((decided, unknown), (1, vec![]));
-    r.app.check_in(&dev(&d), auth_msg(), b"auth", &c_shared).await.unwrap();
+    r.app.check_in(&dev(&d), auth_msg(), b"auth", DeviceCert::sha(&c_shared)).await.unwrap();
     assert!(until(SOON, || refused(&b, &d, &c_old)).await, "B kept accepting the certificate the device replaced");
     assert!(refused(&r.app, &d, &c_old).await);
     assert!(accepted(&b, &d, &c_shared).await && accepted(&r.app, &d, &c_shared).await);
@@ -902,7 +903,9 @@ async fn a_revocation_on_one_instance_is_felt_by_the_other_at_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cache_is_used_only_while_the_listener_is_connected() {
-    let r = rig().await;
+    // It sends the notification that drops every instance's whole cache, which would also drop the entries other
+    // tests are counting on, so nothing else runs meanwhile.
+    let r = exclusive().await;
     let b = instance(&r, Config::default());
     let d = uniq("cache");
     let c = enroll(&r, &d).await;
@@ -912,7 +915,7 @@ async fn the_cache_is_used_only_while_the_listener_is_connected() {
     assert!(accepted(&b, &d, &c).await);
     sqlx::query("DELETE FROM cert_auth WHERE enrollment_id = $1").bind(&d).execute(&r.pool).await.unwrap();
     assert!(refused(&b, &d, &c).await, "without a listener every request asks the database");
-    r.app.check_in(&dev(&d), auth_msg(), b"", &c).await.unwrap();
+    r.app.check_in(&dev(&d), auth_msg(), b"", DeviceCert::sha(&c)).await.unwrap();
 
     // Listening: it is cached (the row is deleted behind its back, and a notification is what it waits for).
     let lb = b.spawn_listener();
@@ -922,15 +925,18 @@ async fn the_cache_is_used_only_while_the_listener_is_connected() {
     assert!(accepted(&b, &d, &c).await, "served from memory while the listener is up");
     sqlx::query("SELECT pg_notify('fleetcore_invalidate', $1)").bind(&d).execute(&r.pool).await.unwrap();
     assert!(until(SOON, || refused(&b, &d, &c)).await, "the notification drops the entry");
-    r.app.check_in(&dev(&d), auth_msg(), b"", &c).await.unwrap();
+    r.app.check_in(&dev(&d), auth_msg(), b"", DeviceCert::sha(&c)).await.unwrap();
 
-    // An empty notification drops everything.
+    // An empty notification drops everything. The Authenticate above announced itself too, and that notification may
+    // still be on its way to B; if it arrived after the entry below was cached, it would drop the entry and the
+    // "served from memory" check would see the database. Let it arrive first.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(accepted(&b, &d, &c).await);
     sqlx::query("DELETE FROM cert_auth WHERE enrollment_id = $1").bind(&d).execute(&r.pool).await.unwrap();
     assert!(accepted(&b, &d, &c).await);
     sqlx::query("SELECT pg_notify('fleetcore_invalidate', '')").execute(&r.pool).await.unwrap();
     assert!(until(SOON, || refused(&b, &d, &c)).await);
-    r.app.check_in(&dev(&d), auth_msg(), b"", &c).await.unwrap();
+    r.app.check_in(&dev(&d), auth_msg(), b"", DeviceCert::sha(&c)).await.unwrap();
 
     // Stop B's listener: it does not serve from memory any more, and a revocation elsewhere is seen with no wait.
     assert!(accepted(&b, &d, &c).await);
@@ -938,7 +944,7 @@ async fn the_cache_is_used_only_while_the_listener_is_connected() {
     assert!(!b.listener_status().connected);
     sqlx::query("DELETE FROM cert_auth WHERE enrollment_id = $1").bind(&d).execute(&r.pool).await.unwrap();
     assert!(refused(&b, &d, &c).await, "a stopped listener means no cache");
-    r.app.check_in(&dev(&d), auth_msg(), b"", &c).await.unwrap();
+    r.app.check_in(&dev(&d), auth_msg(), b"", DeviceCert::sha(&c)).await.unwrap();
     assert!(accepted(&b, &d, &c).await);
     r.app.forget_enrollment(&eid(&d)).await.unwrap();
     assert!(refused(&b, &d, &c).await, "forgotten through A while B's listener is stopped");
@@ -981,6 +987,8 @@ async fn the_ttl_still_bounds_a_cached_certificate() {
     listening(&r.app).await;
     let d = uniq("ttl");
     let c = enroll(&r, &d).await;
+    // Enrolling announced itself by notification; let that arrive before the entry is cached, or it drops the entry.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(accepted(&r.app, &d, &c).await);
     sqlx::query("DELETE FROM cert_auth WHERE enrollment_id = $1").bind(&d).execute(&r.pool).await.unwrap();
     assert!(accepted(&r.app, &d, &c).await, "within the ttl");
@@ -1007,9 +1015,9 @@ async fn matrix(r: &Rig, key: &str, duplicate: bool) {
             }
             let ask = || async {
                 if duplicate {
-                    r.app.check_in(&dev(&dev_id), auth_msg(), b"auth", &cert).await.map(|_| ())
+                    r.app.check_in(&dev(&dev_id), auth_msg(), b"auth", DeviceCert::sha(&cert)).await.map(|_| ())
                 } else {
-                    r.app.command_report(&dev(&dev_id), report(ReportStatus::Idle, None), &cert).await.map(|_| ())
+                    r.app.command_report(&dev(&dev_id), report(ReportStatus::Idle, None), DeviceCert::sha(&cert)).await.map(|_| ())
                 }
             };
             if let Some(dec) = decision {
@@ -1034,7 +1042,7 @@ async fn matrix(r: &Rig, key: &str, duplicate: bool) {
                 // Never asked again: even if the policy were strict now, the certificate is on record.
                 set(&r.app, key, json!("refuse")).await;
                 let again = if duplicate {
-                    r.app.command_report(&dev(&dev_id), report(ReportStatus::Idle, None), &cert).await.map(|_| ())
+                    r.app.command_report(&dev(&dev_id), report(ReportStatus::Idle, None), DeviceCert::sha(&cert)).await.map(|_| ())
                 } else {
                     ask().await
                 };
@@ -1211,7 +1219,7 @@ async fn a_token_update_during_the_push_keeps_the_new_token_usable() {
         let (app, d) = (app.clone(), dd.clone());
         Box::pin(async move {
             // APNs has said no to b"tok"; before the answer is settled the device sends a new token.
-            app.check_in(&dev(&d), token_msg(b"tok-new", None), b"tu", &c).await.unwrap();
+            app.check_in(&dev(&d), token_msg(b"tok-new", None), b"tu", DeviceCert::sha(&c)).await.unwrap();
         })
     });
     *r.pusher.during.lock().unwrap() = Some(hook);
@@ -1299,4 +1307,40 @@ async fn the_sweeper_wakes_devices_with_old_pending_commands_in_batches_under_a_
     assert!(stale.iter().all(|d| called.contains(d)));
     assert!(!called.contains(&recent) && !called.contains(&invalid) && !called.contains(&disabled));
     sqlx::query("DELETE FROM leases WHERE name = 'repush'").execute(&r.pool).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_request_keeps_the_certificate_subject() {
+    let r = rig().await;
+    let (first, second) = (uniq("subject-a"), uniq("subject-b"));
+    let c = enroll(&r, &first).await;
+    let res = r.app.check_in(&dev(&second), auth_msg(), b"", DeviceCert::with_subject(&c, "CN=shared identity")).await;
+    assert!(matches!(res, Err(AppError::Unauthorized(_))), "{res:?}");
+    let subject: String = sqlx::query_scalar("SELECT cert_subject FROM cert_exceptions WHERE enrollment_id = $1").bind(&second).fetch_one(&r.pool).await.unwrap();
+    assert_eq!(subject, "CN=shared identity");
+    // Without a subject the exception is still recorded, with an empty one.
+    let third = uniq("subject-c");
+    let _ = r.app.check_in(&dev(&third), auth_msg(), b"", DeviceCert::sha(&c)).await;
+    let subject: String = sqlx::query_scalar("SELECT cert_subject FROM cert_exceptions WHERE enrollment_id = $1").bind(&third).fetch_one(&r.pool).await.unwrap();
+    assert_eq!(subject, fc_app::CERT_SUBJECT_NOT_PROVIDED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_push_turned_off_wake_ups_stay_queued_until_it_is_turned_on() {
+    let r = exclusive().await;
+    let _g = PUSH_LOCK.lock().await;
+    sqlx::query("DELETE FROM push_queue").execute(&r.pool).await.unwrap();
+    let d = uniq("quiet");
+    enroll(&r, &d).await;
+    r.app.update_settings(&[("push.enabled".into(), json!(false))], "test").await.unwrap();
+    assert!(!r.app.settings().push_enabled());
+    assert_eq!(r.app.push(&[eid(&d)]).await.unwrap().accepted, 1);
+    assert_eq!(r.app.push_round().await.unwrap().claimed, 0);
+    assert!(r.pusher.calls().iter().all(|c| c.0 != d), "nothing was sent");
+    assert_eq!(count(&r.pool, "SELECT count(*) FROM push_queue WHERE enrollment_id = $1", &d).await, 1, "the wake-up is still queued");
+    r.app.reset_settings(&["push.enabled".into()], "test").await.unwrap();
+    assert!(r.app.settings().push_enabled());
+    let round = r.app.push_round().await.unwrap();
+    assert_eq!((round.claimed, round.sent), (1, 1));
+    assert_eq!(count(&r.pool, "SELECT count(*) FROM push_queue WHERE enrollment_id = $1", &d).await, 0);
 }

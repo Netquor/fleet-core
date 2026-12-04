@@ -2,6 +2,7 @@ use crate::coherence::{Coherence, ListenerStatus};
 use crate::ports::{Clock, Pusher, Sealer};
 use crate::rules::{self, CertCase, CertPolicies, CertVerdict};
 use crate::settings::Settings;
+use crate::EventSignals;
 use crate::{AppError, Config, Result};
 use arc_swap::ArcSwap;
 use fc_domain::{EnrollmentId, Resolved};
@@ -34,6 +35,29 @@ pub(crate) struct Inner {
     /// How many times this instance wrote a refused request to the database (a metric, and what tests count).
     pub exception_writes: AtomicU64,
     pub push_wake: Notify,
+    pub events: Arc<EventSignals>,
+}
+
+/// The certificate a device request came with, as the edge read it. Plain data: the use cases never parse
+/// certificates.
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceCert<'a> {
+    /// SHA-256 of the certificate's DER: what is recorded for an enrollment.
+    pub sha256: &'a [u8; 32],
+    /// The certificate's subject for a person to read, when the edge has it. It is stored with a certificate
+    /// exception and nowhere else; `None` records [`crate::CERT_SUBJECT_NOT_PROVIDED`].
+    pub subject: Option<&'a str>,
+}
+
+impl<'a> DeviceCert<'a> {
+    /// A certificate known only by its hash.
+    pub fn sha(sha256: &'a [u8; 32]) -> Self {
+        Self { sha256, subject: None }
+    }
+
+    pub fn with_subject(sha256: &'a [u8; 32], subject: &'a str) -> Self {
+        Self { sha256, subject: Some(subject).filter(|s| !s.is_empty()) }
+    }
 }
 
 /// The use cases. Cheap to clone; every clone shares the pool and the in-process caches.
@@ -68,12 +92,19 @@ impl App {
                 exception_throttle,
                 exception_writes: AtomicU64::new(0),
                 push_wake: Notify::new(),
+                events: Arc::new(EventSignals::new()),
             }),
         }
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.inner.pool
+    }
+
+    /// Wake-ups for event readers, signalled by the notification listener (see [`EventSignals`]). The edge's open
+    /// event streams wait on these instead of holding a connection of their own.
+    pub fn event_signals(&self) -> Arc<EventSignals> {
+        self.inner.events.clone()
     }
 
     pub fn config(&self) -> &Config {
@@ -154,53 +185,53 @@ impl App {
     /// decision on an exception) sends a notification that makes every instance drop its entries for the device at
     /// once; the lifetime (`auth.cache_ttl_seconds`) only bounds memory. While the listener is down (at start, or
     /// after an error) the cache is neither read nor written.
-    pub async fn authorize(&self, who: &Resolved, cert_sha256: &[u8; 32], is_authenticate: bool) -> Result<()> {
+    pub async fn authorize(&self, who: &Resolved, cert: DeviceCert<'_>, is_authenticate: bool) -> Result<()> {
         let device = who.parent.as_ref().unwrap_or(&who.id);
         if is_authenticate && who.kind.is_device_channel() {
             self.ensure_settings().await?;
             let policies = self.policies();
             let mut tx = self.inner.pool.begin().await?;
-            lock_cert(&mut tx, cert_sha256).await?;
-            let facts = cert_auth::facts(&mut tx, device, cert_sha256).await?;
+            lock_cert(&mut tx, cert.sha256).await?;
+            let facts = cert_auth::facts(&mut tx, device, cert.sha256).await?;
             let verdict = rules::certificate_verdict(&policies, &case(&facts, true));
             match verdict {
                 CertVerdict::Accept => {}
                 CertVerdict::AcceptAndAssociate => {
                     if facts.enrolled {
-                        cert_auth::replace(&mut tx, device, cert_sha256).await?;
+                        cert_auth::replace(&mut tx, device, cert.sha256).await?;
                     }
                 }
                 refused => {
                     let _ = tx.rollback().await;
-                    return Err(self.refusal(refused, device, cert_sha256, &facts).await);
+                    return Err(self.refusal(refused, device, cert, &facts).await);
                 }
             }
             tx.commit().await?;
             return Ok(());
         }
-        self.authorize_known(device, cert_sha256).await
+        self.authorize_known(device, cert).await
     }
 
     /// The request path: the cache (while the listener is connected), then one query; only a certificate that is
     /// not on record goes on to the rules.
-    pub(crate) async fn authorize_known(&self, device: &EnrollmentId, cert: &[u8; 32]) -> Result<()> {
+    pub(crate) async fn authorize_known(&self, device: &EnrollmentId, cert: DeviceCert<'_>) -> Result<()> {
         let co = &self.inner.co;
         let use_cache = co.connected();
         // Taken before the database is read: anything revoked after this makes the entry written below worthless.
         let stamp = co.stamp(device.as_str());
         if use_cache {
             let ttl = self.inner.settings.load().auth_cache_ttl;
-            if co.hit(cert, device.as_str(), &stamp, ttl).await {
+            if co.hit(cert.sha256, device.as_str(), &stamp, ttl).await {
                 return Ok(());
             }
         }
         let on_record = {
             let mut c = self.inner.pool.acquire().await?;
-            cert_auth::is_associated(&mut c, device, cert).await?
+            cert_auth::is_associated(&mut c, device, cert.sha256).await?
         };
         if on_record {
             if use_cache {
-                co.insert(cert, device.as_str(), stamp).await;
+                co.insert(cert.sha256, device.as_str(), stamp).await;
             }
             return Ok(());
         }
@@ -209,12 +240,12 @@ impl App {
 
     /// A certificate that is not on record for the device: refused, unless the rules and a person's decision let it
     /// in, in which case it is put on record.
-    async fn authorize_unrecorded(&self, device: &EnrollmentId, cert: &[u8; 32]) -> Result<()> {
+    async fn authorize_unrecorded(&self, device: &EnrollmentId, cert: DeviceCert<'_>) -> Result<()> {
         self.ensure_settings().await?;
         let policies = self.policies();
         let facts = {
             let mut c = self.inner.pool.acquire().await?;
-            cert_auth::facts(&mut c, device, cert).await?
+            cert_auth::facts(&mut c, device, cert.sha256).await?
         };
         match rules::certificate_verdict(&policies, &case(&facts, false)) {
             // It was recorded between the two reads.
@@ -222,11 +253,11 @@ impl App {
             CertVerdict::AcceptAndAssociate => {
                 // Look again under the certificate's lock, so two devices cannot both be given it.
                 let mut tx = self.inner.pool.begin().await?;
-                lock_cert(&mut tx, cert).await?;
-                let facts = cert_auth::facts(&mut tx, device, cert).await?;
+                lock_cert(&mut tx, cert.sha256).await?;
+                let facts = cert_auth::facts(&mut tx, device, cert.sha256).await?;
                 match rules::certificate_verdict(&policies, &case(&facts, false)) {
                     CertVerdict::Accept => {}
-                    CertVerdict::AcceptAndAssociate => cert_auth::associate(&mut tx, device, cert).await?,
+                    CertVerdict::AcceptAndAssociate => cert_auth::associate(&mut tx, device, cert.sha256).await?,
                     refused => {
                         let _ = tx.rollback().await;
                         return Err(self.refusal(refused, device, cert, &facts).await);
@@ -241,7 +272,7 @@ impl App {
 
     /// The error for a refused certificate. When the verdict says to record it, the request is written to
     /// `cert_exceptions` on its own (the refusal rolls back the caller's transaction, and the record must survive).
-    pub(crate) async fn refusal(&self, verdict: CertVerdict, device: &EnrollmentId, cert: &[u8; 32], facts: &CertFacts) -> AppError {
+    pub(crate) async fn refusal(&self, verdict: CertVerdict, device: &EnrollmentId, cert: DeviceCert<'_>, facts: &CertFacts) -> AppError {
         let recorded = if let CertVerdict::RefuseAndRecord(reason) = verdict {
             self.record_exception(device, cert, reason, &facts.others).await;
             true

@@ -3,24 +3,25 @@
 //!
 //! What a device is told never contains internal error text; that goes to the log, without tokens or plists.
 
-use crate::{DeviceCert, Shared};
+use crate::Shared;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use fc_app::{AppError, CheckInReply};
+use fc_app::settings::Settings;
+use fc_app::{AppError, CheckInReply, DeviceCert};
 use fc_domain::{CheckIn, Identity};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use std::sync::Arc;
 
 const CHECKIN_TYPE: &str = "application/x-apple-aspen-mdm-checkin";
 
-/// What a certificate problem is answered with. The Go code answered 400 for a missing certificate, with a
-/// comment that a 401 might make a device unenroll; Apple unenrolls on 410 only, and 401 tells a device with a
-/// wrong certificate that retrying the same request is pointless.
-const NOT_AUTHENTICATED: StatusCode = StatusCode::UNAUTHORIZED;
+/// What a missing or refused certificate is answered with: 400, never 401. A 401 has meaning in the MDM protocol and
+/// may make a device unenroll itself, so NanoMDM deliberately answers 400 here (`http/mdm/mdm_cert.go`); so do we.
+/// A device told 400 simply tries again later, which is also right once a person has approved a certificate exception.
+const NOT_AUTHENTICATED: StatusCode = StatusCode::BAD_REQUEST;
 
 pub(crate) async fn mdm(State(s): State<Arc<Shared>>, headers: HeaderMap, body: Body) -> Response {
     let checkin = headers
@@ -35,29 +36,33 @@ pub(crate) async fn checkin(State(s): State<Arc<Shared>>, headers: HeaderMap, bo
 }
 
 async fn handle(s: &Shared, headers: &HeaderMap, body: Body, checkin: bool) -> Response {
-    let body = match read_body(headers, body, s.cfg.max_body_bytes).await {
+    // One snapshot per request: a settings change applies to the next request, never half way through this one.
+    let settings = s.app.settings();
+    let max = usize::try_from(settings.max_body_bytes()).unwrap_or(usize::MAX);
+    let body = match read_body(headers, body, max).await {
         Ok(b) => b,
         Err(status) => {
             tracing::info!(status = status.as_u16(), "device request body refused");
             return status.into_response();
         }
     };
-    let der = match certificate(s, headers, &body) {
+    let signer = match certificate(&settings, headers, &body) {
         Ok(d) => d,
         Err(why) => {
             tracing::info!(status = NOT_AUTHENTICATED.as_u16(), reason = %why, "device certificate refused");
             return NOT_AUTHENTICATED.into_response();
         }
     };
-    let hash = fc_apple::cert_sha256(&der);
+    let hash = fc_apple::cert_sha256(&signer.der);
+    let cert = DeviceCert::with_subject(&hash, &signer.subject);
     if checkin {
-        check_in(s, &body, &hash).await
+        check_in(s, &body, cert).await
     } else {
-        command_report(s, &body, &hash).await
+        command_report(s, &body, cert).await
     }
 }
 
-async fn check_in(s: &Shared, body: &Bytes, hash: &[u8; 32]) -> Response {
+async fn check_in(s: &Shared, body: &Bytes, cert: DeviceCert<'_>) -> Response {
     let (identity, msg) = match fc_apple::decode_checkin(body) {
         Ok(v) => v,
         Err(e) => {
@@ -69,7 +74,7 @@ async fn check_in(s: &Shared, body: &Bytes, hash: &[u8; 32]) -> Response {
     // Apple: a server that does not do UserAuthenticate answers 410 and the device stops asking. The other two
     // messages are simply not served yet.
     let unsupported = if matches!(msg, CheckIn::UserAuthenticate { .. }) { StatusCode::GONE } else { StatusCode::NOT_IMPLEMENTED };
-    match s.app.check_in(&identity, msg, body, hash).await {
+    match s.app.check_in(&identity, msg, body, cert).await {
         Ok(CheckInReply::Empty) => {
             tracing::debug!(message_type, who = who(&identity), "check-in handled");
             StatusCode::OK.into_response()
@@ -83,7 +88,7 @@ async fn check_in(s: &Shared, body: &Bytes, hash: &[u8; 32]) -> Response {
     }
 }
 
-async fn command_report(s: &Shared, body: &Bytes, hash: &[u8; 32]) -> Response {
+async fn command_report(s: &Shared, body: &Bytes, cert: DeviceCert<'_>) -> Response {
     let (identity, report) = match fc_apple::decode_report(body) {
         Ok(v) => v,
         Err(e) => {
@@ -91,26 +96,25 @@ async fn command_report(s: &Shared, body: &Bytes, hash: &[u8; 32]) -> Response {
             return StatusCode::BAD_REQUEST.into_response();
         }
     };
-    match s.app.command_report(&identity, report, hash).await {
+    match s.app.command_report(&identity, report, cert).await {
         Ok(Some(cmd)) => plist(cmd.payload),
         Ok(None) => StatusCode::OK.into_response(),
         Err(e) => refuse(&e, "CommandReport", &identity),
     }
 }
 
-/// The device's certificate as DER, or why there is none.
-fn certificate(s: &Shared, headers: &HeaderMap, body: &[u8]) -> Result<Vec<u8>, String> {
-    match &s.cert {
-        DeviceCert::Signature => {
-            let h = headers.get("mdm-signature").ok_or("no Mdm-Signature header")?;
-            let h = h.to_str().map_err(|_| "Mdm-Signature is not text")?;
-            fc_apple::verify_mdm_signature(h, body).map_err(|e| e.to_string())
-        }
-        DeviceCert::Header(name) => {
-            let h = headers.get(name).ok_or_else(|| format!("no {name} header"))?;
-            let h = h.to_str().map_err(|_| format!("{name} is not text"))?;
-            fc_apple::cert_from_header(h).map_err(|e| e.to_string())
-        }
+/// The device's certificate and its subject, or why there is none. The certificate is parsed once, by the call that
+/// checks it (the CMS signature, or the header's well-formedness); the subject comes from that parse.
+fn certificate(settings: &Settings, headers: &HeaderMap, body: &[u8]) -> Result<fc_apple::DeviceCertificate, String> {
+    if settings.cert_source() == "header" {
+        let name = settings.cert_header();
+        let h = headers.get(name).ok_or_else(|| format!("no {name} header"))?;
+        let h = h.to_str().map_err(|_| format!("{name} is not text"))?;
+        fc_apple::device_cert_from_header(h).map_err(|e| e.to_string())
+    } else {
+        let h = headers.get("mdm-signature").ok_or("no Mdm-Signature header")?;
+        let h = h.to_str().map_err(|_| "Mdm-Signature is not text")?;
+        fc_apple::verify_mdm_signer(h, body).map_err(|e| e.to_string())
     }
 }
 

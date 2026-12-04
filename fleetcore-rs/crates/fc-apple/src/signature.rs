@@ -5,6 +5,7 @@
 //! attributes. Not verified: RSASSA-PSS, other curves, EdDSA. The signer's certificate is NOT validated against any
 //! authority here (no chain, no dates); the caller decides whether it is trusted.
 
+use crate::certificate::{device_certificate, DeviceCertificate};
 use crate::error::SignatureError as E;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cms::cert::CertificateChoices;
@@ -159,6 +160,16 @@ fn verify_with_key(cert: &Certificate, family: Family, hash: Hash, digest: &Dige
 /// The certificate is re-encoded from the parsed message, so it is byte-identical to what the device sent only
 /// when the device encoded it as strict DER (Apple's certificates are).
 pub fn verify_mdm_signature(header_value: &str, body: &[u8]) -> Result<Vec<u8>, E> {
+    verify(header_value, body, false).map(|c| c.der)
+}
+
+/// [`verify_mdm_signature`], and the signer's subject taken from the certificate that was parsed to verify, so the
+/// edge does not parse it a second time.
+pub fn verify_mdm_signer(header_value: &str, body: &[u8]) -> Result<DeviceCertificate, E> {
+    verify(header_value, body, true)
+}
+
+fn verify(header_value: &str, body: &[u8], with_subject: bool) -> Result<DeviceCertificate, E> {
     let header = header_value.trim();
     let raw = if header.bytes().any(|b| b.is_ascii_whitespace()) {
         // Some proxies fold long header values.
@@ -215,5 +226,6 @@ pub fn verify_mdm_signature(header_value: &str, body: &[u8]) -> Result<Vec<u8>, 
     };
 
     verify_with_key(cert, family, hash, &signed, si.signature.as_bytes())?;
-    cert.to_der().map_err(|e| E::Malformed(e.to_string()))
+    let der = cert.to_der().map_err(|e| E::Malformed(e.to_string()))?;
+    Ok(if with_subject { device_certificate(der, cert) } else { DeviceCertificate { der, subject: String::new() } })
 }

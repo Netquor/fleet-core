@@ -23,7 +23,6 @@ axum = "0.8"
 base64 = "0.22"
 bytes = "1"
 futures = "0.3"
-hex = "0.4"
 moka = { version = "0.12", features = ["future"] }
 plist = "1.10"
 serde = { version = "1", features = ["derive"] }
@@ -39,6 +38,11 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 [profile.dev]
 debug = "line-tables-only"
+
+# Dependencies are built optimized even in debug builds: RSA and X.509 in debug mode would otherwise be the
+# bottleneck of every test that signs a request.
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

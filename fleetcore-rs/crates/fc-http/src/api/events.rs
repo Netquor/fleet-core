@@ -1,17 +1,21 @@
 //! EventService: a shard of the outbox as a server stream that stays open.
+//!
+//! A batch may be empty. While nothing happens the stream sends a heartbeat every `HttpConfig::event_heartbeat`
+//! (15 s): an `EventBatch` with no events and the cursor to resume from. A consumer must accept it (it keeps proxies
+//! from closing an idle connection) and may simply ignore it, or store its cursor.
 
 use super::convert::{connect_err, cursor_of, event};
 use crate::Shared;
 use fc_api::connectrpc::error::ConnectError;
 use fc_api::connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream};
 use fc_api::v1::*;
-use fc_app::App;
+use fc_app::{App, EventSignals};
 use fc_domain::event::EVENT_SHARDS;
 use fc_domain::EventKind;
 use futures::stream;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{watch, Notify};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 pub(crate) struct Events(pub Arc<Shared>);
@@ -41,7 +45,7 @@ impl EventService for Events {
         let max_batch = if req.max_batch == 0 { cfg.event_default_batch } else { req.max_batch.min(cfg.event_max_batch) }.max(1);
         let state = Tail {
             app: self.0.app.clone(),
-            shards: self.0.hub.shards(),
+            signals: self.0.app.event_signals(),
             stop: self.0.stop.subscribe(),
             shard: req.shard as u16,
             cursor: after,
@@ -64,7 +68,7 @@ impl EventService for Events {
 /// Everything one open stream owns. It borrows nothing from the request.
 struct Tail {
     app: App,
-    shards: Arc<[Notify]>,
+    signals: Arc<EventSignals>,
     stop: watch::Receiver<bool>,
     shard: u16,
     cursor: Option<(u64, i64)>,
@@ -91,8 +95,8 @@ fn tail(state: Tail) -> impl futures::Stream<Item = Result<EventBatch, ConnectEr
                 return None;
             }
             // Created before the read, so a notification that lands between the read and the wait is not lost.
-            let shards = st.shards.clone();
-            let notified = shards[usize::from(st.shard)].notified();
+            let signals = st.signals.clone();
+            let notified = signals.shard(st.shard).notified();
             tokio::pin!(notified);
 
             match st.app.read_events(st.shard, st.cursor, st.max_batch, &st.kinds).await {

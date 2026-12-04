@@ -1,4 +1,4 @@
-use super::convert::{connect_err, decode_token, encode_token, page_limit, queued_command};
+use super::convert::{connect_err, decode_token, encode_token, page_limit, queued_command, split_page};
 use crate::Shared;
 use fc_api::connectrpc::error::ConnectError;
 use fc_api::connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult};
@@ -62,11 +62,12 @@ impl CommandService for Commands {
         let rows = self
             .0
             .app
-            .list_queue(&EnrollmentId(req.enrollment_id), limit, before, req.include_results)
+            // One row more than the page tells whether there is a next page.
+            .list_queue(&EnrollmentId(req.enrollment_id), limit + 1, before, req.include_results)
             .await
             .map_err(connect_err)?;
-        // A full page may be the last one; the next call then returns an empty page.
-        let next = if rows.len() as i64 >= limit { rows.last().map(|r| encode_token(&r.seq.to_string())) } else { None };
+        let (rows, more) = split_page(rows, limit);
+        let next = if more { rows.last().map(|r| encode_token(&r.seq.to_string())) } else { None };
         Response::ok(ListQueueResponse {
             commands: rows.into_iter().map(queued_command).collect(),
             next_page_token: next.unwrap_or_default(),

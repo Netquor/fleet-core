@@ -1,4 +1,4 @@
-use fleetcore::config::{DbSettings, LogFormat, Settings};
+use fleetcore::config::{DbSettings, Settings};
 use fleetcore::sealer::AesGcmSealer;
 use std::process::ExitCode;
 
@@ -10,26 +10,17 @@ usage: fleetcore [serve | migrate | keygen]
   migrate   run database migrations and exit
   keygen    print a new random master key (FLEETCORE_MASTER_KEY)
 
-Configuration is by environment variables:
-  DATABASE_URL                    PostgreSQL connection string (required)
+Only what the process needs before it can reach the database is configured by environment variables:
+  DATABASE_URL                    PostgreSQL connection string (required); a direct or session-mode connection,
+                                  not PgBouncer in transaction mode (the server uses LISTEN)
   FLEETCORE_API_KEY               management API key, at least 32 characters (required)
   FLEETCORE_MASTER_KEY            base64 of 32 bytes, seals stored secrets (required; see keygen)
   FLEETCORE_LISTEN                address to listen on (default 0.0.0.0:9000)
-  FLEETCORE_DB_MAX_CONNECTIONS    connection pool size (default 20)
-  FLEETCORE_CERT_SOURCE           signature (default) or header:<Header-Name>
-  FLEETCORE_APNS_URL              APNs base URL (default production), or `disabled`
-  FLEETCORE_LOG                   text (default) or json
-  FLEETCORE_EVENT_RETENTION_DAYS  days of events kept (default 7)
-";
+  FLEETCORE_DB_MAX_CONNECTIONS    connections for requests and workers (default 20); one more is opened for LISTEN
+  RUST_LOG                        log level and filters (default info)
 
-fn init_tracing(format: LogFormat) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let b = tracing_subscriber::fmt().with_env_filter(filter);
-    match format {
-        LogFormat::Json => b.json().init(),
-        LogFormat::Text => b.init(),
-    }
-}
+Everything else is a setting stored in the database: list and change them with SettingsService.
+";
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("fleetcore: {msg}");
@@ -45,8 +36,8 @@ async fn main() -> ExitCode {
                 Ok(s) => s,
                 Err(e) => return fail(format!("the configuration is not usable:\n{e}")),
             };
-            init_tracing(settings.log);
-            match fleetcore::serve(settings).await {
+            let logging = fleetcore::logging::init();
+            match fleetcore::serve(settings, &logging).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     tracing::error!("{e:#}");
@@ -59,7 +50,7 @@ async fn main() -> ExitCode {
                 Ok(d) => d,
                 Err(e) => return fail(format!("the configuration is not usable:\n{e}")),
             };
-            init_tracing(LogFormat::Text);
+            let _logging = fleetcore::logging::init();
             let run = async {
                 let pool = fleetcore::connect(&db).await?;
                 fleetcore::migrate(&pool).await

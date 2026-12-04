@@ -154,6 +154,8 @@ async fn a_token_that_changed_since_the_push_is_not_marked_invalid() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reschedule_sets_a_new_due_time_from_now() {
+    // Due rows sit in the shared queue here, so a claiming test running beside this one would take them.
+    let _g = CLAIMS.lock().await;
     let pool = pool().await;
     let mut c = pool.acquire().await.unwrap();
     let (a, b) = (id(&uniq("resched-a")), id(&uniq("resched-b")));

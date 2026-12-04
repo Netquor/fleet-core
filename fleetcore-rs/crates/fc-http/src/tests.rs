@@ -1,7 +1,7 @@
 //! Tests that need no database: the app is built over a pool that never connects, and every request here is
 //! answered before it would have to.
 
-use crate::{build, CertSource, HttpConfig};
+use crate::{build, HttpConfig};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -71,8 +71,9 @@ fn version_call(auth: Option<String>) -> Request<Body> {
 async fn health_is_up_and_readiness_follows_the_database() {
     let r = router();
     assert_eq!(send(&r, Request::get("/healthz").body(Body::empty()).unwrap()).await.0, StatusCode::OK);
-    // The pool cannot connect: not ready.
-    assert_eq!(send(&r, Request::get("/readyz").body(Body::empty()).unwrap()).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    // The pool cannot connect: not ready, and the body says why.
+    let (status, body) = send(&r, Request::get("/readyz").body(Body::empty()).unwrap()).await;
+    assert_eq!((status, body.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "database unavailable"));
 }
 
 #[tokio::test]
@@ -94,58 +95,47 @@ async fn the_management_api_needs_the_key() {
 #[tokio::test]
 async fn the_device_endpoints_do_not_take_the_api_key_and_refuse_without_a_certificate() {
     let r = router();
+    // 400, not 401: a 401 has meaning in the MDM protocol and may make a device unenroll (NanoMDM answers 400 too).
     for uri in ["/mdm", "/checkin"] {
         let req = Request::put(uri).header(header::CONTENT_TYPE, "application/x-apple-aspen-mdm-checkin").body(Body::from("<plist/>")).unwrap();
-        assert_eq!(send(&r, req).await.0, StatusCode::UNAUTHORIZED, "{uri}");
+        assert_eq!(send(&r, req).await.0, StatusCode::BAD_REQUEST, "{uri}");
     }
     // A signature that is not a signature.
     let req = Request::put("/mdm").header("Mdm-Signature", "bm90IGNtcw==").body(Body::from("<plist/>")).unwrap();
-    assert_eq!(send(&r, req).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&r, req).await.0, StatusCode::BAD_REQUEST);
     // Not a device method.
     assert_eq!(send(&r, Request::get("/mdm").body(Body::empty()).unwrap()).await.0, StatusCode::METHOD_NOT_ALLOWED);
 }
 
 #[tokio::test]
-async fn device_bodies_are_limited() {
-    let mut cfg = HttpConfig::new(KEY);
-    cfg.max_body_bytes = 16;
-    let r = router_with(cfg);
+async fn device_bodies_are_limited_by_the_setting() {
+    // The setting's default is 10 MiB; a change is exercised end to end in the fleetcore crate's tests.
+    let r = router();
     // Declared too large.
-    let req = Request::put("/mdm").header(header::CONTENT_LENGTH, "1000").body(Body::from(vec![b'x'; 1000])).unwrap();
+    let req = Request::put("/mdm").header(header::CONTENT_LENGTH, "2000000000").body(Body::from(vec![b'x'; 1000])).unwrap();
     assert_eq!(send(&r, req).await.0, StatusCode::PAYLOAD_TOO_LARGE);
     // Streamed without a declared length.
-    let chunks = futures::stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'x'; 10])), Ok(bytes::Bytes::from(vec![b'x'; 10]))]);
+    let chunks = futures::stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'x'; 6 << 20])), Ok(bytes::Bytes::from(vec![b'x'; 6 << 20]))]);
     let req = Request::put("/mdm").body(Body::from_stream(chunks)).unwrap();
     assert_eq!(send(&r, req).await.0, StatusCode::PAYLOAD_TOO_LARGE);
     // Within the limit it gets as far as the certificate.
     let req = Request::put("/mdm").body(Body::from("tiny")).unwrap();
-    assert_eq!(send(&r, req).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&r, req).await.0, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
-async fn the_header_certificate_source_reads_its_header() {
-    let mut cfg = HttpConfig::new(KEY);
-    cfg.cert_source = CertSource::Header("X-Client-Cert".into());
-    let r = router_with(cfg);
-    let req = Request::put("/mdm").header("X-Client-Cert", "not a certificate").body(Body::from("<plist/>")).unwrap();
-    assert_eq!(send(&r, req).await.0, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn build_refuses_an_empty_key_and_a_bad_header_name() {
+async fn build_refuses_an_empty_key() {
     let pool = PgPoolOptions::new().connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none").unwrap();
     let app = App::new(pool, Arc::new(NoPush), Arc::new(SystemClock), Arc::new(NoSeal), Config::default());
-    assert!(matches!(build(app.clone(), HttpConfig::new("")), Err(crate::BuildError::EmptyApiKey)));
-    let mut cfg = HttpConfig::new(KEY);
-    cfg.cert_source = CertSource::Header("bad header".into());
-    assert!(matches!(build(app, cfg), Err(crate::BuildError::BadCertHeader(_))));
+    assert!(matches!(build(app, HttpConfig::new("")), Err(crate::BuildError::EmptyApiKey)));
 }
 
 #[test]
 fn device_statuses() {
     use crate::device::status_of;
     use fc_app::AppError;
-    assert_eq!(status_of(&AppError::Unauthorized("x".into())), StatusCode::UNAUTHORIZED);
+    // Not 401: see NOT_AUTHENTICATED in device.rs.
+    assert_eq!(status_of(&AppError::Unauthorized("x".into())), StatusCode::BAD_REQUEST);
     assert_eq!(status_of(&AppError::Invalid("x".into())), StatusCode::BAD_REQUEST);
     assert_eq!(status_of(&AppError::Unavailable("x".into())), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(status_of(&AppError::Internal("x".into())), StatusCode::INTERNAL_SERVER_ERROR);

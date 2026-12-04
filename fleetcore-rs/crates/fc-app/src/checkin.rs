@@ -1,6 +1,6 @@
 use crate::app::{case, lock_cert};
 use crate::rules::{self, CertVerdict};
-use crate::{App, AppError, Result};
+use crate::{App, AppError, DeviceCert, Result};
 use fc_domain::{CheckIn, EnrollmentId, Event, EventKind, Identity, Resolved};
 use fc_store::enrollments::{self, AuthenticateInfo, TokenInfo};
 use fc_store::{cert_auth, events};
@@ -26,7 +26,7 @@ impl App {
     /// Events carry the device's plist whole (`raw`), except when it holds a secret that is stored sealed
     /// (TokenUpdate with an UnlockToken, SetBootstrapToken): those carry none, so a secret never sits unsealed in
     /// the event log.
-    pub async fn check_in(&self, identity: &Identity, msg: CheckIn, raw: &[u8], cert_sha256: &[u8; 32]) -> Result<CheckInReply> {
+    pub async fn check_in(&self, identity: &Identity, msg: CheckIn, raw: &[u8], cert: DeviceCert<'_>) -> Result<CheckInReply> {
         let who = identity.resolve()?;
         if let CheckIn::Authenticate { topic, serial_number, model, os_version, device_name } = &msg {
             let info = AuthenticateInfo {
@@ -36,10 +36,10 @@ impl App {
                 os_version: os_version.as_deref(),
                 device_name: device_name.as_deref(),
             };
-            self.authenticate(&who, &info, raw, cert_sha256).await?;
+            self.authenticate(&who, &info, raw, cert).await?;
             return Ok(CheckInReply::Empty);
         }
-        self.authorize_known(who.parent.as_ref().unwrap_or(&who.id), cert_sha256).await?;
+        self.authorize_known(who.parent.as_ref().unwrap_or(&who.id), cert).await?;
         self.touch(&who.id);
         let id = &who.id;
         match msg {
@@ -99,7 +99,7 @@ impl App {
     ///
     /// The certificate becomes the device's only one: a new Authenticate starts the enrollment afresh, so
     /// certificates the device authenticated with before stop being accepted (on every instance, at once).
-    async fn authenticate(&self, who: &Resolved, info: &AuthenticateInfo<'_>, raw: &[u8], cert: &[u8; 32]) -> Result<()> {
+    async fn authenticate(&self, who: &Resolved, info: &AuthenticateInfo<'_>, raw: &[u8], cert: DeviceCert<'_>) -> Result<()> {
         let device = who.parent.as_ref().unwrap_or(&who.id);
         if !who.kind.is_device_channel() {
             // A user channel never authenticates on its own: it rides on its device's certificate.
@@ -110,8 +110,8 @@ impl App {
         let policies = self.policies();
         let mut tx = self.inner.pool.begin().await?;
         if who.kind.is_device_channel() {
-            lock_cert(&mut tx, cert).await?;
-            let facts = cert_auth::facts(&mut tx, device, cert).await?;
+            lock_cert(&mut tx, cert.sha256).await?;
+            let facts = cert_auth::facts(&mut tx, device, cert.sha256).await?;
             match rules::certificate_verdict(&policies, &case(&facts, true)) {
                 CertVerdict::Accept | CertVerdict::AcceptAndAssociate => {}
                 refused => {
@@ -122,7 +122,7 @@ impl App {
         }
         enrollments::authenticate(&mut tx, who, info).await?;
         if who.kind.is_device_channel() {
-            cert_auth::replace(&mut tx, device, cert).await?;
+            cert_auth::replace(&mut tx, device, cert.sha256).await?;
         }
         events::append(&mut tx, &event(EventKind::Authenticate, &who.id, serde_json::json!({}), Some(raw))).await?;
         tx.commit().await?;

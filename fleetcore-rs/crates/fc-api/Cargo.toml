@@ -3,7 +3,7 @@ name = "fc-api"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
-rust-version = "1.88"
+rust-version.workspace = true
 description = "Generated protobuf and Connect code for the fleetcore management API"
 
 [dependencies]

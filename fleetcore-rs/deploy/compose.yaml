@@ -36,9 +36,11 @@ services:
       FLEETCORE_API_KEY: ${FLEETCORE_API_KEY:?set FLEETCORE_API_KEY in deploy/.env}
       FLEETCORE_MASTER_KEY: ${FLEETCORE_MASTER_KEY:?set FLEETCORE_MASTER_KEY in deploy/.env}
       FLEETCORE_LISTEN: 0.0.0.0:9000
-      # Turns off real Apple push for a local trial, so no wake-ups are sent to devices.
-      # Remove this line for real use.
-      FLEETCORE_APNS_URL: disabled
+      # Everything else is a setting stored in the database. For a local trial, turn Apple push off once the stack is
+      # up, so no wake-ups are sent (they wait in the queue, and are sent when you turn it back on):
+      #   curl -sS -X POST http://127.0.0.1:9000/fleetcore.v1.SettingsService/Update \
+      #     -H "Authorization: Bearer $FLEETCORE_API_KEY" -H "Content-Type: application/json" \
+      #     -d '{"changes":[{"key":"push.enabled","valueJson":"false"}]}'
 
 volumes:
   pgdata:

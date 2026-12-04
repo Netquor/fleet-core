@@ -10,8 +10,8 @@ mod error;
 mod signature;
 mod wire;
 
-pub use certificate::{cert_from_header, cert_sha256, key_matches_cert, push_topic, CertInfo};
+pub use certificate::{cert_from_header, cert_sha256, device_cert_from_header, key_matches_cert, push_topic, CertInfo, DeviceCertificate};
 pub use checkin::{bootstrap_token_response, decode_checkin, decode_report, get_token_response};
 pub use command::{build_command, command_meta};
 pub use error::{CertError, DecodeError, SignatureError};
-pub use signature::verify_mdm_signature;
+pub use signature::{verify_mdm_signature, verify_mdm_signer};

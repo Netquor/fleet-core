@@ -107,6 +107,29 @@ fn pem_to_der(pem: &[u8]) -> Result<Vec<u8>, CertError> {
 /// (nginx `$ssl_client_escaped_cert`, Caddy, HAProxy) and the RFC 9440 `:base64:` form. The result is checked to
 /// be an X.509 certificate.
 pub fn cert_from_header(value: &str) -> Result<Vec<u8>, CertError> {
+    header_cert(value).map(|(der, _)| der)
+}
+
+/// A device's identity certificate as the edge needs it: its DER (for the hash that identifies it) and its subject
+/// (for a person to read, when a request is kept for review).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceCertificate {
+    pub der: Vec<u8>,
+    /// The subject as RFC 4514 text, for example `CN=device 1234`.
+    pub subject: String,
+}
+
+pub(crate) fn device_certificate(der: Vec<u8>, cert: &Certificate) -> DeviceCertificate {
+    DeviceCertificate { der, subject: cert.tbs_certificate.subject.to_string() }
+}
+
+/// [`cert_from_header`], with the subject taken from the certificate that was parsed to check it.
+pub fn device_cert_from_header(value: &str) -> Result<DeviceCertificate, CertError> {
+    let (der, cert) = header_cert(value)?;
+    Ok(device_certificate(der, &cert))
+}
+
+fn header_cert(value: &str) -> Result<(Vec<u8>, Certificate), CertError> {
     let value = value.trim();
     if value.is_empty() {
         return Err(CertError::Empty);
@@ -116,8 +139,8 @@ pub fn cert_from_header(value: &str) -> Result<Vec<u8>, CertError> {
     } else {
         pem_to_der(&percent_decode(value))?
     };
-    parse_der(&der)?;
-    Ok(der)
+    let cert = parse_der(&der)?;
+    Ok((der, cert))
 }
 
 /// Reads the APNs topic and expiry from a push certificate in PEM. The topic is the subject's UID attribute and

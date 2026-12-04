@@ -127,27 +127,32 @@ async fn exceptions_list_by_state_with_keyset_paging() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn facts_gather_what_the_rules_need_in_one_statement() {
+    // It records an exception, which `decide` with all pending in the other tests would otherwise decide under its feet.
+    let _t = TURN.lock().await;
     let pool = pool().await;
     let mut c = pool.acquire().await.unwrap();
     let (a, b) = (uniq("f-a"), uniq("f-b"));
+    // Certificates no earlier run of this test left on record.
+    let (cert_a, cert_other) = (format!("cert-a-{a}").into_bytes(), format!("cert-other-{a}").into_bytes());
+    let (cert_a, cert_other) = (&cert_a[..], &cert_other[..]);
     seed(&pool, &[id(&a)]).await;
-    cert_auth::associate(&mut c, &id(&a), b"cert-a").await.unwrap();
-    cert_auth::associate(&mut c, &id(&b), b"cert-a").await.unwrap_err(); // b is not an enrollment: the foreign key says so
+    cert_auth::associate(&mut c, &id(&a), cert_a).await.unwrap();
+    cert_auth::associate(&mut c, &id(&b), cert_a).await.unwrap_err(); // b is not an enrollment: the foreign key says so
 
-    let f = cert_auth::facts(&mut c, &id(&a), b"cert-a").await.unwrap();
+    let f = cert_auth::facts(&mut c, &id(&a), cert_a).await.unwrap();
     assert_eq!((f.enrolled, f.on_record, f.has_any, f.others.len(), f.decision), (true, true, true, 0, None));
 
     seed(&pool, &[id(&b)]).await;
-    cert_auth::associate(&mut c, &id(&b), b"cert-a").await.unwrap();
-    let f = cert_auth::facts(&mut c, &id(&a), b"cert-a").await.unwrap();
+    cert_auth::associate(&mut c, &id(&b), cert_a).await.unwrap();
+    let f = cert_auth::facts(&mut c, &id(&a), cert_a).await.unwrap();
     assert_eq!(f.others, vec![id(&b)]);
-    let f = cert_auth::facts(&mut c, &id(&a), b"cert-other").await.unwrap();
+    let f = cert_auth::facts(&mut c, &id(&a), cert_other).await.unwrap();
     assert_eq!((f.on_record, f.has_any, f.others.len()), (false, true, 0));
-    let f = cert_auth::facts(&mut c, &id("nobody-f"), b"cert-a").await.unwrap();
+    let f = cert_auth::facts(&mut c, &id("nobody-f"), cert_a).await.unwrap();
     assert_eq!((f.enrolled, f.on_record, f.has_any, f.others.len()), (false, false, false, 2));
 
-    let rec = x::record(&mut c, &id(&a), b"cert-other", "", ExceptionReason::CertificateInUse, &[]).await.unwrap().unwrap();
-    assert_eq!(cert_auth::facts(&mut c, &id(&a), b"cert-other").await.unwrap().decision, Some(ExceptionState::Pending));
+    let rec = x::record(&mut c, &id(&a), cert_other, "", ExceptionReason::CertificateInUse, &[]).await.unwrap().unwrap();
+    assert_eq!(cert_auth::facts(&mut c, &id(&a), cert_other).await.unwrap().decision, Some(ExceptionState::Pending));
     x::decide(&mut c, Target::Ids(&[rec.id]), Decision::Approve, "", "t").await.unwrap();
-    assert_eq!(cert_auth::facts(&mut c, &id(&a), b"cert-other").await.unwrap().decision, Some(ExceptionState::Approved));
+    assert_eq!(cert_auth::facts(&mut c, &id(&a), cert_other).await.unwrap().decision, Some(ExceptionState::Approved));
 }

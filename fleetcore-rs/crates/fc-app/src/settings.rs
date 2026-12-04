@@ -51,6 +51,9 @@ pub enum DefaultValue {
     Str(&'static str),
 }
 
+/// Checks the shape of a string setting; the error says what is wrong.
+pub type ShapeCheck = fn(&str) -> std::result::Result<(), &'static str>;
+
 /// A setting: its key, type, default and limits.
 #[derive(Debug, Clone, Copy)]
 pub struct SettingDef {
@@ -63,8 +66,12 @@ pub struct SettingDef {
     pub allowed: &'static [&'static str],
     pub min: Option<i64>,
     pub max: Option<i64>,
+    /// For an enum: values that are recognized but cannot be chosen yet. They are refused with a message that says so.
+    pub not_yet: &'static [&'static str],
     /// For a string: it must start with one of these (empty: anything).
     pub prefixes: &'static [&'static str],
+    /// For a string: a further check of its shape; the error says what is wrong.
+    pub check: Option<ShapeCheck>,
     /// A change takes effect only after instances restart.
     pub restart_required: bool,
     /// Its value is left out of events.
@@ -75,7 +82,11 @@ const MAX_STRING: usize = 2048;
 
 impl SettingDef {
     const fn base(key: &'static str, ty: SettingType, default: DefaultValue, description: &'static str) -> Self {
-        Self { key, ty, default, description, allowed: &[], min: None, max: None, prefixes: &[], restart_required: false, sensitive: false }
+        Self { key, ty, default, description, allowed: &[], min: None, max: None, not_yet: &[], prefixes: &[], check: None, restart_required: false, sensitive: false }
+    }
+
+    const fn boolean(key: &'static str, default: bool, description: &'static str) -> Self {
+        Self::base(key, SettingType::Bool, DefaultValue::Bool(default), description)
     }
 
     const fn int(key: &'static str, default: i64, min: i64, max: i64, description: &'static str) -> Self {
@@ -96,6 +107,14 @@ impl SettingDef {
 
     const fn restart(self) -> Self {
         Self { restart_required: true, ..self }
+    }
+
+    const fn not_yet(self, values: &'static [&'static str]) -> Self {
+        Self { not_yet: values, ..self }
+    }
+
+    const fn checked(self, check: ShapeCheck) -> Self {
+        Self { check: Some(check), ..self }
     }
 
     const fn starting_with(self, prefixes: &'static [&'static str]) -> Self {
@@ -153,15 +172,28 @@ impl SettingDef {
             },
             SettingType::String => match v.as_str() {
                 Some(s) if !s.is_empty() && s.len() <= MAX_STRING && (self.prefixes.is_empty() || self.prefixes.iter().any(|p| s.starts_with(p))) => {
-                    Ok(())
+                    match self.check.map(|check| check(s)) {
+                        Some(Err(why)) => Err(format!("setting {}: {s:?} is not valid; {why}", self.key)),
+                        _ => Ok(()),
+                    }
                 }
                 _ => bad(),
             },
             SettingType::Enum => match v.as_str() {
                 Some(s) if self.allowed.contains(&s) => Ok(()),
+                Some(s) if self.not_yet.contains(&s) => Err(format!("setting {}: {s:?} is not available yet; {}", self.key, self.requirement())),
                 _ => bad(),
             },
         }
+    }
+}
+
+/// A header name as the settings take it: letters, digits and hyphens.
+fn header_name(s: &str) -> std::result::Result<(), &'static str> {
+    if s.len() <= 100 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        Ok(())
+    } else {
+        Err("use a header name of letters, digits and hyphens, for example X-Client-Cert")
     }
 }
 
@@ -208,10 +240,18 @@ pub static DEFINITIONS: &[SettingDef] = &[
     SettingDef::choice(
         "device.cert_source",
         "signature",
-        &["signature", "header", "mtls"],
-        "Where a device request carries its identity certificate: signature (the Mdm-Signature header), header (a proxy \
-         passes the client certificate in a header) or mtls (fleetcore ends TLS itself).",
-    ),
+        &["signature", "header"],
+        "Where a device request carries its identity certificate: signature (the Mdm-Signature header) or header (a proxy \
+         that ended TLS passes the client certificate in the header named by device.cert_header). mtls (fleetcore ends \
+         TLS itself) is not available yet.",
+    )
+    .not_yet(&["mtls"]),
+    SettingDef::text(
+        "device.cert_header",
+        "X-Client-Cert",
+        "The header a proxy passes the client certificate in (URL-escaped PEM, or RFC 9440 base64) when device.cert_source is header.",
+    )
+    .checked(header_name),
     SettingDef::int(
         "device.max_body_bytes",
         10_485_760,
@@ -238,12 +278,23 @@ pub static DEFINITIONS: &[SettingDef] = &[
         "An enabled device that has had a command waiting longer than this is woken again, and again at this interval \
          while the command waits. 0 turns it off.",
     ),
-    SettingDef::text("push.apns_url", "https://api.push.apple.com", "The APNs endpoint wake-ups are sent to.")
-        .starting_with(&["https://", "http://"])
-        .restart(),
+    SettingDef::boolean(
+        "push.enabled",
+        true,
+        "Whether wake-ups are sent. When false they stay queued and nothing is sent; turning it on again sends them. Use it to \
+         run without Apple push, for example on a trial.",
+    ),
+    SettingDef::text("push.apns_url", "https://api.push.apple.com", "The APNs endpoint wake-ups are sent to. A change applies to the next wake-up.")
+        .starting_with(&["https://", "http://"]),
     SettingDef::seconds("housekeeping.interval_seconds", 3600, 10, 86_400, "How often one instance creates and drops event partitions and prunes old idempotency keys."),
     SettingDef::int("idempotency.retention_days", 7, 1, 365, "How many days a management call's idempotency key is remembered."),
-    SettingDef::choice("log.format", "json", &["json", "text"], "How the process writes its logs.").restart(),
+    SettingDef::choice(
+        "log.format",
+        "text",
+        &["json", "text"],
+        "How the process writes its logs. Logs are text until the settings are read at start; a change applies at the next start.",
+    )
+    .restart(),
 ];
 
 pub fn definition(key: &str) -> Option<&'static SettingDef> {
@@ -307,6 +358,8 @@ pub struct Settings {
     /// `idempotency.retention_days`
     pub idempotency_retention: Duration,
     cert_source: String,
+    cert_header: String,
+    push_enabled: bool,
     max_body_bytes: u64,
     apns_url: String,
     log_format: String,
@@ -359,16 +412,28 @@ impl Settings {
             housekeeping_interval: dur("housekeeping.interval_seconds", cfg.housekeeping_interval, 1),
             idempotency_retention: dur("idempotency.retention_days", cfg.idempotency_retention, 86_400),
             cert_source: text("device.cert_source"),
+            cert_header: text("device.cert_header"),
+            push_enabled: values["push.enabled"].as_bool().unwrap_or(true),
             max_body_bytes: int("device.max_body_bytes") as u64,
-            apns_url: text("push.apns_url"),
+            apns_url: text("push.apns_url").trim_end_matches('/').to_owned(),
             log_format: text("log.format"),
             values,
         }
     }
 
-    /// `device.cert_source`: `signature`, `header` or `mtls`.
+    /// `device.cert_source`: `signature` or `header`.
     pub fn cert_source(&self) -> &str {
         &self.cert_source
+    }
+
+    /// `device.cert_header`: the header the certificate is read from when the source is `header`.
+    pub fn cert_header(&self) -> &str {
+        &self.cert_header
+    }
+
+    /// `push.enabled`
+    pub fn push_enabled(&self) -> bool {
+        self.push_enabled
     }
 
     /// `device.max_body_bytes`
@@ -461,6 +526,12 @@ impl App {
         self.inner.settings.load_full()
     }
 
+    /// Counts snapshot changes: it ticks each time the settings are (re)loaded. A subscriber compares what it cares
+    /// about with [`App::settings`] when it ticks (the binary rebuilds its APNs client this way).
+    pub fn settings_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.settings_version.subscribe()
+    }
+
     /// One setting's value in effect, by key.
     pub fn setting(&self, key: &str) -> Option<Value> {
         self.inner.settings.load().get(key).cloned()
@@ -473,7 +544,12 @@ impl App {
             let mut c = self.inner.pool.acquire().await?;
             store::load_all(&mut c).await?
         };
-        self.inner.settings.store(Arc::new(Settings::build(&self.inner.cfg, &stored)));
+        let new = Arc::new(Settings::build(&self.inner.cfg, &stored));
+        let old = self.inner.settings.swap(new.clone());
+        if new.push_enabled && !old.push_enabled {
+            // Wake-ups queued while push was off go out now, not at the next poll.
+            self.inner.push_wake.notify_one();
+        }
         self.inner.settings_loaded.store(true, Ordering::Release);
         self.inner.settings_version.send_modify(|v| *v += 1);
         Ok(())
@@ -603,9 +679,37 @@ mod tests {
         let d = def("push.apns_url");
         assert_eq!(d.validate(&json!("https://api.sandbox.push.apple.com")), Ok(()));
         assert!(d.validate(&json!("ftp://x")).unwrap_err().contains("https://"));
+        let h = def("device.cert_header");
+        assert_eq!(h.validate(&json!("X-Client-Cert")), Ok(()));
+        for bad in [json!("bad header"), json!("x:y"), json!("")] {
+            assert!(h.validate(&bad).is_err(), "{bad}");
+        }
+        assert!(h.validate(&json!("a b")).unwrap_err().contains("letters, digits and hyphens"));
         assert!(d.validate(&json!("")).is_err());
         assert!(d.validate(&json!(5)).is_err());
         assert!(d.validate(&json!(format!("https://{}", "a".repeat(3000)))).is_err());
+    }
+
+    #[test]
+    fn mtls_is_known_but_not_available() {
+        let d = def("device.cert_source");
+        assert_eq!(d.validate(&json!("signature")), Ok(()));
+        assert_eq!(d.validate(&json!("header")), Ok(()));
+        let e = d.validate(&json!("mtls")).unwrap_err();
+        assert!(e.contains("device.cert_source") && e.contains("not available yet") && e.contains("signature, header"), "{e}");
+        assert!(!d.allowed.contains(&"mtls"));
+    }
+
+    #[test]
+    fn push_can_be_turned_off_and_the_url_is_live() {
+        let s = Settings::build(&Config::default(), &[]);
+        assert!(s.push_enabled());
+        assert_eq!(s.cert_header(), "X-Client-Cert");
+        let s = Settings::build(&Config::default(), &[stored("push.enabled", json!(false)), stored("push.apns_url", json!("http://127.0.0.1:2197/"))]);
+        assert!(!s.push_enabled());
+        assert_eq!(s.apns_url(), "http://127.0.0.1:2197");
+        assert!(!def("push.apns_url").restart_required);
+        assert!(def("log.format").restart_required);
     }
 
     #[test]
@@ -670,6 +774,6 @@ mod tests {
         assert!(push.iter().all(|i| i.key.starts_with("push.")));
         let batch = push.iter().find(|i| i.key == "push.batch").unwrap();
         assert_eq!((&batch.value, &batch.default, batch.is_default, batch.updated_by.as_str()), (&json!(9), &json!(500), false, "t"));
-        assert!(push.iter().find(|i| i.key == "push.apns_url").unwrap().restart_required);
+        assert!(push.iter().all(|i| !i.restart_required));
     }
 }

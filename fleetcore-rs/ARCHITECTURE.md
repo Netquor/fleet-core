@@ -55,7 +55,7 @@ Every request can be answered by any instance. What makes that true:
 - **No leader on the request path.** A device request reads and writes Postgres and nothing else.
 - **Shared work is claimed, not assigned.** Background work (wake-ups in `push_queue`, later the reconciler) is taken in batches with `SELECT ... FOR UPDATE SKIP LOCKED`. Two instances never take the same row, and a crashed instance's rows are taken by another.
 - **The few single-runner jobs use a lease** (`leases` table): partition housekeeping and Apple syncs. With one instance it always holds the lease.
-- **Instances wake each other with `LISTEN/NOTIFY`** (`fleetcore_events` when events are written, so open streams send them at once). A missed notification costs a poll interval, never correctness.
+- **Instances wake each other with `LISTEN/NOTIFY`**, over one `LISTEN` connection per process that `fc-app` owns (see "Staying in step across instances"). A missed notification costs a poll interval, never correctness.
 - **In-process caches hold only what is safe to be stale for a moment** (certificate hash to enrollment, push certificate), each with a short lifetime.
 
 A single native binary needs `DATABASE_URL` and nothing else; it runs its own migrations at start.
@@ -67,17 +67,22 @@ A single native binary needs `DATABASE_URL` and nothing else; it runs its own mi
 - **`last_seen_at` is written in batches.** Each instance collects the enrollments it saw and flushes them every few seconds in one statement, so a check-in storm is not a write storm.
 - **Wake-ups go through `push_queue`**, drained with bounded concurrency over a pool of HTTP/2 connections to APNs, with jitter after an outage so a recovering system is not hit by everyone at once.
 - **The event log is partitioned by day.** Retention is dropping a partition. It is split into 64 shards by device, so a consumer handles shards in parallel while one device's events stay in order.
-- **Connections are bounded.** Each instance has a fixed pool; with many instances put PgBouncer (transaction mode) in front.
+- **Connections are bounded.** Each instance has a fixed pool (`FLEETCORE_DB_MAX_CONNECTIONS` for requests and workers, plus the one connection the process holds for `LISTEN`). With many instances put a pooler in front for requests, but note that `LISTEN` needs a session that lasts: the listener must reach PostgreSQL directly or through a pooler in session mode, never PgBouncer in transaction mode.
 
 ## Settings
 
-Only what the process needs before it can reach the database comes from the environment: `DATABASE_URL`, `FLEETCORE_MASTER_KEY`, `FLEETCORE_LISTEN` and the first API key. Everything else is a setting: a row in `settings`, read and changed through `SettingsService`, with a built-in default when no row exists. There is no settings file.
+Only what the process needs before it can reach the database comes from the environment: `DATABASE_URL`, `FLEETCORE_DB_MAX_CONNECTIONS`, `FLEETCORE_LISTEN`, `FLEETCORE_API_KEY`, `FLEETCORE_MASTER_KEY` (and `RUST_LOG`, read by the logger). Everything else is a setting: a row in `settings`, read and changed through `SettingsService`, with a built-in default when no row exists. There is no settings file.
 
 - Each setting is defined once in `fc-app` (key, type, default, description, allowed values, whether a restart is needed). Validation is a pure function. An update is all or nothing.
 - Every instance holds a snapshot of the settings in memory. A change sends `NOTIFY fleetcore_settings`; every instance reloads within moments. Use cases and workers read the snapshot, never the table, so a setting costs nothing on the request path.
 - Changes record who made them (the `X-Actor` header of the management call).
+- The binary reads the settings before it serves anything. The device endpoints read `device.cert_source`, `device.cert_header` and `device.max_body_bytes` from the snapshot on every request, so a change applies on the next request. The APNs client is built from `push.apns_url` and rebuilt when it changes; `push.enabled` false makes the push worker claim nothing, so wake-ups stay queued and go out when it is true again.
+- `log.format` lives in the database but logging starts before the database is reached, so the process logs text to stderr until the settings are loaded and then installs the configured format. It is read once, at start (`restart_required`).
+- `device.cert_source` offers `signature` and `header`. `mtls` is a known name that is refused as not available yet.
 
 ## Staying in step across instances
+
+Each process holds one `LISTEN` connection, owned by `fc-app`'s listener task; the HTTP edge does not open another. The listener hears `fleetcore_invalidate`, `fleetcore_settings`, `fleetcore_events` (it wakes the open event streams of that shard through `App::event_signals`) and a periodic heartbeat that tells a quiet connection from a dead one. `/readyz` is 503 while this listener is not connected (and while the database does not answer), and says which. `LISTEN` needs a session that lasts, so the connection must reach PostgreSQL directly or through a pooler in session mode, not through PgBouncer in transaction mode.
 
 Anything an instance caches from the database is dropped by notification, not left to expire. A transaction that revokes something (forgetting an enrollment, a check-out, a new Authenticate, a decision on a certificate exception) sends `NOTIFY fleetcore_invalidate` with the enrollment id; Postgres delivers it to every instance when the transaction commits, and each drops its cached entries for that enrollment. While an instance's listener connection is down it does not use the cache at all, and when the connection comes back it empties the cache and reloads settings. So the cache never decides anything the database would not, and a lost notification cannot leave a revoked device accepted. No broker is involved: Postgres is already the one thing every instance shares.
 
@@ -85,7 +90,7 @@ Anything an instance caches from the database is dropped by notification, not le
 
 By default one certificate serves one device, and a device is only accepted with a certificate on record for it. Two situations break that: a certificate that already serves another device (a shared identity in a hand-made profile, a device restored from another's backup, a migration), and an enrolled device with no certificate on record (enrollments imported from another server). What happens is a setting for each (`auth.duplicate_certificates`, `auth.missing_certificate`): `refuse`, `review` (the default) or `allow`.
 
-With `review` the request is refused and recorded in `cert_exceptions`, once per device and certificate, with a count and the devices in conflict. `CertExceptionService` lists them and approves or denies one, several or all pending. The device's next attempt after an approval is accepted and the certificate is put on record, so it is not asked again. Recording is throttled so a device that retries in a loop is not a write per request.
+A refused request is answered 400, not 401: a 401 has meaning in the MDM protocol and may make a device unenroll, so NanoMDM answers 400 for a missing or refused certificate and so does fleetcore. With `review` the request is refused and recorded in `cert_exceptions`, once per device and certificate, with a count and the devices in conflict. `CertExceptionService` lists them and approves or denies one, several or all pending. The device's next attempt after an approval is accepted and the certificate is put on record, so it is not asked again. Recording is throttled so a device that retries in a loop is not a write per request. The edge passes the certificate's subject with the request (`fc_app::DeviceCert`), taken from the certificate it already parsed to verify the request, and it is stored with the exception so a person can tell what they are deciding.
 
 ## The event feed
 
@@ -103,7 +108,7 @@ ORDER BY txid, seq
 LIMIT $4
 ```
 
-The cursor is the pair `(txid, seq)`. Delivery is at least once; a consumer stores the cursor in the same transaction in which it handles a batch, which makes handling effectively exactly once.
+The cursor is the pair `(txid, seq)`. A stream that has nothing to send emits a heartbeat batch every 15 seconds: no events, and the cursor to resume from. Consumers must accept an empty batch. Delivery is at least once; a consumer stores the cursor in the same transaction in which it handles a batch, which makes handling effectively exactly once.
 
 `sqlx` has no `xid8` type: read it as `txid::text` and parse to `u64`; bind it as text and cast `::text::xid8`.
 
@@ -111,7 +116,7 @@ Day partitions must exist before rows arrive (rows that land in `events_default`
 
 ## Device authentication
 
-A device request carries the device's identity certificate one of three ways (`FLEETCORE_CERT_SOURCE`): `signature` (the `Mdm-Signature` header, a detached CMS signature over the body; the default, and what works behind any proxy), `header` (a proxy passes the client certificate in a header), or `mtls` (fleetcore ends TLS itself). On Authenticate the certificate's SHA-256 is recorded for the enrollment (`cert_auth`); every later request must come from a certificate on record for that enrollment. Whether the certificate chains to fleetcore's own authority is checked once the SCEP authority exists (milestone 2).
+A device request carries the device's identity certificate one of two ways, chosen by the `device.cert_source` setting: `signature` (the `Mdm-Signature` header, a detached CMS signature over the body; the default, and what works behind any proxy) or `header` (a proxy passes the client certificate in the header named by `device.cert_header`). `mtls` (fleetcore ends TLS itself) is not available yet. On Authenticate the certificate's SHA-256 is recorded for the enrollment (`cert_auth`); every later request must come from a certificate on record for that enrollment. A missing, invalid or refused certificate is answered 400 (see "Certificate exceptions"). Whether the certificate chains to fleetcore's own authority is checked once the SCEP authority exists (milestone 2).
 
 ## Milestones
 

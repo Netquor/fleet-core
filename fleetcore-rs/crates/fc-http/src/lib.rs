@@ -6,17 +6,15 @@
 mod api;
 mod config;
 mod device;
-mod hub;
 
-pub use config::{CertSource, HttpConfig};
+pub use config::HttpConfig;
 
 use axum::extract::State;
-use axum::http::{HeaderName, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{get, put};
 use axum::Router;
 use fc_app::App;
-use hub::EventHub;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -25,24 +23,14 @@ use tokio::sync::watch;
 pub enum BuildError {
     #[error("the management API key is empty: set FLEETCORE_API_KEY")]
     EmptyApiKey,
-    #[error("{0:?} is not a valid HTTP header name")]
-    BadCertHeader(String),
-}
-
-/// How device certificates are read, resolved once at build time.
-pub(crate) enum DeviceCert {
-    Signature,
-    Header(HeaderName),
 }
 
 /// What every handler shares.
 pub(crate) struct Shared {
     pub app: App,
     pub cfg: HttpConfig,
-    pub cert: DeviceCert,
     /// SHA-256 of the API key: comparing digests keeps the comparison constant-time whatever the lengths.
     pub key_digest: [u8; 32],
-    pub hub: EventHub,
     pub stop: watch::Sender<bool>,
 }
 
@@ -61,23 +49,18 @@ impl Http {
     }
 }
 
-/// Builds the router. Must be called inside a Tokio runtime: it starts the event listener, which stops when the
-/// last clone of the router is dropped.
+/// Builds the router. Open event streams wait on the app's own notification listener ([`App::event_signals`]), so
+/// this starts nothing; call `App::reload_settings` before serving, and run the app's listener
+/// (`App::spawn_background`) or event streams only see new events at their poll interval.
 pub fn build(app: App, cfg: HttpConfig) -> Result<Http, BuildError> {
     if cfg.api_key.is_empty() {
         return Err(BuildError::EmptyApiKey);
     }
-    let cert = match &cfg.cert_source {
-        CertSource::Signature => DeviceCert::Signature,
-        CertSource::Header(n) => DeviceCert::Header(HeaderName::from_bytes(n.as_bytes()).map_err(|_| BuildError::BadCertHeader(n.clone()))?),
-    };
     let (stop, _) = watch::channel(false);
     let shared = Arc::new(Shared {
         key_digest: Sha256::digest(cfg.api_key.as_bytes()).into(),
-        hub: EventHub::start(app.pool().clone()),
         app,
         cfg,
-        cert,
         stop,
     });
     let router = Router::new()
@@ -95,20 +78,29 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-/// Ready when the database answers a trivial query in time.
+/// Ready when the database answers a trivial query in time and the notification listener is connected. A
+/// device request would still be answered without the listener (the certificate cache is simply not used), but an
+/// instance that cannot hear the others should not be sent traffic by a load balancer; the body says which of the
+/// two is wrong.
 async fn readyz(State(s): State<Arc<Shared>>) -> (StatusCode, &'static str) {
     let probe = sqlx::query("SELECT 1").execute(s.app.pool());
     match tokio::time::timeout(s.cfg.ready_timeout, probe).await {
-        Ok(Ok(_)) => (StatusCode::OK, "ready"),
+        Ok(Ok(_)) => {}
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "not ready: the database failed the probe");
-            (StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
+            return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
         }
         Err(_) => {
             tracing::warn!("not ready: the database probe timed out");
-            (StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
+            return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
         }
     }
+    let listener = s.app.listener_status();
+    if !listener.connected {
+        tracing::warn!(last_error = ?listener.last_error, "not ready: the notification listener is not connected");
+        return (StatusCode::SERVICE_UNAVAILABLE, "notification listener not connected");
+    }
+    (StatusCode::OK, "ready")
 }
 
 #[cfg(test)]

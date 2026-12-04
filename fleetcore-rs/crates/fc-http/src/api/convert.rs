@@ -112,6 +112,15 @@ pub(crate) fn page_limit(requested: u32) -> i64 {
     }
 }
 
+/// Splits what a list call returned when it was asked for one row more than the page: the page, and whether
+/// another page follows. The last page therefore has no next token.
+pub(crate) fn split_page<T>(mut rows: Vec<T>, limit: i64) -> (Vec<T>, bool) {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    (rows, more)
+}
+
 /// A page token is opaque to callers: base64 of the keyset value.
 pub(crate) fn encode_token(keyset: &str) -> String {
     URL_SAFE_NO_PAD.encode(keyset.as_bytes())
@@ -147,6 +156,13 @@ mod tests {
         assert_eq!(page_limit(0), 100);
         assert_eq!(page_limit(7), 7);
         assert_eq!(page_limit(1_000_000), 1000);
+    }
+
+    #[test]
+    fn the_last_page_has_no_next_page() {
+        assert_eq!(split_page(vec![1, 2, 3], 3), (vec![1, 2, 3], false), "a full last page is the last page");
+        assert_eq!(split_page(vec![1, 2, 3, 4], 3), (vec![1, 2, 3], true));
+        assert_eq!(split_page(Vec::<i32>::new(), 3), (vec![], false));
     }
 
     #[test]

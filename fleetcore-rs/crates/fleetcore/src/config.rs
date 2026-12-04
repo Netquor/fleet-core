@@ -1,25 +1,13 @@
 //! Configuration from environment variables, all validated up front so a mistake is reported in full, in words,
 //! before anything starts.
+//!
+//! Only what the process needs before it can reach the database is read here: `DATABASE_URL`,
+//! `FLEETCORE_DB_MAX_CONNECTIONS`, `FLEETCORE_LISTEN`, `FLEETCORE_API_KEY` and `FLEETCORE_MASTER_KEY` (and
+//! `RUST_LOG`, which the logger reads). Everything else is a setting in the database.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use fc_http::CertSource;
 use std::net::SocketAddr;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogFormat {
-    Text,
-    Json,
-}
-
-/// Where wake-ups go.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Apns {
-    /// APNs at this base URL (production unless overridden).
-    Url(String),
-    /// No wake-ups are sent (they are logged as failed and dropped after a few tries).
-    Disabled,
-}
 
 /// What `migrate` needs.
 #[derive(Debug, Clone)]
@@ -34,10 +22,6 @@ pub struct Settings {
     pub listen: SocketAddr,
     pub api_key: String,
     pub master_key: [u8; 32],
-    pub cert_source: CertSource,
-    pub apns: Apns,
-    pub log: LogFormat,
-    pub event_retention_days: u64,
 }
 
 impl std::fmt::Debug for Settings {
@@ -47,10 +31,6 @@ impl std::fmt::Debug for Settings {
             .field("listen", &self.listen)
             .field("api_key", &"<redacted>")
             .field("master_key", &"<redacted>")
-            .field("cert_source", &self.cert_source)
-            .field("apns", &self.apns)
-            .field("log", &self.log)
-            .field("event_retention_days", &self.event_retention_days)
             .finish()
     }
 }
@@ -156,37 +136,8 @@ impl Settings {
             },
         };
 
-        let cert_source = match get(env, "FLEETCORE_CERT_SOURCE") {
-            None => CertSource::Signature,
-            Some(v) => CertSource::parse(&v).unwrap_or_else(|e| {
-                errors.push(format!("FLEETCORE_CERT_SOURCE: {e}"));
-                CertSource::Signature
-            }),
-        };
-
-        let apns = match get(env, "FLEETCORE_APNS_URL") {
-            None => Apns::Url(fc_push::PRODUCTION_URL.to_owned()),
-            Some(v) if v.eq_ignore_ascii_case("disabled") => Apns::Disabled,
-            Some(v) if v.starts_with("https://") || v.starts_with("http://") => Apns::Url(v.trim_end_matches('/').to_owned()),
-            Some(v) => {
-                errors.push(format!("FLEETCORE_APNS_URL must be an http(s) URL or `disabled`, not {v:?}"));
-                Apns::Disabled
-            }
-        };
-
-        let log = match get(env, "FLEETCORE_LOG").as_deref() {
-            None | Some("text") => LogFormat::Text,
-            Some("json") => LogFormat::Json,
-            Some(v) => {
-                errors.push(format!("FLEETCORE_LOG must be `text` or `json`, not {v:?}"));
-                LogFormat::Text
-            }
-        };
-
-        let event_retention_days = number(env, "FLEETCORE_EVENT_RETENTION_DAYS", 7u64, 1, &mut errors);
-
         match db {
-            Some(db) if errors.is_empty() => Ok(Self { db, listen, api_key, master_key, cert_source, apns, log, event_retention_days }),
+            Some(db) if errors.is_empty() => Ok(Self { db, listen, api_key, master_key }),
             _ => Err(ConfigError(errors)),
         }
     }
@@ -217,10 +168,6 @@ mod tests {
         let s = Settings::from_lookup(&env(&base())).unwrap();
         assert_eq!(s.db.max_connections, 20);
         assert_eq!(s.listen.to_string(), "0.0.0.0:9000");
-        assert_eq!(s.cert_source, CertSource::Signature);
-        assert_eq!(s.apns, Apns::Url("https://api.push.apple.com".into()));
-        assert_eq!(s.log, LogFormat::Text);
-        assert_eq!(s.event_retention_days, 7);
         assert_eq!(s.master_key[31], 31);
         assert!(!format!("{s:?}").contains("0123456789abcdef"));
     }
@@ -228,46 +175,33 @@ mod tests {
     #[test]
     fn every_setting() {
         let mut v = base();
-        v.extend([
-            ("FLEETCORE_DB_MAX_CONNECTIONS", "5"),
-            ("FLEETCORE_LISTEN", "127.0.0.1:8080"),
-            ("FLEETCORE_CERT_SOURCE", "header:X-Client-Cert"),
-            ("FLEETCORE_APNS_URL", "http://127.0.0.1:2197/"),
-            ("FLEETCORE_LOG", "json"),
-            ("FLEETCORE_EVENT_RETENTION_DAYS", "30"),
-        ]);
+        v.extend([("FLEETCORE_DB_MAX_CONNECTIONS", "5"), ("FLEETCORE_LISTEN", "127.0.0.1:8080")]);
         let s = Settings::from_lookup(&env(&v)).unwrap();
-        assert_eq!((s.db.max_connections, s.event_retention_days), (5, 30));
+        assert_eq!(s.db.max_connections, 5);
         assert_eq!(s.listen.port(), 8080);
-        assert_eq!(s.cert_source, CertSource::Header("X-Client-Cert".into()));
-        assert_eq!(s.apns, Apns::Url("http://127.0.0.1:2197".into()));
-        assert_eq!(s.log, LogFormat::Json);
+    }
+
+    #[test]
+    fn options_that_became_settings_are_ignored() {
+        // They are settings now (device.cert_source, push.apns_url, log.format, events.retention_days).
         let mut v = base();
-        v.push(("FLEETCORE_APNS_URL", "disabled"));
-        assert_eq!(Settings::from_lookup(&env(&v)).unwrap().apns, Apns::Disabled);
+        v.extend([("FLEETCORE_CERT_SOURCE", "mtls"), ("FLEETCORE_APNS_URL", "ftp://x"), ("FLEETCORE_LOG", "xml"), ("FLEETCORE_EVENT_RETENTION_DAYS", "week")]);
+        assert!(Settings::from_lookup(&env(&v)).is_ok());
     }
 
     #[test]
     fn all_problems_are_reported_together() {
-        let e = Settings::from_lookup(&env(&[("FLEETCORE_API_KEY", "short"), ("FLEETCORE_MASTER_KEY", "bm90MzJieXRlcw=="), ("FLEETCORE_CERT_SOURCE", "mtls")])).unwrap_err();
+        let e = Settings::from_lookup(&env(&[("FLEETCORE_API_KEY", "short"), ("FLEETCORE_MASTER_KEY", "bm90MzJieXRlcw==")])).unwrap_err();
         let text = e.to_string();
         assert!(text.contains("DATABASE_URL is not set"), "{text}");
         assert!(text.contains("FLEETCORE_API_KEY is too short"), "{text}");
         assert!(text.contains("FLEETCORE_MASTER_KEY must be base64 of exactly 32 bytes"), "{text}");
-        assert!(text.contains("mtls is not supported"), "{text}");
-        assert_eq!(e.0.len(), 4);
+        assert_eq!(e.0.len(), 3);
     }
 
     #[test]
     fn bad_values() {
-        for (name, value) in [
-            ("FLEETCORE_LISTEN", "nowhere"),
-            ("FLEETCORE_LOG", "xml"),
-            ("FLEETCORE_DB_MAX_CONNECTIONS", "0"),
-            ("FLEETCORE_EVENT_RETENTION_DAYS", "week"),
-            ("FLEETCORE_APNS_URL", "ftp://x"),
-            ("DATABASE_URL", "mysql://x"),
-        ] {
+        for (name, value) in [("FLEETCORE_LISTEN", "nowhere"), ("FLEETCORE_DB_MAX_CONNECTIONS", "0"), ("DATABASE_URL", "mysql://x")] {
             let mut v: Vec<_> = base().into_iter().filter(|(k, _)| *k != name).collect();
             v.push((name, value));
             let e = Settings::from_lookup(&env(&v)).unwrap_err();

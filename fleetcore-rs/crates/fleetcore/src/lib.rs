@@ -2,6 +2,8 @@
 //! `main` calls [`serve`]; tests call [`assemble`] to run instances in-process with a fake pusher.
 
 pub mod config;
+pub mod logging;
+pub mod pusher;
 pub mod sealer;
 
 use anyhow::Context;
@@ -9,13 +11,15 @@ use axum::Router;
 use fc_app::ports::{Pusher, SystemClock};
 use fc_app::{App, Background, StoredPushCertSource};
 use fc_http::{Http, HttpConfig};
-use fc_push::{ApnsConfig, ApnsPusher, NullPusher};
+use pusher::SwapPusher;
 use sealer::AesGcmSealer;
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::task::JoinHandle;
 
-pub use config::{Apns, ConfigError, DbSettings, LogFormat, Settings};
+pub use config::{ConfigError, DbSettings, Settings};
+pub use logging::{LogFormat, Logging};
 pub use fc_store::PgPool;
 
 /// How long a request may wait for a database connection before the caller is told 503.
@@ -24,9 +28,14 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 
 /// Connects the pool. Fails when the database cannot be reached.
+///
+/// `FLEETCORE_DB_MAX_CONNECTIONS` is the number of connections for requests and workers. The notification listener
+/// (the process's one `LISTEN` session, see `fc_app`) holds a connection of the pool for good, so the pool is one
+/// larger than that. `LISTEN` needs a session that lasts: connect to PostgreSQL directly or through a pooler in session
+/// mode, never through PgBouncer in transaction mode.
 pub async fn connect(db: &DbSettings) -> anyhow::Result<PgPool> {
     PgPoolOptions::new()
-        .max_connections(db.max_connections)
+        .max_connections(db.max_connections.saturating_add(1))
         .acquire_timeout(ACQUIRE_TIMEOUT)
         .connect(&db.database_url)
         .await
@@ -45,6 +54,7 @@ pub struct Running {
     pub router: Router,
     http: Http,
     background: Background,
+    apns_watch: Option<JoinHandle<()>>,
 }
 
 impl Running {
@@ -56,6 +66,9 @@ impl Running {
 
     /// Stops the background workers and writes what they still hold. Call after the server has stopped.
     pub async fn shutdown(self) {
+        if let Some(w) = self.apns_watch {
+            w.abort();
+        }
         self.background.shutdown().await;
     }
 }
@@ -66,43 +79,61 @@ pub type HttpTweak = Box<dyn FnOnce(&mut HttpConfig) + Send>;
 /// What a caller may replace when assembling an instance. The default is what production runs.
 #[derive(Default)]
 pub struct Options {
-    /// Replaces the pusher the settings describe (tests inject a fake that records wake-ups).
+    /// Replaces the pusher built from `push.apns_url` (tests inject a fake that records wake-ups).
     pub pusher: Option<Arc<dyn Pusher>>,
-    /// Replaces the use-case tunables (tests shorten intervals). `event_retention` is always taken from the settings.
+    /// Replaces the initial defaults of the use-case settings (tests shorten intervals).
     pub app: Option<fc_app::Config>,
     /// Adjusts the HTTP tunables after the settings have been applied.
     pub http: Option<HttpTweak>,
 }
 
-/// Builds the app, starts the background workers and builds the router.
+/// Builds the app, reads the settings, starts the background workers and builds the router.
+///
+/// The settings are read before anything is served, so the first device request already sees them. The APNs client is
+/// built from `push.apns_url` and rebuilt when that setting changes; `push.enabled` is honored by the push worker
+/// itself.
 pub async fn assemble(pool: PgPool, settings: &Settings, opts: Options) -> anyhow::Result<Running> {
-    let mut app_cfg = opts.app.unwrap_or_default();
-    app_cfg.event_retention = Duration::from_secs(settings.event_retention_days * 86_400);
+    let app_cfg = opts.app.unwrap_or_default();
     let sealer = Arc::new(AesGcmSealer::new(&settings.master_key));
-    let pusher: Arc<dyn Pusher> = match (opts.pusher, &settings.apns) {
-        (Some(p), _) => p,
-        (None, Apns::Disabled) => Arc::new(NullPusher::disabled()),
-        (None, Apns::Url(url)) => {
+    let (pusher, swap): (Arc<dyn Pusher>, Option<Arc<SwapPusher>>) = match opts.pusher {
+        Some(p) => (p, None),
+        None => {
             let source = Arc::new(StoredPushCertSource::new(pool.clone(), sealer.clone()));
-            Arc::new(ApnsPusher::new(ApnsConfig { base_url: url.clone(), ..Default::default() }, source))
+            let swap = Arc::new(SwapPusher::new(source));
+            (swap.clone(), Some(swap))
         }
     };
     let app = App::new(pool, pusher, Arc::new(SystemClock), sealer, app_cfg);
+    // Subscribe first, so a change between the two lines below is not missed.
+    let mut changes = app.settings_changes();
+    app.reload_settings().await.context("cannot read the settings from the database")?;
+    let apns_watch = swap.map(|swap| {
+        swap.set_url(app.settings().apns_url());
+        let app = app.clone();
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                let url = app.settings().apns_url().to_owned();
+                if swap.set_url(&url) {
+                    tracing::info!(%url, "the APNs endpoint changed; wake-ups go there from now on");
+                }
+            }
+        })
+    });
     let mut http_cfg = HttpConfig::new(settings.api_key.clone());
-    http_cfg.cert_source = settings.cert_source.clone();
     if let Some(tweak) = opts.http {
         tweak(&mut http_cfg);
     }
     let http = fc_http::build(app.clone(), http_cfg).context("cannot build the HTTP server")?;
     let background = app.spawn_background();
-    Ok(Running { app, router: http.router.clone(), http, background })
+    Ok(Running { app, router: http.router.clone(), http, background, apns_watch })
 }
 
 /// `fleetcore serve`: migrate, listen, and run until SIGTERM or SIGINT.
-pub async fn serve(settings: Settings) -> anyhow::Result<()> {
+pub async fn serve(settings: Settings, logging: &Logging) -> anyhow::Result<()> {
     let pool = connect(&settings.db).await?;
     migrate(&pool).await?;
     let running = assemble(pool.clone(), &settings, Options::default()).await?;
+    logging.apply(LogFormat::parse(running.app.settings().log_format()));
     let listener = tokio::net::TcpListener::bind(settings.listen)
         .await
         .with_context(|| format!("cannot listen on {}: is the port in use? (FLEETCORE_LISTEN)", settings.listen))?;

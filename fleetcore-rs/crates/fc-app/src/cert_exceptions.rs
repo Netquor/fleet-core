@@ -1,7 +1,7 @@
 //! Certificate exceptions: refused requests kept for a person to approve or deny.
 
 use crate::rules::clamp_limit;
-use crate::{App, AppError, Result};
+use crate::{App, AppError, DeviceCert, Result};
 use fc_domain::{EnrollmentId, Event, EventKind};
 use fc_store::cert_exceptions::{self as store, Decision, ExceptionReason, ExceptionState, Target};
 use fc_store::events;
@@ -9,11 +9,11 @@ use serde_json::json;
 
 pub use fc_store::cert_exceptions::{CertException, Decision as ExceptionDecision, ExceptionReason as CertExceptionReason, ExceptionState as CertExceptionState};
 
-const MAX_PAGE: i64 = 1000;
+/// One over the 1 000 a page shows: see `manage.rs`.
+const MAX_PAGE: i64 = 1001;
 const DEFAULT_PAGE: i64 = 100;
 
-/// The certificate's subject, as it will be shown to the person deciding. The edge parses it out of the
-/// certificate and will pass it in a later change; until then every exception is recorded with this (empty) value.
+/// What is stored as the subject of an exception when the edge did not pass one (see [`DeviceCert::subject`]).
 pub const CERT_SUBJECT_NOT_PROVIDED: &str = "";
 
 /// What to decide.
@@ -39,24 +39,24 @@ impl App {
     /// is throttled twice: this instance skips a (device, certificate) it wrote in the last minute without touching
     /// the database, and the statement itself touches an existing row at most once a minute. A failure is logged
     /// and swallowed: the request is refused either way.
-    pub(crate) async fn record_exception(&self, device: &EnrollmentId, cert: &[u8; 32], reason: ExceptionReason, conflicts: &[EnrollmentId]) {
+    pub(crate) async fn record_exception(&self, device: &EnrollmentId, cert: DeviceCert<'_>, reason: ExceptionReason, conflicts: &[EnrollmentId]) {
         let mut key = Vec::with_capacity(device.as_str().len() + 32);
         key.extend_from_slice(device.as_str().as_bytes());
-        key.extend_from_slice(cert);
+        key.extend_from_slice(cert.sha256);
         if !self.inner.exception_throttle.entry_by_ref(&key).or_insert(()).await.is_fresh() {
             return;
         }
         self.inner.exception_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let res = async {
             let mut tx = self.inner.pool.begin().await?;
-            let recorded = store::record(&mut tx, device, cert, CERT_SUBJECT_NOT_PROVIDED, reason, conflicts).await?;
+            let recorded = store::record(&mut tx, device, cert.sha256, cert.subject.unwrap_or(CERT_SUBJECT_NOT_PROVIDED), reason, conflicts).await?;
             if let Some(r) = recorded.filter(|r| r.created) {
                 let payload = json!({
                     "action": "recorded",
                     "id": r.id,
                     "reason": reason.as_str(),
                     "conflicts": conflicts.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-                    "cert_sha256": hex(cert),
+                    "cert_sha256": hex(cert.sha256),
                 });
                 events::append(&mut tx, &Event { kind: EventKind::CertException, enrollment_id: device.clone(), payload, raw: None }).await?;
             }

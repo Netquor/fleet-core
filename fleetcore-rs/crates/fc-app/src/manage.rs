@@ -9,7 +9,9 @@ use std::collections::HashSet;
 use std::time::Duration;
 use time::OffsetDateTime;
 
-const MAX_PAGE: i64 = 1000;
+/// The most rows a list call returns. The edge shows pages of at most 1 000 and asks for one row more than it shows,
+/// to learn whether another page exists, so the use cases allow one over.
+const MAX_PAGE: i64 = 1001;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnqueueOutcome {

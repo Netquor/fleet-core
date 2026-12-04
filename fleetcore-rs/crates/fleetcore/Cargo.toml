@@ -3,6 +3,7 @@ name = "fleetcore"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [lib]
 name = "fleetcore"
@@ -17,6 +18,8 @@ fc-app.workspace = true
 fc-http.workspace = true
 fc-push.workspace = true
 fc-store.workspace = true
+fc-domain.workspace = true
+async-trait.workspace = true
 aes-gcm = "0.10"
 anyhow.workspace = true
 axum.workspace = true
@@ -29,10 +32,6 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 fc-api.workspace = true
-fc-apple.workspace = true
-fc-domain.workspace = true
-async-trait.workspace = true
-base64.workspace = true
 cms = "0.2.3"
 der = { version = "0.7", features = ["pem", "oid"] }
 futures.workspace = true
@@ -40,9 +39,7 @@ rcgen = "0.14"
 reqwest = "0.13"
 sha2.workspace = true
 spki = "0.7"
-sqlx.workspace = true
 time.workspace = true
-tokio.workspace = true
 uuid.workspace = true
 x509-cert = "0.2.5"
 serde_json.workspace = true

@@ -3,6 +3,7 @@ name = "fc-store"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 fc-domain.workspace = true

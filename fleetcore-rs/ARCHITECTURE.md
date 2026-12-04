@@ -69,6 +69,24 @@ A single native binary needs `DATABASE_URL` and nothing else; it runs its own mi
 - **The event log is partitioned by day.** Retention is dropping a partition. It is split into 64 shards by device, so a consumer handles shards in parallel while one device's events stay in order.
 - **Connections are bounded.** Each instance has a fixed pool; with many instances put PgBouncer (transaction mode) in front.
 
+## Settings
+
+Only what the process needs before it can reach the database comes from the environment: `DATABASE_URL`, `FLEETCORE_MASTER_KEY`, `FLEETCORE_LISTEN` and the first API key. Everything else is a setting: a row in `settings`, read and changed through `SettingsService`, with a built-in default when no row exists. There is no settings file.
+
+- Each setting is defined once in `fc-app` (key, type, default, description, allowed values, whether a restart is needed). Validation is a pure function. An update is all or nothing.
+- Every instance holds a snapshot of the settings in memory. A change sends `NOTIFY fleetcore_settings`; every instance reloads within moments. Use cases and workers read the snapshot, never the table, so a setting costs nothing on the request path.
+- Changes record who made them (the `X-Actor` header of the management call).
+
+## Staying in step across instances
+
+Anything an instance caches from the database is dropped by notification, not left to expire. A transaction that revokes something (forgetting an enrollment, a check-out, a new Authenticate, a decision on a certificate exception) sends `NOTIFY fleetcore_invalidate` with the enrollment id; Postgres delivers it to every instance when the transaction commits, and each drops its cached entries for that enrollment. While an instance's listener connection is down it does not use the cache at all, and when the connection comes back it empties the cache and reloads settings. So the cache never decides anything the database would not, and a lost notification cannot leave a revoked device accepted. No broker is involved: Postgres is already the one thing every instance shares.
+
+## Certificate exceptions
+
+By default one certificate serves one device, and a device is only accepted with a certificate on record for it. Two situations break that: a certificate that already serves another device (a shared identity in a hand-made profile, a device restored from another's backup, a migration), and an enrolled device with no certificate on record (enrollments imported from another server). What happens is a setting for each (`auth.duplicate_certificates`, `auth.missing_certificate`): `refuse`, `review` (the default) or `allow`.
+
+With `review` the request is refused and recorded in `cert_exceptions`, once per device and certificate, with a count and the devices in conflict. `CertExceptionService` lists them and approves or denies one, several or all pending. The device's next attempt after an approval is accepted and the certificate is put on record, so it is not asked again. Recording is throttled so a device that retries in a loop is not a write per request.
+
 ## The event feed
 
 Events are rows in `events`, written in the same transaction as the change they describe (the transactional outbox). Nothing is published anywhere else, so an event exists if and only if its change committed.

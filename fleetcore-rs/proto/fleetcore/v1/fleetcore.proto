@@ -232,3 +232,122 @@ message VersionRequest {}
 message VersionResponse {
   string version = 1;
 }
+
+// Settings are stored in the database and take effect on every instance within moments, without a restart
+// unless a setting says otherwise.
+service SettingsService {
+  // Every setting there is, with its value, default and what it does.
+  rpc List(ListSettingsRequest) returns (ListSettingsResponse);
+  // Changes settings. All or nothing: one invalid value changes none.
+  rpc Update(UpdateSettingsRequest) returns (ListSettingsResponse);
+  // Puts settings back to their defaults.
+  rpc Reset(ResetSettingsRequest) returns (ListSettingsResponse);
+}
+
+// Requests the certificate rules refused, kept for a person to decide.
+service CertExceptionService {
+  rpc List(ListCertExceptionsRequest) returns (ListCertExceptionsResponse);
+  // Approves or denies one or many. An approval is used by the device's next attempt.
+  rpc Decide(DecideCertExceptionsRequest) returns (DecideCertExceptionsResponse);
+}
+
+message Setting {
+  // Dotted name, for example "auth.duplicate_certificates".
+  string key = 1;
+  // The value in effect, as JSON.
+  string value_json = 2;
+  string default_json = 3;
+  string description = 4;
+  // "bool", "integer", "duration_seconds", "string" or "enum".
+  string type = 5;
+  // For an enum: the values allowed.
+  repeated string allowed = 6;
+  // True when the value is the default (nothing stored).
+  bool is_default = 7;
+  // True when a change only takes effect after instances restart.
+  bool restart_required = 8;
+  google.protobuf.Timestamp updated_at = 9;
+  string updated_by = 10;
+}
+
+message ListSettingsRequest {
+  // Only keys starting with this; empty: all.
+  string prefix = 1;
+}
+
+message ListSettingsResponse {
+  repeated Setting settings = 1;
+}
+
+message SettingChange {
+  string key = 1;
+  string value_json = 2;
+}
+
+message UpdateSettingsRequest {
+  repeated SettingChange changes = 1;
+}
+
+message ResetSettingsRequest {
+  repeated string keys = 1;
+}
+
+enum CertExceptionState {
+  CERT_EXCEPTION_STATE_UNSPECIFIED = 0;
+  CERT_EXCEPTION_STATE_PENDING = 1;
+  CERT_EXCEPTION_STATE_APPROVED = 2;
+  CERT_EXCEPTION_STATE_DENIED = 3;
+}
+
+enum CertExceptionReason {
+  CERT_EXCEPTION_REASON_UNSPECIFIED = 0;
+  // The certificate already serves another device.
+  CERT_EXCEPTION_REASON_CERTIFICATE_IN_USE = 1;
+  // The device is enrolled but no certificate is on record for it.
+  CERT_EXCEPTION_REASON_NO_CERTIFICATE_ON_RECORD = 2;
+}
+
+message CertException {
+  uint64 id = 1;
+  string enrollment_id = 2;
+  // Hex SHA-256 of the certificate.
+  string cert_sha256 = 3;
+  string cert_subject = 4;
+  CertExceptionReason reason = 5;
+  // The enrollments the certificate already serves.
+  repeated string conflicting_enrollment_ids = 6;
+  CertExceptionState state = 7;
+  uint32 attempts = 8;
+  google.protobuf.Timestamp first_seen_at = 9;
+  google.protobuf.Timestamp last_seen_at = 10;
+  google.protobuf.Timestamp decided_at = 11;
+  string decided_by = 12;
+  string note = 13;
+}
+
+message ListCertExceptionsRequest {
+  // Unspecified: every state.
+  CertExceptionState state = 1;
+  uint32 limit = 2;
+  string page_token = 3;
+}
+
+message ListCertExceptionsResponse {
+  repeated CertException exceptions = 1;
+  string next_page_token = 2;
+}
+
+message DecideCertExceptionsRequest {
+  repeated uint64 ids = 1;
+  // With all_pending, ids is ignored and every pending request is decided.
+  bool all_pending = 2;
+  // APPROVED or DENIED.
+  CertExceptionState decision = 3;
+  string note = 4;
+}
+
+message DecideCertExceptionsResponse {
+  uint32 decided = 1;
+  // Ids that do not exist.
+  repeated uint64 unknown_ids = 2;
+}

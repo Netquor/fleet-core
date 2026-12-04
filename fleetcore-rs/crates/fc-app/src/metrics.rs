@@ -434,7 +434,7 @@ impl Metrics {
             checkin_latency: reg!("checkin_duration_seconds", "Check-in latency by MessageType.", Family::new_with_constructor(hist)),
             device_refusals: reg!("device_refusals", "Device requests turned away before they were looked at, by reason.", Family::default()),
             device_in_flight: reg!("device_requests_in_flight", "Device requests being served now.", Gauge::default()),
-            device_in_flight_limit: reg!("device_requests_in_flight_limit", "The most device requests served at once (device.max_in_flight, or 8 x the pool).", Gauge::default()),
+            device_in_flight_limit: reg!("device_requests_in_flight_limit", "The most device requests served at once (device.max_in_flight, or 512 x the pool).", Gauge::default()),
             management_calls: reg!("management_calls", "Management API calls by service, method and Connect code.", Family::default()),
             management_latency: reg!("management_call_duration_seconds", "Management API call latency by service and method (a stream: time to its first response).", Family::new_with_constructor(hist)),
             management_auth_failures: reg!("management_auth_failures", "Management API calls refused for a missing or wrong API key.", Counter::default()),
@@ -756,10 +756,12 @@ impl App {
         Ok(at)
     }
 
-    /// The most device requests that may be served at once: `device.max_in_flight`, or with 0 eight times the pool.
+    /// The most device requests that may be served at once: `device.max_in_flight`, or with 0, 512 times the pool.
+    /// The limit is a guard on memory, not on the database: a burst of woken devices is short work that queues for a
+    /// connection for a few milliseconds, and `device.db_wait_ms` is what refuses when the database cannot keep up.
     pub fn device_in_flight_limit(&self) -> usize {
         match self.inner.settings.load().device_max_in_flight {
-            0 => 8 * self.inner.pool.options().get_max_connections() as usize,
+            0 => 512 * self.inner.pool.options().get_max_connections() as usize,
             n => n as usize,
         }
     }

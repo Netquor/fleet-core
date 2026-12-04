@@ -231,9 +231,9 @@ An instance protects itself instead of queuing work it cannot do. These settings
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `device.db_wait_ms` | 250 | The longest a device request waits for a database connection. Past it: 503 with `Retry-After` of 15 to 45 seconds (a different value each time, so refused devices do not return together) |
+| `device.db_wait_ms` | 1000 | The longest a device request waits for a database connection. Past it: 503 with `Retry-After` of 15 to 45 seconds (a different value each time, so refused devices do not return together) |
 | `api.db_wait_ms` | 2000 | The same for a management call; past it the call fails with Connect code `unavailable` |
-| `device.max_in_flight` | 0 | The most device requests one instance serves at once; past it a request is answered 503 with `Retry-After` before its body is read. 0 means eight times the pool |
+| `device.max_in_flight` | 0 | The most device requests one instance serves at once; past it a request is answered 503 with `Retry-After` before its body is read. 0 means 512 times the pool; it guards memory, and `device.db_wait_ms` is what protects the database |
 
 A refused request has done no work and holds nothing; refusals are counted (`device_refusals_total`, `db_acquire_timeouts_total`, `device_requests_total{outcome="unavailable"}`). See "Overload" in `ARCHITECTURE.md` for what is refused, when and why.
 

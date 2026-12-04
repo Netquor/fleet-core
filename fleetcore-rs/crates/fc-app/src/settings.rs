@@ -287,7 +287,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
     ),
     SettingDef::int(
         "device.db_wait_ms",
-        250,
+        1000,
         1,
         30_000,
         "The longest a device request waits for a database connection, in milliseconds. A request that cannot get one in time \
@@ -307,7 +307,8 @@ pub static DEFINITIONS: &[SettingDef] = &[
         0,
         1_000_000,
         "The most device requests one instance serves at once. Beyond it a request is answered 503 with a Retry-After of 15 to 45 \
-         seconds before its body is read. 0: eight times the instance's connection pool.",
+         seconds before its body is read. This guards memory, not the database (device.db_wait_ms does that), so it is \
+         generous: devices arrive in bursts when many are woken at once. 0: 512 times the instance's connection pool.",
     ),
     SettingDef::boolean(
         "metrics.public",

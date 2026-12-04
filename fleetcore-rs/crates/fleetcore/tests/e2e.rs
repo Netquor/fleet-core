@@ -2378,9 +2378,9 @@ async fn a_saturated_pool_refuses_device_requests_fast_and_service_returns() {
     let udid = format!("OVL-{}", uuid::Uuid::new_v4().simple());
     let device = new_device(&ctx, &udid).await;
     enroll(&http, &a.base, &device).await;
-    assert_eq!(setting(&api, "device.db_wait_ms").await.value_json, "250");
+    assert_eq!(setting(&api, "device.db_wait_ms").await.value_json, "1000");
     assert_eq!(setting(&api, "device.max_in_flight").await.value_json, "0");
-    update(&api, vec![change("api.db_wait_ms", "400"), change("device.max_in_flight", "2")]).await;
+    update(&api, vec![change("device.db_wait_ms", "250"), change("api.db_wait_ms", "400"), change("device.max_in_flight", "2")]).await;
     let idle = device.idle();
     assert_eq!(timed_send(&http, &a.base, &idle).await.0, 200, "healthy before");
 

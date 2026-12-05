@@ -2799,14 +2799,14 @@ struct Tracker {
 
 /// The product's side: its cursors, what it has handled, and a switch to stall it.
 struct Product {
-    cursors: Mutex<Vec<Option<(u64, i64)>>>,
+    cursors: Mutex<Vec<Option<fc_store::events::Cursor>>>,
     handled_events: std::sync::atomic::AtomicU64,
     reconnects: std::sync::atomic::AtomicU64,
     pause: tokio::sync::watch::Sender<bool>,
 }
 
 impl Product {
-    fn cursor(&self, shard: u16) -> Option<(u64, i64)> {
+    fn cursor(&self, shard: u16) -> Option<fc_store::events::Cursor> {
         self.cursors.lock().unwrap()[usize::from(shard)]
     }
 }
@@ -2938,7 +2938,7 @@ async fn consume_shard(shard: u16, base: String, cost: Duration, product: Arc<Pr
         let client = EventServiceClient::new(HttpClient::plaintext(), client_config(&base, Some(API_KEY)));
         let req = StreamEventsRequest {
             shard: u32::from(shard),
-            after: after.map(|(txid, seq)| EventCursor { txid, seq: seq as u64, ..Default::default() }).into(),
+            after: after.map(|c| EventCursor { txid: c.txid, seq: c.seq as u64, timeline: c.timeline as u32, ..Default::default() }).into(),
             max_batch: 500,
             consumer: PRODUCT.to_owned(),
             ..Default::default()
@@ -2982,7 +2982,7 @@ async fn consume_shard(shard: u16, base: String, cost: Duration, product: Arc<Pr
                 }
             }
             tokio::time::sleep(cost * n as u32).await;
-            let cursor = (batch.cursor.txid, batch.cursor.seq as i64);
+            let cursor = fc_store::events::Cursor { timeline: batch.cursor.timeline as i32, txid: batch.cursor.txid, seq: batch.cursor.seq as i64 };
             // The product keeps its cursor in its own database and can always replay a batch (delivery is at least once), so
             // its commit does not wait for the disk. (Here it shares the machine's one disk with fleetcore, whose commits
             // do wait; a durable cursor commit per batch would be 150 to 250 more fsyncs a second competing with them.)

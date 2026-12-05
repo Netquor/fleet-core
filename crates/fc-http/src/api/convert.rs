@@ -89,9 +89,9 @@ pub(crate) fn queued_command(e: QueueEntry) -> pb::QueuedCommand {
     }
 }
 
-pub(crate) fn event(e: StoredEvent, timeline: i32) -> pb::Event {
+pub(crate) fn event(e: StoredEvent) -> pb::Event {
     pb::Event {
-        cursor: cursor_of(&e, timeline).into(),
+        cursor: cursor_of(&e).into(),
         kind: e.kind.as_str().to_owned(),
         enrollment_id: e.enrollment_id.0,
         at: ts_opt(Some(e.at)),
@@ -101,9 +101,9 @@ pub(crate) fn event(e: StoredEvent, timeline: i32) -> pb::Event {
     }
 }
 
-/// The cursor after an event read on `timeline` (0: the database could not say).
-pub(crate) fn cursor_of(e: &StoredEvent, timeline: i32) -> pb::EventCursor {
-    pb::EventCursor { txid: e.txid, seq: e.seq as u64, timeline: timeline.max(0) as u32, ..Default::default() }
+/// The cursor after an event: the timeline it was committed on, its transaction id and sequence number.
+pub(crate) fn cursor_of(e: &StoredEvent) -> pb::EventCursor {
+    pb::EventCursor { txid: e.txid, seq: e.seq as u64, timeline: e.timeline.max(0) as u32, ..Default::default() }
 }
 
 /// Page sizes: 100 when the caller says nothing, never more than 1000.

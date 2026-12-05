@@ -638,12 +638,12 @@ async fn a_consumer_with_a_cursor_from_another_history_is_told_and_receives_ever
     assert_eq!(seen, later, "every later event, in order");
     assert!(!got.iter().any(|i| matches!(i, Item::Rewound { .. })), "told once");
 
-    // A cursor whose number is fine but that was issued on another timeline: what a consumer holds when ids have caught
-    // up again after a promotion. Flagged too.
+    // A cursor on a timeline this database has not reached: another database's history. Told too, as ahead of it. (A
+    // cursor on an older timeline whose event is gone is tested on real clusters below: this database has no older one.)
     let behind_but_foreign = (first[0].0, first[0].1 as u64, timeline + 7);
     let mut c3 = Consumer::open(&node.base, shard, Some(behind_but_foreign));
     let got = c3.collect(Duration::from_secs(10), |g| g.iter().any(|i| matches!(i, Item::Rewound { .. }))).await;
-    assert!(got.iter().any(|i| matches!(i, Item::Rewound { reason, .. } if reason == "other_timeline")), "{got:?}");
+    assert!(got.iter().any(|i| matches!(i, Item::Rewound { reason, .. } if reason == "ahead_of_database")), "{got:?}");
     let later2 = write_events(&admin, &ids[5..7], 3).await;
     let got = c3.collect(Duration::from_secs(10), |g| events_of(g, &tag).len() >= 2).await;
     assert_eq!(events_of(&got, &tag).len(), 2);
@@ -659,8 +659,8 @@ async fn a_consumer_with_a_cursor_from_another_history_is_told_and_receives_ever
     }
 
     let m = scrape(&http, &node.base).await;
-    assert_eq!(metric(&m, "fleetcore_event_feed_rewinds_total{kind=\"ahead_of_database\"}"), Some(1.0), "{m}");
-    assert_eq!(metric(&m, "fleetcore_event_feed_rewinds_total{kind=\"other_timeline\"}"), Some(1.0), "{m}");
+    assert_eq!(metric(&m, "fleetcore_event_feed_rewinds_total{kind=\"ahead_of_database\"}"), Some(2.0), "{m}");
+    assert_eq!(metric(&m, "fleetcore_event_feed_rewinds_total{kind=\"other_timeline\"}"), None, "{m}");
     assert_eq!(metric(&m, "fleetcore_db_timeline"), Some(f64::from(timeline)), "{m}");
     node.stop().await;
 }
@@ -756,11 +756,13 @@ async fn failing_over_to_a_stale_replica_rewinds_the_feed_and_the_engine_recover
     // The consumer is told. Its cursor is from the old history and ahead of the copy.
     let got = consumer.collect(Duration::from_secs(60), |g| g.iter().any(|i| matches!(i, Item::Rewound { .. }))).await;
     let Some(Item::Rewound { reason, from, resume }) = got.iter().find(|i| matches!(i, Item::Rewound { .. })).cloned() else { unreachable!() };
-    assert!(["ahead_of_database", "other_timeline"].contains(&reason.as_str()), "{reason}");
+    assert_eq!(reason, "other_timeline", "the cursor is on timeline 1 and its event is not in the promoted copy");
     assert_eq!(from, c2, "it names the cursor it could not trust");
-    assert_eq!(resume.2, 2, "and resumes on the new timeline");
+    assert_eq!(resume.2, 1, "and it resumes after the last event the copy has before it, which is of the old timeline");
+    assert!((resume.0, resume.1) >= (c1.0, c1.1) && (resume.0, resume.1) < (c2.0, c2.1), "{resume:?} between {c1:?} and {c2:?}");
 
-    // Everything committed afterwards arrives, though the new history reuses transaction numbers the old cursor is past.
+    // Everything committed afterwards arrives, though the new history reuses transaction numbers the old cursor is past
+    // (they sort after the old history, whatever their numbers).
     let batch3 = write_events(&copy, &ids[10..15], 3).await;
     assert!(
         batch3.iter().any(|(t, s)| (*t, *s as u64) <= (c2.0, c2.1)),
@@ -856,4 +858,110 @@ async fn an_engine_whose_connections_are_on_a_real_standby_is_not_ready_never_an
     api.update(UpdateSettingsRequest { changes: vec![SettingChange { key: "metrics.sample_seconds".into(), value_json: "20".into(), ..Default::default() }], ..Default::default() }).await.unwrap();
     node.stop().await;
     pg("pg_ctl", &["-D", &standby, "-m", "immediate", "-w", "stop"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs throwaway PostgreSQL clusters: run scripts/ha-tests.sh"]
+async fn promoting_a_replicating_standby_costs_no_consumer_an_event_that_exists_and_stamps_the_new_timeline_at_once() {
+    let _serial = SERIAL.lock().await;
+    READ_ONLY.store(false, Ordering::SeqCst);
+    let (dir, primary_port, standby_port) = (env("FLEETCORE_HA_DIR"), env("FLEETCORE_HA_PRIMARY3_PORT"), env("FLEETCORE_HA_STANDBY3_PORT"));
+    let (primary_dir, standby_dir) = (format!("{dir}/primary3"), format!("{dir}/standby3"));
+    let opts = |port: &str| format!("-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories={dir}");
+
+    // A primary with the schema, and a standby that really replicates from it.
+    pg("initdb", &["-D", &primary_dir, "-U", "postgres", "-A", "trust", "--no-sync"]);
+    pg("pg_ctl", &["-D", &primary_dir, "-o", &opts(&primary_port), "-l", &format!("{dir}/primary3.log"), "-w", "-t", "120", "start"]);
+    let mut admin = PgConnection::connect(&format!("postgres://postgres@127.0.0.1:{primary_port}/postgres")).await.unwrap();
+    sqlx::query("CREATE DATABASE fleetcore_ha_c").execute(&mut admin).await.unwrap();
+    let primary_url = format!("postgres://postgres@127.0.0.1:{primary_port}/fleetcore_ha_c");
+    let standby_url = primary_url.replace(&format!(":{primary_port}/"), &format!(":{standby_port}/"));
+    let primary = admin_pool(&primary_url).await;
+    fleetcore::migrate(&primary).await.unwrap();
+    pg("pg_basebackup", &["-h", "127.0.0.1", "-p", &primary_port, "-U", "postgres", "-D", &standby_dir, "-Fp", "-Xs", "-R"]);
+    pg("pg_ctl", &["-D", &standby_dir, "-o", &opts(&standby_port), "-l", &format!("{dir}/standby3.log"), "-w", "-t", "120", "start"]);
+    let standby = admin_pool(&standby_url).await;
+    let replicated = |lsn: String| {
+        let standby = standby.clone();
+        async move { sqlx::query_scalar::<_, bool>("SELECT pg_last_wal_replay_lsn() >= $1::text::pg_lsn").bind(lsn).fetch_one(&standby).await.unwrap_or(false) }
+    };
+
+    let proxy = Proxy::start(&host_port(&primary_url)).await;
+    let via = proxy.via(&primary_url);
+    let node = start_node(fleetcore::connect(&db_for(&via)).await.unwrap(), &via).await;
+    let http = http_client();
+    let tag = format!("pr{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let (shard, ids) = ids_in_one_shard(&tag, 40);
+    let t = |w: &[(u64, i64)], timeline: u32| w.iter().map(|(a, b)| (timeline, *a, *b as u64)).collect::<Vec<_>>();
+
+    // A consumer reads batch 1 and stops there: its cursor is the last event of it.
+    let batch1 = write_events(&primary, &ids[0..5], 1).await;
+    let mut reader = Consumer::open(&node.base, shard, None);
+    reader.collect(Duration::from_secs(15), |g| events_of(g, &tag).len() >= 5).await;
+    let cursor_a = reader.cursor.unwrap();
+    assert_eq!((cursor_a.0, cursor_a.1 as i64, cursor_a.2), (batch1.last().unwrap().0, batch1.last().unwrap().1, 1));
+    drop(reader);
+
+    // More is committed and replicated.
+    let batch2 = write_events(&primary, &ids[5..10], 2).await;
+    let lsn: String = sqlx::query_scalar("SELECT pg_current_wal_lsn()::text").fetch_one(&primary).await.unwrap();
+    eventually(Duration::from_secs(30), "the standby replaying batch 2", || replicated(lsn.clone())).await;
+
+    // Then the standby stops following (it keeps what it has), and the primary commits a batch the standby never gets:
+    // what a consumer reading live has seen and a promotion will lose.
+    sqlx::query("ALTER SYSTEM SET primary_conninfo = ''").execute(&standby).await.unwrap();
+    sqlx::query("SELECT pg_reload_conf()").execute(&standby).await.unwrap();
+    eventually(Duration::from_secs(30), "the standby's WAL receiver stopping", || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_stat_wal_receiver").fetch_one(&standby).await.map(|n| n == 0).unwrap_or(false)
+    })
+    .await;
+    let lost = write_events(&primary, &ids[10..14], 9).await;
+    let cursor_b = (lost.last().unwrap().0, lost.last().unwrap().1 as u64, 1u32);
+
+    // The primary is lost and the standby promoted. The first event committed after the promotion returns carries the new
+    // timeline, though no checkpoint has necessarily happened yet.
+    proxy.cut();
+    pg("pg_ctl", &["-D", &primary_dir, "-m", "immediate", "-w", "stop"]);
+    pg("pg_ctl", &["-D", &standby_dir, "-w", "promote"]);
+    let promoted = Instant::now();
+    let mut c = PgConnection::connect(&standby_url).await.unwrap();
+    let first_new = ev::append(&mut c, &Event { kind: EventKind::Idle, enrollment_id: EnrollmentId(ids[14].clone()), payload: serde_json::json!({ "n": 3 }), raw: None }).await.unwrap();
+    let (stamped, now_tl, checkpoint_tl): (i32, i32, i32) =
+        sqlx::query_as("SELECT (SELECT timeline FROM events WHERE seq = $1), fc_timeline(), (SELECT timeline_id FROM pg_control_checkpoint())").bind(first_new.1).fetch_one(&mut c).await.unwrap();
+    eprintln!("first event after the promotion, {:?} later: stamped timeline {stamped}; fc_timeline() {now_tl}; the last checkpoint's timeline {checkpoint_tl}", promoted.elapsed());
+    assert_eq!((stamped, now_tl), (2, 2), "the new timeline is exact at once");
+    let rest = write_events(&standby, &ids[15..19], 3).await;
+    let batch3: Vec<(u64, i64)> = std::iter::once(first_new).chain(rest).collect();
+    proxy.point_at(&host_port(&standby_url));
+    eventually(Duration::from_secs(60), "readyz ready on the promoted standby", || async { readyz(&http, &node.base).await.0 == 200 }).await;
+
+    // Consumer A's cursor (end of batch 1) exists on the promoted database: it is told nothing, and gets everything after
+    // it that exists, in order, once: batch 2 of the old timeline, then the new timeline's events (not the lost batch).
+    let mut a = Consumer::open(&node.base, shard, Some(cursor_a));
+    let got = a.collect(Duration::from_secs(30), |g| events_of(g, &tag).len() >= 10).await;
+    let seen: Vec<(u32, u64, u64)> = events_of(&got, &tag).iter().map(|i| if let Item::Event { txid, seq, timeline, .. } = i { (*timeline, *txid, *seq) } else { unreachable!() }).collect();
+    let want: Vec<(u32, u64, u64)> = t(&batch2, 1).into_iter().chain(t(&batch3, 2)).collect();
+    assert_eq!(seen, want, "every event that exists after the cursor, once, in the feed's order");
+    // Nothing more comes, and no notice.
+    while let Ok(Some(Msg::Batch { items, .. })) = tokio::time::timeout(Duration::from_secs(3), a.rx.recv()).await {
+        assert!(items.iter().all(|i| matches!(i, Item::Event { who, .. } if !who.starts_with(&tag))), "no repeat and no notice: {items:?}");
+    }
+
+    // Consumer B had seen the lost batch: told once, it resumes after the last event the database has before its cursor
+    // (the end of batch 2), and then gets the new timeline's events.
+    let mut b = Consumer::open(&node.base, shard, Some(cursor_b));
+    let got = b.collect(Duration::from_secs(30), |g| events_of(g, &tag).len() >= 5).await;
+    let notices: Vec<_> = got.iter().filter(|i| matches!(i, Item::Rewound { .. })).collect();
+    assert_eq!(notices.len(), 1, "{got:?}");
+    let Item::Rewound { reason, from, resume } = notices[0].clone() else { unreachable!() };
+    assert_eq!((reason.as_str(), from), ("other_timeline", cursor_b));
+    assert_eq!((resume.2, resume.0, resume.1 as i64), (1, batch2.last().unwrap().0, batch2.last().unwrap().1), "after the last event it has before the lost ones");
+    let seen: Vec<(u32, u64, u64)> = events_of(&got, &tag).iter().map(|i| if let Item::Event { txid, seq, timeline, .. } = i { (*timeline, *txid, *seq) } else { unreachable!() }).collect();
+    assert_eq!(seen, t(&batch3, 2));
+
+    let m = scrape(&http, &node.base).await;
+    assert_eq!(metric(&m, "fleetcore_event_feed_rewinds_total{kind=\"other_timeline\"}"), Some(1.0), "only consumer B was told: {m}");
+    assert_eq!(metric(&m, "fleetcore_db_timeline"), Some(2.0), "{m}");
+    node.stop().await;
+    pg("pg_ctl", &["-D", &standby_dir, "-m", "immediate", "-w", "stop"]);
 }

@@ -2,6 +2,13 @@
 //!
 //! Every function that spends something (a use of a code, a challenge) is one statement that decides and spends
 //! together, so two requests racing for the last use or for one challenge cannot both win.
+//!
+//! **How uses are counted** (see [`take_use`]): a link with a small limit counts on its own row, which makes the limit
+//! exact and serializes its few users. A link with a large limit must not do that: every device that enrolls through it
+//! would update the same row, the row lock is held until the commit is durable, and with synchronous replication that
+//! is a network round trip, so the link would admit one enrollment per round trip. Such a link counts in an
+//! append-only table instead, one row per use, which no two requests contend for; [`roll_up_uses`] folds the rows into the
+//! link's counter in the background.
 
 use crate::{Result, StoreError};
 use fc_domain::link::{LinkState, Params};
@@ -54,10 +61,18 @@ pub struct NewLink<'a> {
     pub identity_source: Option<IdentityKind>,
 }
 
-const STATE_SQL: &str = "CASE WHEN revoked_at IS NOT NULL THEN 'revoked' WHEN expires_at <= now() THEN 'expired' WHEN uses >= max_uses THEN 'used_up' ELSE 'active' END";
+/// A link with fewer uses than this counts them on its own row and never admits more than its limit. From this many
+/// on it counts in `enrollment_link_uses`, and under concurrency may admit a few more (see [`take_use`]).
+pub const EXACT_BELOW: i32 = 100;
+
+/// The uses of a link so far: the folded counter plus the rows not folded yet. Both are read in one statement, hence one
+/// snapshot, and [`roll_up_uses`] moves a use from the rows to the counter in one statement, so a use is counted once.
+const USES_SQL: &str = "(enrollment_links.uses + (SELECT count(*) FROM enrollment_link_uses w WHERE w.link_id = enrollment_links.id))::int4";
+
+const STATE_SQL: &str = "CASE WHEN revoked_at IS NOT NULL THEN 'revoked' WHEN expires_at <= now() THEN 'expired' WHEN (enrollment_links.uses + (SELECT count(*) FROM enrollment_link_uses w WHERE w.link_id = enrollment_links.id)) >= max_uses THEN 'used_up' ELSE 'active' END";
 
 fn columns() -> String {
-    format!("id, {STATE_SQL} AS state, mode, params, max_uses, uses, expires_at, created_at, created_by, revoked_at, revoked_by, note, identity_source")
+    format!("id, {STATE_SQL} AS state, mode, params, max_uses, {USES_SQL} AS uses, expires_at, created_at, created_by, revoked_at, revoked_by, note, identity_source")
 }
 
 fn identity_source(v: Option<String>) -> Result<Option<IdentityKind>> {
@@ -160,17 +175,38 @@ pub struct HandedOut {
 
 /// Counts one use of the code and stores what the device will present for it, in one statement: a SCEP challenge, or a
 /// grant for an ACME order, by the link's identity source (`default_source` when the link names none). `None` when the
-/// code is unknown, expired, used up or revoked (all the same to the caller). The `UPDATE` locks the row, so a second
-/// request for the last use waits for the first and then finds none left.
+/// code is unknown, expired, used up or revoked (all the same to the caller).
+///
+/// **Guarantee.** A link whose `max_uses` is below [`EXACT_BELOW`] never admits more than `max_uses`: the `UPDATE` locks
+/// the row, so a second request for the last use waits for the first and then finds none left. A link with `max_uses`
+/// of [`EXACT_BELOW`] or more takes no lock: it adds a row to `enrollment_link_uses` when the folded counter plus the
+/// rows not folded yet is below the limit. Each request sees only the uses that have committed, so requests that
+/// run at the same moment all see the same count. The limit can therefore be exceeded, by at most one less than the
+/// number of requests for this link in flight at once (a profile request is as long as one transaction, so this is
+/// a number of devices, bounded by `device.max_in_flight`), and never by more: every request that is admitted late saw
+/// a count below the limit, and the requests admitted after the count reached it all started after those uses
+/// committed. A request that rolls back leaves no use behind, as with the row.
 ///
 /// `secret` is the random text the profile carries (the challenge, or the ACME `ClientIdentifier`); the two are hashed with
 /// different prefixes, so one cannot be used as the other.
 pub async fn take_use(conn: &mut PgConnection, code: &str, secret: &str, secs: f64, default_source: IdentityKind) -> Result<Option<HandedOut>> {
     let row = sqlx::query(&format!(
-        "WITH u AS (
-             UPDATE enrollment_links SET uses = uses + 1
-             WHERE code_hash = {} AND revoked_at IS NULL AND expires_at > now() AND uses < max_uses
-             RETURNING id, mode, params, expires_at, COALESCE(identity_source, $4) AS source
+        "WITH l AS (
+             SELECT id, mode, params, expires_at, identity_source, max_uses, uses FROM enrollment_links
+             WHERE code_hash = {} AND revoked_at IS NULL AND expires_at > now()
+         ), s AS (
+             UPDATE enrollment_links e SET uses = e.uses + 1 FROM l
+             WHERE e.id = l.id AND l.max_uses < $5 AND e.uses < e.max_uses AND e.revoked_at IS NULL AND e.expires_at > now()
+             RETURNING e.id, e.mode, e.params, e.expires_at, COALESCE(e.identity_source, $4) AS source
+         ), b AS (
+             INSERT INTO enrollment_link_uses (link_id)
+             SELECT l.id FROM l
+             WHERE l.max_uses >= $5 AND l.uses + (SELECT count(*) FROM enrollment_link_uses w WHERE w.link_id = l.id) < l.max_uses
+             RETURNING link_id
+         ), u AS (
+             SELECT id, mode, params, expires_at, source FROM s
+             UNION ALL
+             SELECT l.id, l.mode, l.params, l.expires_at, COALESCE(l.identity_source, $4) FROM l JOIN b ON b.link_id = l.id
          ), c AS (
              INSERT INTO scep_challenges (hash, link_id, expires_at, origin)
              SELECT {}, id, LEAST(expires_at, now() + make_interval(secs => $3)), jsonb_build_object('source', 'link', 'link_id', id) FROM u WHERE source = 'scep' RETURNING 1
@@ -187,6 +223,7 @@ pub async fn take_use(conn: &mut PgConnection, code: &str, secret: &str, secs: f
     .bind(secret)
     .bind(secs)
     .bind(default_source.as_str())
+    .bind(EXACT_BELOW)
     .fetch_optional(conn)
     .await?;
     row.map(|r| {
@@ -201,6 +238,29 @@ pub async fn take_use(conn: &mut PgConnection, code: &str, secret: &str, secs: f
         })
     })
     .transpose()
+}
+
+/// Folds the uses counted in `enrollment_link_uses` into the links' counters and returns how many it folded. Run by a
+/// worker every few seconds on every instance; one of them at a time does the work (the others find the lock taken and
+/// return 0). A use is deleted from the table and added to its link in one statement, so every reader counts it once.
+pub async fn roll_up_uses(conn: &mut PgConnection) -> Result<u64> {
+    use sqlx::Connection;
+    let mut tx = conn.begin().await?;
+    let mine: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext('fleetcore.links.roll_up'))").fetch_one(&mut *tx).await?;
+    if !mine {
+        return Ok(0);
+    }
+    let done = sqlx::query(
+        "WITH d AS (DELETE FROM enrollment_link_uses WHERE ctid IN (SELECT ctid FROM enrollment_link_uses LIMIT 100000) RETURNING link_id),
+              n AS (SELECT link_id, count(*)::int4 AS n FROM d GROUP BY link_id),
+              u AS (UPDATE enrollment_links e SET uses = e.uses + n.n FROM n WHERE e.id = n.link_id)
+         SELECT count(*) AS folded FROM d",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let folded: i64 = done.try_get("folded")?;
+    Ok(folded as u64)
 }
 
 /// Stores a challenge that belongs to no link: open enrollment.
@@ -261,7 +321,12 @@ pub async fn prune(conn: &mut PgConnection, grace_secs: f64) -> Result<(u64, u64
         "WITH c AS (DELETE FROM scep_challenges WHERE expires_at <= now() RETURNING 1),
               l AS (DELETE FROM enrollment_links
                     WHERE expires_at < now() - make_interval(secs => $1)
-                       OR revoked_at < now() - make_interval(secs => $1) RETURNING 1)
+                       OR revoked_at < now() - make_interval(secs => $1) RETURNING id),
+              -- What hung on a link goes with it. (No foreign key says so: a key makes every request that inserts a row for
+              -- the link lock the link's row, and a hot link is exactly where that must not happen.)
+              lc AS (DELETE FROM scep_challenges WHERE link_id IN (SELECT id FROM l)),
+              lg AS (DELETE FROM acme_grants WHERE link_id IN (SELECT id FROM l)),
+              lu AS (DELETE FROM enrollment_link_uses WHERE link_id IN (SELECT id FROM l))
          SELECT (SELECT count(*) FROM c) AS challenges, (SELECT count(*) FROM l) AS links",
     )
     .bind(grace_secs)

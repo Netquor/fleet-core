@@ -6,7 +6,7 @@
 #
 # On the laptop it hands itself to scripts/remote.sh, so everything runs on the build VM. There it starts throwaway
 # PostgreSQL 16 clusters under /tmp/fc-ha-* on ports 55432 (the primary) and 55433 (the copy, which the test makes with
-# pg_basebackup); the second test makes its own pair on 55435 and 55434, runs the ignored test, and removes everything on exit. The VM's own PostgreSQL on 5432 is not touched.
+# pg_basebackup); the second test makes its own pair on 55435 and 55434, the third a replicating pair on 55437 and 55436, and everything is removed on exit. The VM's own PostgreSQL on 5432 is not touched.
 #
 # FLEETCORE_HA_OUTAGE_SECONDS is how long the test keeps the database unreachable before the copy is promoted (default 60).
 set -euo pipefail
@@ -44,6 +44,8 @@ export FLEETCORE_HA_PRIMARY_PORT="$PRIMARY_PORT"
 export FLEETCORE_HA_COPY_PORT="$COPY_PORT"
 export FLEETCORE_HA_STANDBY_PORT=55434   # the standby test makes its own primary (55435) and standby (55434)
 export FLEETCORE_HA_PRIMARY2_PORT=55435
+export FLEETCORE_HA_STANDBY3_PORT=55436   # the replication test makes its own primary (55437) and a standby that follows it (55436)
+export FLEETCORE_HA_PRIMARY3_PORT=55437
 export FLEETCORE_HA_PRIMARY_URL="postgres://postgres@127.0.0.1:$PRIMARY_PORT/fleetcore_ha_a"
 export FLEETCORE_HA_OUTAGE_SECONDS="${FLEETCORE_HA_OUTAGE_SECONDS:-60}"
 

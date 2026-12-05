@@ -85,7 +85,10 @@ fn parent_of(r: &Resolved) -> (Option<&str>, &'static str) {
 /// Authenticate: the enrollment is recorded and disabled, its push token, push magic, unlock
 /// token, bootstrap token and tally are cleared, its user channels are disabled the same way, and the pending
 /// commands of the device and its user channels are dropped (Apple starts a fresh enrollment). Sends
-/// `fleetcore_invalidate` for the device. Recording the certificate is `cert_auth::replace`'s job.
+/// `fleetcore_invalidate` for the device when there was an enrollment (or user channels) to start afresh, and
+/// nothing for a device that is new: nothing is cached for it anywhere, and a notification makes the transaction take
+/// a lock that every notifying transaction in the database queues for until its commit is durable, which
+/// with synchronous replication is one network round trip each. Recording the certificate is `cert_auth::replace`'s job.
 pub async fn authenticate(conn: &mut PgConnection, who: &Resolved, info: &AuthenticateInfo<'_>) -> Result<()> {
     let (parent, parent_kind) = parent_of(who);
     sqlx::query(concat!(
@@ -103,7 +106,7 @@ pub async fn authenticate(conn: &mut PgConnection, who: &Resolved, info: &Authen
                  device_name = COALESCE(EXCLUDED.device_name, enrollments.device_name),
                  authenticate_at = now(), enabled = false, push_token = NULL, push_magic = NULL, push_invalid = false,
                  unlock_token = NULL, bootstrap_token = NULL, token_update_tally = 0, updated_at = now()
-             RETURNING id
+             RETURNING id, (xmax = 0) AS inserted
          ), kids AS (
              UPDATE enrollments SET enabled = false, push_token = NULL, push_magic = NULL, unlock_token = NULL,
                  token_update_tally = 0, updated_at = now()
@@ -112,8 +115,9 @@ pub async fn authenticate(conn: &mut PgConnection, who: &Resolved, info: &Authen
              DELETE FROM command_queue
              WHERE enrollment_id IN (SELECT id FROM me UNION ALL SELECT id FROM kids) AND state IN ('queued', 'not_now')
          )
-         SELECT ",
-        invalidate_sql!("$10::text")
+         SELECT CASE WHEN EXISTS (SELECT 1 FROM me WHERE NOT inserted) OR EXISTS (SELECT 1 FROM kids) THEN ",
+        invalidate_sql!("$10::text"),
+        " END"
     ))
     .bind(who.id.as_str())
     .bind(parent)

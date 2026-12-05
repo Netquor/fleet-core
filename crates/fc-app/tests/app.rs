@@ -648,7 +648,7 @@ async fn events_can_be_read_back_in_order() {
         loop {
             let page = r.app.read_events(shard, after, 500, &[EventKind::Authenticate, EventKind::TokenUpdate]).await.unwrap();
             let Some(last) = page.last() else { break };
-            after = Some((last.txid, last.seq));
+            after = Some(last.cursor());
             mine.extend(page.into_iter().filter(|e| e.enrollment_id.0 == d));
         }
         if mine.len() >= 2 {

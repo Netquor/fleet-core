@@ -26,12 +26,15 @@ pub async fn associate(conn: &mut PgConnection, id: &EnrollmentId, sha256: &[u8]
 
 /// Makes `sha256` the only certificate on record for the enrollment: the others are deleted. This is what a new
 /// Authenticate does, because it starts the enrollment afresh and the device now speaks with this certificate.
+/// Sends the invalidation only when a certificate was deleted: adding one changes nothing any instance has cached, and
+/// a notification costs the transaction a lock that notifying transactions queue for until their commits are durable.
 pub async fn replace(conn: &mut PgConnection, id: &EnrollmentId, sha256: &[u8]) -> Result<()> {
     sqlx::query(concat!(
-        "WITH d AS (DELETE FROM cert_auth WHERE enrollment_id = $1 AND cert_sha256 <> $2),
+        "WITH d AS (DELETE FROM cert_auth WHERE enrollment_id = $1 AND cert_sha256 <> $2 RETURNING 1),
               i AS (INSERT INTO cert_auth (enrollment_id, cert_sha256) VALUES ($1, $2) ON CONFLICT DO NOTHING)
-         SELECT ",
-        invalidate_sql!("$3::text")
+         SELECT CASE WHEN EXISTS (SELECT 1 FROM d) THEN ",
+        invalidate_sql!("$3::text"),
+        " END"
     ))
     .bind(id.as_str())
     .bind(sha256)

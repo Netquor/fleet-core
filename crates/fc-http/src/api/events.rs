@@ -3,13 +3,17 @@
 //! A batch may be empty. While nothing happens the stream sends a heartbeat every `HttpConfig::event_heartbeat`
 //! (15 s): an `EventBatch` with no events and the cursor to resume from. A consumer must accept it (it keeps proxies
 //! from closing an idle connection) and may simply ignore it, or store its cursor.
+//!
+//! A batch with `rewound` set has no events: the cursor the stream was resumed from is not from this database's history
+//! (it failed over to a replica that was behind), and the consumer must resync. See "Failover and replication" in
+//! ARCHITECTURE.md.
 
 use super::convert::{connect_err, cursor_of, event};
 use crate::Shared;
 use fc_api::connectrpc::error::ConnectError;
 use fc_api::connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream};
 use fc_api::v1::*;
-use fc_app::{App, EventSignals, StreamGuard};
+use fc_app::{App, EventSignals, FeedPosition, FeedRead, StreamGuard};
 use fc_domain::event::EVENT_SHARDS;
 use fc_domain::EventKind;
 use futures::stream;
@@ -34,7 +38,11 @@ impl EventService for Events {
         }
         let after = match req.after.as_option() {
             None => None,
-            Some(c) => Some((c.txid, i64::try_from(c.seq).map_err(|_| ConnectError::invalid_argument("the cursor is not valid: use one this API returned"))?)),
+            Some(c) => Some(FeedPosition {
+                txid: c.txid,
+                seq: i64::try_from(c.seq).map_err(|_| ConnectError::invalid_argument("the cursor is not valid: use one this API returned"))?,
+                timeline: i32::try_from(c.timeline).map_err(|_| ConnectError::invalid_argument("the cursor is not valid: use one this API returned"))?,
+            }),
         };
         let kinds = req
             .kinds
@@ -44,7 +52,7 @@ impl EventService for Events {
         let cfg = &self.0.cfg;
         let max_batch = if req.max_batch == 0 { cfg.event_default_batch } else { req.max_batch.min(cfg.event_max_batch) }.max(1);
         // Registered for the lag metrics from here until the stream is dropped (finished, failed or the client left).
-        let guard = self.0.app.metrics().open_stream(&req.consumer, req.shard as u16, after);
+        let guard = self.0.app.metrics().open_stream(&req.consumer, req.shard as u16, after.map(|p| (p.txid, p.seq)));
         let state = Tail {
             guard,
             app: self.0.app.clone(),
@@ -68,6 +76,10 @@ impl EventService for Events {
     }
 }
 
+fn position(p: FeedPosition) -> EventCursor {
+    EventCursor { txid: p.txid, seq: p.seq as u64, timeline: p.timeline.max(0) as u32, ..Default::default() }
+}
+
 /// Everything one open stream owns. It borrows nothing from the request.
 struct Tail {
     /// Tells the metrics where this stream is, and leaves them when it is dropped.
@@ -76,7 +88,8 @@ struct Tail {
     signals: Arc<EventSignals>,
     stop: watch::Receiver<bool>,
     shard: u16,
-    cursor: Option<(u64, i64)>,
+    /// Where the stream is, with the timeline that position was read on.
+    cursor: Option<FeedPosition>,
     kinds: Vec<EventKind>,
     max_batch: i64,
     poll: Duration,
@@ -104,7 +117,7 @@ fn tail(state: Tail) -> impl futures::Stream<Item = Result<EventBatch, ConnectEr
             let notified = signals.shard(st.shard).notified();
             tokio::pin!(notified);
 
-            match st.app.read_events(st.shard, st.cursor, st.max_batch, &st.kinds).await {
+            match st.app.read_feed(st.shard, st.cursor, st.max_batch, &st.kinds).await {
                 // The database is busy or away for a moment: a reader of a long-lived stream waits and tries again, it does
                 // not end the stream (the consumer would only reconnect into the same trouble).
                 Err(fc_app::AppError::Unavailable(why)) => {
@@ -119,16 +132,39 @@ fn tail(state: Tail) -> impl futures::Stream<Item = Result<EventBatch, ConnectEr
                     st.failed = true;
                     return Some((Err(connect_err(e)), st));
                 }
-                Ok(rows) if !rows.is_empty() => {
-                    let last = cursor_of(rows.last().expect("rows is not empty"));
-                    st.cursor = Some((last.txid, last.seq as i64));
+                // The cursor is not from this database's history. Say so, once, in a batch of its own, and carry on from
+                // the position the database is at now; the consumer resyncs from the API. Silence would skip events.
+                Ok(FeedRead::Rewound { reason, was, resume }) => {
+                    st.cursor = Some(resume);
                     st.rechecks = 0;
                     st.last_sent = Instant::now();
-                    st.guard.sent(rows.len(), st.cursor);
-                    let batch = EventBatch { events: rows.into_iter().map(event).collect(), cursor: last.into(), ..Default::default() };
+                    st.guard.sent(0, Some((resume.txid, resume.seq)));
+                    let batch = EventBatch {
+                        cursor: position(resume).into(),
+                        rewound: true,
+                        rewound_from: position(was).into(),
+                        rewound_reason: reason.as_str().to_owned(),
+                        ..Default::default()
+                    };
                     return Some((Ok(batch), st));
                 }
-                Ok(_) => {}
+                Ok(FeedRead::Events { events, timeline }) if !events.is_empty() => {
+                    let last = cursor_of(events.last().expect("events is not empty"), timeline);
+                    st.cursor = Some(FeedPosition { txid: last.txid, seq: last.seq as i64, timeline });
+                    st.rechecks = 0;
+                    st.last_sent = Instant::now();
+                    st.guard.sent(events.len(), st.cursor.map(|p| (p.txid, p.seq)));
+                    let batch = EventBatch { events: events.into_iter().map(|e| event(e, timeline)).collect(), cursor: last.into(), ..Default::default() };
+                    return Some((Ok(batch), st));
+                }
+                Ok(FeedRead::Events { timeline, .. }) => {
+                    // Caught up: what the heartbeat carries says which timeline the position was last confirmed on.
+                    if let Some(c) = st.cursor.as_mut() {
+                        if timeline != 0 {
+                            c.timeline = timeline;
+                        }
+                    }
+                }
             }
 
             let wait = if st.rechecks > 0 { RECHECK_EVERY } else { st.poll };
@@ -138,8 +174,8 @@ fn tail(state: Tail) -> impl futures::Stream<Item = Result<EventBatch, ConnectEr
                 _ = tokio::time::sleep(wait) => st.rechecks = st.rechecks.saturating_sub(1),
                 _ = tokio::time::sleep_until(heartbeat_at) => {
                     st.last_sent = Instant::now();
-                    st.guard.sent(0, st.cursor);
-                    let cursor = st.cursor.map(|(txid, seq)| EventCursor { txid, seq: seq as u64, ..Default::default() });
+                    st.guard.sent(0, st.cursor.map(|p| (p.txid, p.seq)));
+                    let cursor = st.cursor.map(position);
                     return Some((Ok(EventBatch { cursor: cursor.into(), ..Default::default() }), st));
                 }
                 // Told to stop, or the server is gone.

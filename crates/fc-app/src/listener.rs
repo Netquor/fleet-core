@@ -111,12 +111,26 @@ async fn session(app: &App, stop: &mut watch::Receiver<bool>, ever_connected: &m
                     settings_stale = !reload(app).await;
                 }
                 let sent = tokio::time::timeout(Duration::from_secs(5), async {
-                    let mut c = app.inner.pool.acquire().await.map_err(|e| e.to_string())?;
-                    notify::heartbeat(&mut c, &app.inner.cfg.holder_id).await.map_err(|e| e.to_string())
+                    let mut c = app.inner.pool.acquire().await?;
+                    notify::heartbeat(&mut c, &app.inner.cfg.holder_id).await.map_err(|e| match e {
+                        fc_store::StoreError::Db(e) => e,
+                        other => sqlx::Error::Protocol(other.to_string()),
+                    })
                 })
                 .await;
-                if !matches!(sent, Ok(Ok(()))) {
-                    tracing::debug!("heartbeat not sent");
+                match sent {
+                    Ok(Ok(())) => {}
+                    // The server will not take a notification (it is a standby now, or going down): the LISTEN session is on
+                    // that server too, and a standby neither delivers other instances' notifications nor says so. Start over:
+                    // connections opened before this fault are retired, so the new session is made on whatever the endpoint
+                    // leads to now.
+                    Ok(Err(e)) if fc_store::health::fault_of(&e).is_some() => {
+                        if let Some(f) = fc_store::health::fault_of(&e) {
+                            fc_store::health::note_fault(f);
+                        }
+                        return Err(format!("the heartbeat was refused ({e}): the database is failing over"));
+                    }
+                    _ => tracing::debug!("heartbeat not sent"),
                 }
             }
             _ = tokio::time::sleep_until(last_heard + SILENCE) => {

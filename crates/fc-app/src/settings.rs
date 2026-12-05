@@ -295,6 +295,15 @@ pub static DEFINITIONS: &[SettingDef] = &[
          devices instead of inside the process. (The pool itself gives up after 30 seconds.)",
     ),
     SettingDef::int(
+        "device.request_timeout_ms",
+        30_000,
+        1000,
+        600_000,
+        "The longest one device request may take in all, in milliseconds. A request still waiting on the database after this \
+         (a connection that went half open when a server vanished, which TCP alone would not report for many minutes) is \
+         abandoned and answered 503 with a Retry-After of 15 to 45 seconds, and the connections opened before it are retired.",
+    ),
+    SettingDef::int(
         "api.db_wait_ms",
         2000,
         1,
@@ -581,6 +590,8 @@ pub struct Settings {
     pub idempotency_retention: Duration,
     /// `device.db_wait_ms`
     pub device_db_wait: Duration,
+    /// `device.request_timeout_ms`
+    pub device_request_timeout: Duration,
     /// `api.db_wait_ms`
     pub api_db_wait: Duration,
     /// `device.max_in_flight`; 0 means derived from the pool (see `App::device_in_flight_limit`).
@@ -645,6 +656,7 @@ impl Settings {
             housekeeping_interval: dur("housekeeping.interval_seconds", cfg.housekeeping_interval, 1),
             idempotency_retention: dur("idempotency.retention_days", cfg.idempotency_retention, 86_400),
             device_db_wait: Duration::from_millis(int("device.db_wait_ms").max(1) as u64),
+            device_request_timeout: Duration::from_millis(int("device.request_timeout_ms").max(1000) as u64),
             api_db_wait: Duration::from_millis(int("api.db_wait_ms").max(1) as u64),
             device_max_in_flight: int("device.max_in_flight").clamp(0, 1_000_000) as u32,
             metrics_public: values["metrics.public"].as_bool().unwrap_or(false),

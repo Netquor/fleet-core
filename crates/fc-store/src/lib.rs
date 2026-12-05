@@ -20,6 +20,7 @@ mod error;
 pub mod enrollments;
 pub mod events;
 pub mod groups;
+pub mod health;
 pub mod idempotency;
 pub mod import;
 pub mod leases;

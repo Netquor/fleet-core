@@ -459,14 +459,22 @@ async fn a_stale_batch_cannot_overwrite_a_newer_one_even_when_a_long_transaction
         change(&pool, &b_free, "newer").await;
         let mut b = pool.begin().await.unwrap();
         let in_b = desired::inputs(&mut b, std::slice::from_ref(without_lock)).await.unwrap();
-        assert_eq!(in_a.label, in_b.label, "the frozen snapshot labels both batches alike, so the label cannot order them");
+        // The label is the oldest transaction of the whole server, other databases included. When this test's frozen
+        // transaction is the oldest, both batches get its id; when something older elsewhere ended between the two reads,
+        // the labels differ and the label alone does order them. Both are shown for what they are.
+        let alike = in_a.label == in_b.label;
         assert_ne!(token_of(&in_a), token_of(&in_b));
         desired::write_states(&mut b, &[write_of(without_lock, &token_of(&in_b))], in_b.label).await.unwrap();
         b.commit().await.unwrap();
         let written = desired::write_states(&mut a, &[write_of(without_lock, &token_of(&in_a))], in_a.label).await.unwrap();
         a.commit().await.unwrap();
-        assert_eq!(written.len(), 1, "the label let the stale write through");
-        assert_eq!(stored_token(&pool, without_lock).await, token_of(&in_a), "this is the weakness: the older result won");
+        if alike {
+            assert_eq!(written.len(), 1, "the label let the stale write through");
+            assert_eq!(stored_token(&pool, without_lock).await, token_of(&in_a), "this is the weakness: the older result won");
+        } else {
+            assert!(written.is_empty(), "labels that differ order the two batches");
+            assert_eq!(stored_token(&pool, without_lock).await, token_of(&in_b));
+        }
     }
 
     // 2. With the lock, B cannot read until A has committed, so it reads inputs at least as new as A's result and the

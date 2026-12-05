@@ -109,7 +109,28 @@ pub(crate) struct Inner {
     pub workflow_wake: Notify,
     /// Wakes the license workers: licenses were asked for on this instance.
     pub apps_wake: Notify,
+    /// The last answer of the readiness probe and when it was taken (see [`App::database_readiness`]).
+    pub ready: Mutex<Option<(Instant, DbReadiness)>>,
+    /// When a probe that found the database read-only last retired the pool's connections.
+    pub ro_purged: Mutex<Option<Instant>>,
+    /// The database timeline last seen by an event reader; 0 until one has read.
+    pub timeline: std::sync::atomic::AtomicI32,
 }
+
+/// What the database is to this instance, for `/readyz`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbReadiness {
+    /// Answers, and accepts writes.
+    Ready,
+    /// Answers but refuses writes: a standby, or a primary that was demoted while the endpoint still points at it.
+    ReadOnly,
+    /// Does not answer in time.
+    Unreachable,
+}
+
+/// How long an answer of the readiness probe is reused. A probe is one cheap statement, but a load balancer asks every
+/// instance every second or so, and a crowd of them should not each cost a round trip.
+const READY_CACHE: Duration = Duration::from_secs(1);
 
 /// The certificate a device request came with, as the edge read it, and the URL parameters it was sent to. Plain
 /// data: the use cases never parse certificates or URLs.
@@ -205,6 +226,9 @@ impl App {
                 apps_clients: Mutex::new(HashMap::new()),
                 workflow_wake: Notify::new(),
                 apps_wake: Notify::new(),
+                ready: Mutex::new(None),
+                ro_purged: Mutex::new(None),
+                timeline: std::sync::atomic::AtomicI32::new(0),
             }),
         }
     }
@@ -254,10 +278,101 @@ impl App {
         }
     }
 
-    /// Like [`App::acquire`], then `BEGIN`.
+    /// Like [`App::acquire`], then `BEGIN`. If `BEGIN` itself finds the connection dead (the usual first sign of a
+    /// failover on a pooled connection), nothing has been done yet, so it is sent again once on a fresh connection.
     pub(crate) async fn begin(&self) -> Result<Transaction<'static, Postgres>> {
-        let conn = self.acquire().await?;
-        Ok(Transaction::begin(conn, None).await?)
+        let mut attempt = 0;
+        loop {
+            let conn = self.acquire().await?;
+            match Transaction::begin(conn, None).await {
+                Err(e) if self.retry_fresh(&e, &mut attempt) => continue,
+                r => return Ok(r?),
+            }
+        }
+    }
+
+    /// Whether a statement that failed with `e` did nothing and should be sent once more on another connection: a dead
+    /// or shut-down connection, the first time. It records the fault, which retires the connections opened before it,
+    /// so the next `acquire` opens a fresh one instead of handing out another dead one. Used only where the statement
+    /// is a read or the opening of a transaction: a write that failed on the way may or may not have happened.
+    pub(crate) fn retry_fresh(&self, e: &sqlx::Error, attempt: &mut u32) -> bool {
+        if *attempt > 0 {
+            return false;
+        }
+        let Some(fault) = fc_store::health::fault_of(e).filter(|f| f.retry_on_fresh_connection()) else { return false };
+        fc_store::health::note_fault(fault);
+        self.inner.metrics.db_retried();
+        *attempt += 1;
+        true
+    }
+
+    /// Like [`App::retry_fresh`] for a store error.
+    pub(crate) fn retry_fresh_store(&self, e: &fc_store::StoreError, attempt: &mut u32) -> bool {
+        matches!(e, fc_store::StoreError::Db(e) if self.retry_fresh(e, attempt))
+    }
+
+    /// Whether the database answers and accepts writes, for `/readyz`. One statement on a pooled connection, reused for a
+    /// second, so a crowd of probes costs one. A server that answers but refuses writes is not ready: this instance
+    /// could serve nothing a device sends except its idle poll, and the load balancer should look elsewhere. When
+    /// it finds one, it retires the connections opened before, so a pool that was pointed at the old primary does not
+    /// keep using it.
+    pub async fn database_readiness(&self, budget: Duration) -> DbReadiness {
+        {
+            let cached = self.inner.ready.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((at, r)) = *cached {
+                if at.elapsed() < READY_CACHE {
+                    return r;
+                }
+            }
+        }
+        let probe = async {
+            let mut c = self.inner.pool.acquire().await?;
+            fc_store::health::writable(&mut c).await.map_err(|e| match e {
+                fc_store::StoreError::Db(e) => e,
+                other => sqlx::Error::Protocol(other.to_string()),
+            })
+        };
+        let verdict = match tokio::time::timeout(budget, probe).await {
+            Ok(Ok(true)) => DbReadiness::Ready,
+            Ok(Ok(false)) => DbReadiness::ReadOnly,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "not ready: the database failed the probe");
+                if let Some(f) = fc_store::health::fault_of(&e) {
+                    fc_store::health::note_fault(f);
+                }
+                DbReadiness::Unreachable
+            }
+            Err(_) => {
+                tracing::warn!("not ready: the database probe timed out");
+                DbReadiness::Unreachable
+            }
+        };
+        let mut cached = self.inner.ready.lock().unwrap_or_else(|p| p.into_inner());
+        let before = cached.map(|(_, r)| r);
+        if verdict == DbReadiness::ReadOnly {
+            // The connections opened before this may be to the old primary, so they are retired: when it starts, and again
+            // every few seconds while it lasts (the pool refills from an endpoint that may still lead to the old primary).
+            // Doing it on every probe would reconnect the whole pool every second for as long as the database stays read-only.
+            let mut purged = self.inner.ro_purged.lock().unwrap_or_else(|p| p.into_inner());
+            if purged.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
+                fc_store::health::note_fault(fc_store::health::Fault::ReadOnly);
+                *purged = Some(Instant::now());
+            }
+            if before != Some(DbReadiness::ReadOnly) {
+                tracing::warn!("not ready: the database refuses writes (a standby, or a primary that was demoted); the endpoint may still point at the old primary");
+            }
+        } else if verdict == DbReadiness::Ready && matches!(before, Some(DbReadiness::ReadOnly | DbReadiness::Unreachable)) {
+            tracing::info!("the database answers and accepts writes again");
+        }
+        self.inner.metrics.db_writable(verdict == DbReadiness::Ready);
+        *cached = Some((Instant::now(), verdict));
+        verdict
+    }
+
+    /// Tells the pool that a database call hung until the request gave up on it: the connection may be half open (a
+    /// server that vanished without closing it), so connections opened before now are retired.
+    pub fn note_database_stall(&self) {
+        fc_store::health::note_fault(fc_store::health::Fault::Connection);
     }
 
     /// Wake-ups for event readers, signalled by the notification listener (see [`EventSignals`]). The edge's open
@@ -394,9 +509,16 @@ impl App {
             }
         }
         self.inner.metrics.cache_miss();
+        // A read, so a dead connection is retried once on a fresh one (see `retry_fresh`).
         let on_record = {
-            let mut c = self.acquire().await?;
-            cert_auth::is_associated(&mut c, device, cert.sha256).await?
+            let mut attempt = 0;
+            loop {
+                let mut c = self.acquire().await?;
+                match cert_auth::is_associated(&mut c, device, cert.sha256).await {
+                    Err(e) if self.retry_fresh_store(&e, &mut attempt) => continue,
+                    r => break r?,
+                }
+            }
         };
         if on_record {
             if use_cache {

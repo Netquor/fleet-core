@@ -800,11 +800,12 @@ async fn only_one_instance_syncs_a_token_at_a_time() {
         .await
         .unwrap();
     assert!(matches!(other.ade_sync_token(&id, None).await.unwrap(), SyncOutcome::Ran(_)));
-    sqlx::query("INSERT INTO leases (name, holder, expires_at) VALUES ($1, 'alive', now() + interval '1 hour') ON CONFLICT (name) DO UPDATE SET holder = 'alive', expires_at = now() + interval '1 hour'")
+    sqlx::query("INSERT INTO leases (name, holder, expires_at) VALUES ($1, 'alive', now() + interval '100 seconds') ON CONFLICT (name) DO UPDATE SET holder = 'alive', expires_at = now() + interval '100 seconds'")
         .bind(format!("ade-sync:{id}"))
         .execute(&r.pool)
         .await
         .unwrap();
+    // (A lease further out than its ttl plus a minute is taken for a clock mistake; see `leases::try_acquire`.)
     assert_eq!(other.ade_sync_token(&id, None).await.unwrap(), SyncOutcome::Busy, "a lease someone holds is respected");
 }
 

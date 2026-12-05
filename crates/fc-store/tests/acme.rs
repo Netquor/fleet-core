@@ -26,6 +26,9 @@ async fn order(pool: &fc_store::PgPool, account: &str, identifier: &str, status:
     id
 }
 
+/// Two tests below expire every grant in the table; a test that needs a live grant must not run beside them.
+static GRANTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nonce_is_used_once_even_when_many_requests_race_for_it() {
     let pool = pool().await;
@@ -60,6 +63,7 @@ async fn an_account_is_made_once_per_key() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grant_opens_one_order_even_when_devices_race_for_it() {
+    let _grants = GRANTS.lock().await;
     let pool = pool().await;
     for _ in 0..5 {
         let secret = uniq("grant");
@@ -82,7 +86,7 @@ async fn a_grant_opens_one_order_even_when_devices_race_for_it() {
         for t in tasks {
             won.extend(t.await.unwrap());
         }
-        assert_eq!(won.len(), 1, "exactly one of eight orders gets the grant");
+        assert_eq!(won.len(), 1, "exactly one of eight orders gets the grant (secret {secret}, got {won:?})");
         assert_eq!(won[0].expected.serial.as_deref(), Some("C02X"), "what the grant says the device must be comes with it");
         assert_eq!(won[0].origin["source"], "ade");
     }
@@ -90,6 +94,7 @@ async fn a_grant_opens_one_order_even_when_devices_race_for_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_expired_grant_and_a_grant_taken_as_a_challenge_are_not_found() {
+    let _grants = GRANTS.lock().await;
     let pool = pool().await;
     let mut c = pool.acquire().await.unwrap();
     let secret = uniq("grant");
@@ -165,6 +170,7 @@ async fn an_order_that_ran_out_of_time_is_invalid_and_cannot_be_answered_or_fina
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn housekeeping_deletes_what_is_dead_in_bounded_batches_and_keeps_what_is_not() {
+    let _grants = GRANTS.lock().await;
     let pool = pool().await;
     let mut c = pool.acquire().await.unwrap();
     // Isolate from other tests: this one counts what it deletes, so it makes its own rows and checks them by id.
@@ -227,6 +233,7 @@ fn new_link<'a>(id: &'a str, code: &'a str, mode: &'a EnrollmentMode, params: &'
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_hands_out_a_challenge_or_an_acme_grant_by_its_identity_source_and_revoking_it_removes_both() {
+    let _grants = GRANTS.lock().await;
     let pool = pool().await;
     let mut c = pool.acquire().await.unwrap();
     let mut params = Params::new();

@@ -188,10 +188,13 @@ pub async fn get_cursor(conn: &mut PgConnection, consumer: &str, shard: u16) -> 
     .transpose()
 }
 
+/// Stores the cursor, stamped with the timeline the database is on now. A consumer that stores its cursor in a
+/// different transaction from the one that read the batch should use [`set_cursor_on`] with the timeline the batch
+/// was read on: a failover between the two would otherwise stamp a cursor from the old history with the new one.
 pub async fn set_cursor(conn: &mut PgConnection, consumer: &str, shard: u16, cursor: (u64, i64)) -> Result<()> {
     sqlx::query(
-        "INSERT INTO event_cursors (consumer, shard, txid, seq) VALUES ($1, $2, $3::text::xid8, $4)
-         ON CONFLICT (consumer, shard) DO UPDATE SET txid = EXCLUDED.txid, seq = EXCLUDED.seq, updated_at = now()",
+        "INSERT INTO event_cursors (consumer, shard, txid, seq, timeline) VALUES ($1, $2, $3::text::xid8, $4, fc_timeline())
+         ON CONFLICT (consumer, shard) DO UPDATE SET txid = EXCLUDED.txid, seq = EXCLUDED.seq, timeline = EXCLUDED.timeline, updated_at = now()",
     )
     .bind(consumer)
     .bind(shard as i16)
@@ -200,6 +203,146 @@ pub async fn set_cursor(conn: &mut PgConnection, consumer: &str, shard: u16, cur
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Like [`set_cursor`], stamping the cursor with `timeline` (0: unknown).
+pub async fn set_cursor_on(conn: &mut PgConnection, consumer: &str, shard: u16, cursor: (u64, i64), timeline: i32) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO event_cursors (consumer, shard, txid, seq, timeline) VALUES ($1, $2, $3::text::xid8, $4, $5)
+         ON CONFLICT (consumer, shard) DO UPDATE SET txid = EXCLUDED.txid, seq = EXCLUDED.seq, timeline = EXCLUDED.timeline, updated_at = now()",
+    )
+    .bind(consumer)
+    .bind(shard as i16)
+    .bind(cursor.0.to_string())
+    .bind(cursor.1)
+    .bind(timeline)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A cursor that the database's history no longer contains
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Where this database's history stands: what a cursor is compared with. One cheap statement, run once per batch a
+/// reader reads (never per event).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedState {
+    /// The PostgreSQL timeline the database writes on (0: unknown, a standby).
+    pub timeline: i32,
+    /// The next transaction id this database will hand out. Every event it has ever committed has a smaller one.
+    pub next_xid: u64,
+    /// The oldest transaction still running (or `next_xid` when none is): events below it are all readable.
+    pub horizon: u64,
+}
+
+pub async fn feed_state(conn: &mut PgConnection) -> Result<FeedState> {
+    let row = sqlx::query(
+        "SELECT fc_timeline() AS timeline, pg_snapshot_xmax(pg_current_snapshot())::text AS next_xid,
+                pg_snapshot_xmin(pg_current_snapshot())::text AS horizon",
+    )
+    .fetch_one(conn)
+    .await?;
+    let (next, horizon): (String, String) = (row.try_get("next_xid")?, row.try_get("horizon")?);
+    Ok(FeedState { timeline: row.try_get("timeline")?, next_xid: parse_txid(&next)?, horizon: parse_txid(&horizon)? })
+}
+
+/// Why a cursor cannot be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rewind {
+    /// The cursor's transaction id has not been handed out by this database yet: the database lost transactions the
+    /// consumer had seen (a promoted replica that was behind), or is a different database altogether.
+    AheadOfDatabase,
+    /// The cursor was issued on another timeline: the database was promoted since. Transaction ids handed out after
+    /// the promotion reuse numbers of the old history, so the cursor may sit past events the consumer never saw, even
+    /// though its number is below the next one.
+    OtherTimeline,
+}
+
+impl Rewind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AheadOfDatabase => "ahead_of_database",
+            Self::OtherTimeline => "other_timeline",
+        }
+    }
+}
+
+/// Whether a consumer's cursor `(txid, timeline)` can be resumed from on a database in state `now`. `timeline` 0 means
+/// the cursor does not say (a consumer older than this check, or a cursor stored before migration 0009): then only
+/// the transaction id can be compared. A cursor that has seen nothing (txid 0) is always fine.
+///
+/// Soundness: events are committed with `txid < next_xid`, so a cursor at or past `next_xid` cannot come from this
+/// history. That alone is not enough, because after a promotion the counter catches up with a cursor that is
+/// still from the lost history, and from then on it looks valid; the timeline closes that gap. The cost is that a
+/// promotion that lost nothing is flagged too: a cursor does not say whether the events it passed were replicated.
+pub fn rewound(txid: u64, timeline: i32, now: &FeedState) -> Option<Rewind> {
+    if txid == 0 {
+        return None;
+    }
+    if txid >= now.next_xid {
+        return Some(Rewind::AheadOfDatabase);
+    }
+    if timeline != 0 && now.timeline != 0 && timeline != now.timeline {
+        return Some(Rewind::OtherTimeline);
+    }
+    None
+}
+
+/// Where a reader resumes after a rewind: just before everything that is still to commit. Every event that exists
+/// now is before it, so the consumer must resync from the current state (it was told to); every event committed after
+/// is after it.
+pub fn resume_position(now: &FeedState) -> (u64, i64) {
+    (now.horizon.saturating_sub(1), i64::MAX)
+}
+
+/// A cursor held in `event_cursors`, with the timeline it was written on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredCursor {
+    pub txid: u64,
+    pub seq: i64,
+    pub timeline: i32,
+}
+
+/// What a consumer that keeps its cursor in `event_cursors` finds when it asks where to resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resume {
+    /// No cursor stored: start from the oldest event kept.
+    Fresh,
+    /// Resume after this cursor.
+    At((u64, i64)),
+    /// The stored cursor is not from this database's history. The stored row has been moved to `resume` (so this is
+    /// reported once); the consumer must resync its state, then read on from `resume`.
+    Rewound { reason: Rewind, was: (u64, i64), resume: (u64, i64) },
+}
+
+/// Reads the stored cursor of `consumer` for `shard` and checks it against the database's history. On a rewind it
+/// rewrites the stored cursor to the safe position, in the caller's transaction.
+pub async fn resume_from_stored(conn: &mut PgConnection, consumer: &str, shard: u16) -> Result<Resume> {
+    let row = sqlx::query("SELECT txid::text AS txid, seq, timeline FROM event_cursors WHERE consumer = $1 AND shard = $2 FOR UPDATE")
+        .bind(consumer)
+        .bind(shard as i16)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(r) = row else { return Ok(Resume::Fresh) };
+    let txid: String = r.try_get("txid")?;
+    let stored = StoredCursor { txid: parse_txid(&txid)?, seq: r.try_get("seq")?, timeline: r.try_get("timeline")? };
+    let now = feed_state(&mut *conn).await?;
+    match rewound(stored.txid, stored.timeline, &now) {
+        None => {
+            if stored.timeline == 0 && now.timeline != 0 {
+                // An unstamped cursor that is sound by its transaction id is stamped now, so the next promotion is caught.
+                set_cursor_on(&mut *conn, consumer, shard, (stored.txid, stored.seq), now.timeline).await?;
+            }
+            Ok(Resume::At((stored.txid, stored.seq)))
+        }
+        Some(reason) => {
+            let resume = resume_position(&now);
+            set_cursor_on(&mut *conn, consumer, shard, resume, now.timeline).await?;
+            Ok(Resume::Rewound { reason, was: (stored.txid, stored.seq), resume })
+        }
+    }
 }
 
 async fn run_all(tx: &mut PgConnection, statements: &[String]) -> std::result::Result<(), sqlx::Error> {
@@ -295,4 +438,53 @@ pub async fn drop_partitions_older_than(conn: &mut PgConnection, cutoff: OffsetD
         dropped.push(name);
     }
     Ok(dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(timeline: i32, next_xid: u64) -> FeedState {
+        FeedState { timeline, next_xid, horizon: next_xid.saturating_sub(3) }
+    }
+
+    #[test]
+    fn a_cursor_past_the_next_transaction_id_is_ahead_of_the_database() {
+        assert_eq!(rewound(1000, 1, &at(1, 1000)), Some(Rewind::AheadOfDatabase), "the next id has not been handed out");
+        assert_eq!(rewound(5000, 1, &at(1, 1000)), Some(Rewind::AheadOfDatabase));
+        assert_eq!(rewound(5000, 0, &at(1, 1000)), Some(Rewind::AheadOfDatabase), "an unstamped cursor is compared by id too");
+        assert_eq!(rewound(999, 1, &at(1, 1000)), None, "the last id handed out is behind");
+    }
+
+    #[test]
+    fn a_cursor_from_another_timeline_is_flagged_even_after_ids_caught_up() {
+        // The promoted copy's counter has passed the number the consumer holds: it looks valid by number alone.
+        assert_eq!(rewound(500, 1, &at(2, 9000)), Some(Rewind::OtherTimeline));
+        assert_eq!(rewound(500, 2, &at(2, 9000)), None);
+    }
+
+    #[test]
+    fn an_unknown_timeline_on_either_side_is_not_a_mismatch() {
+        assert_eq!(rewound(500, 0, &at(2, 9000)), None, "a cursor that does not say (an older consumer)");
+        assert_eq!(rewound(500, 1, &at(0, 9000)), None, "a standby cannot say");
+    }
+
+    #[test]
+    fn a_cursor_that_has_seen_nothing_is_never_a_rewind() {
+        assert_eq!(rewound(0, 1, &at(7, 10)), None);
+        assert_eq!(rewound(0, 0, &at(0, 0)), None);
+    }
+
+    #[test]
+    fn the_resume_position_is_just_before_everything_still_to_commit() {
+        let s = FeedState { timeline: 2, next_xid: 100, horizon: 90 };
+        assert_eq!(resume_position(&s), (89, i64::MAX));
+        assert_eq!(resume_position(&FeedState { timeline: 2, next_xid: 0, horizon: 0 }), (0, i64::MAX));
+    }
+
+    #[test]
+    fn reasons_have_stable_names() {
+        assert_eq!(Rewind::AheadOfDatabase.as_str(), "ahead_of_database");
+        assert_eq!(Rewind::OtherTimeline.as_str(), "other_timeline");
+    }
 }

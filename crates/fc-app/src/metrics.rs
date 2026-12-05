@@ -461,6 +461,14 @@ pub struct Metrics {
     tokio_queue_depth: Gauge,
     sampler_errors: Counter,
 
+    db_faults: Family<KindLabels, Counter>,
+    /// What `db_faults` has been given so far of the process-wide counts (they live in `fc_store::health`).
+    db_faults_reported: Mutex<[u64; 3]>,
+    db_retries: Counter,
+    db_writable: Gauge,
+    db_timeline: Gauge,
+    event_feed_rewinds: Family<KindLabels, Counter>,
+
     request_types: Bounded,
     consumers: Bounded,
     calls: Bounded,
@@ -586,6 +594,12 @@ impl Metrics {
             tokio_alive_tasks: reg!("tokio_alive_tasks", "Tasks alive in the async runtime.", Gauge::default()),
             tokio_queue_depth: reg!("tokio_global_queue_depth", "Tasks waiting in the runtime's global queue.", Gauge::default()),
             sampler_errors: reg!("sampler_errors", "Times the database sampler failed (its gauges keep their last values).", Counter::default()),
+            db_faults: reg!("db_faults", "Database faults a failover produces, by kind (connection: a dead connection; shutdown: the server going down or refusing connections; read_only: a write refused because the server is read-only). Counted for the process, not per instance of the app.", Family::default()),
+            db_faults_reported: Mutex::new([0; 3]),
+            db_retries: reg!("db_retries", "Statements sent a second time on a fresh connection because the first found its connection dead (reads and the opening of a transaction only).", Counter::default()),
+            db_writable: reg!("db_writable", "1 when the last readiness probe found the database accepting writes, 0 when it was read-only or unreachable.", Gauge::default()),
+            db_timeline: reg!("db_timeline", "The PostgreSQL timeline the last event read saw (0: not read yet or a standby). A change means the database was promoted.", Gauge::default()),
+            event_feed_rewinds: reg!("event_feed_rewinds", "Event readers whose cursor was not from this database's history, by reason (ahead_of_database, other_timeline). Each was told to resync.", Family::default()),
             request_types: Bounded::new(MAX_REQUEST_TYPES),
             consumers: Bounded::new(MAX_CONSUMERS),
             calls: Bounded::new(MAX_CALLS),
@@ -904,6 +918,32 @@ impl Metrics {
         self.sampler_errors.inc();
     }
 
+    pub(crate) fn db_retried(&self) {
+        self.db_retries.inc();
+    }
+
+    pub(crate) fn db_writable(&self, writable: bool) {
+        self.db_writable.set(i64::from(writable));
+    }
+
+    pub(crate) fn db_timeline(&self, timeline: i32) {
+        self.db_timeline.set(i64::from(timeline));
+    }
+
+    pub(crate) fn feed_rewound(&self, reason: &'static str) {
+        self.event_feed_rewinds.get_or_create(&KindLabels { kind: reason }).inc();
+    }
+
+    /// Adds what the process-wide fault counters have counted since the last scrape.
+    fn publish_db_faults(&self) {
+        let mut reported = self.db_faults_reported.lock().unwrap_or_else(|p| p.into_inner());
+        for (i, (fault, total)) in fc_store::health::fault_counts().into_iter().enumerate() {
+            let delta = total.saturating_sub(reported[i]);
+            self.db_faults.get_or_create(&KindLabels { kind: fault.as_str() }).inc_by(delta);
+            reported[i] = total;
+        }
+    }
+
     pub(crate) fn set_build(&self, b: BuildInfo) {
         if self.build.set(b.clone()).is_ok() {
             self.build_info.get_or_create(&BuildLabels { version: b.version, commit: b.commit, built: b.built }).set(1);
@@ -987,6 +1027,7 @@ impl App {
         m.auth_cache_entries.set(self.inner.co.entries() as i64);
         m.event_streams_open.set(m.streams.lock().unwrap_or_else(|p| p.into_inner()).len() as i64);
         m.uptime_seconds.set(m.started.elapsed().as_secs_f64());
+        m.publish_db_faults();
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             let rt = h.metrics();
             m.tokio_workers.set(rt.num_workers() as i64);

@@ -50,13 +50,18 @@ const PING_IDLE_AFTER: Duration = Duration::from_secs(10);
 /// In-flight requests get this long to finish when shutdown begins.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 
-/// Connects the pool. Fails when the database cannot be reached.
+/// The longest a check of an idle connection may take. A connection to a server that vanished without closing it never
+/// answers, and without a bound the check would wait for TCP to notice, which takes many minutes.
+const PING_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The pool's options, without connecting. [`connect`] uses them; tests that need to add to them (a hook that runs on
+/// each new connection) start from here.
 ///
-/// `FLEETCORE_DB_MAX_CONNECTIONS` is the number of connections for requests and workers. The notification listener
-/// (the process's one `LISTEN` session, see `fc_app`) holds a connection of the pool for good, so the pool is one
-/// larger than that. `LISTEN` needs a session that lasts: connect to PostgreSQL directly or through a pooler in session
-/// mode, never through PgBouncer in transaction mode.
-pub async fn connect(db: &DbSettings) -> anyhow::Result<PgPool> {
+/// After a failover the pool must not keep using what it opened before: connections to the old primary are dead, or
+/// worse, alive but read-only. Three things see to that. A connection is checked when it is returned (sqlx pings it) and
+/// when it has been idle for 10 s. And any fault of the kind a failover produces (see `fc_store::health`) retires every
+/// connection opened before it, as it is returned or taken, without a round trip.
+pub fn pool_options(db: &DbSettings) -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(db.max_connections.saturating_add(1))
         // Connections are opened up front, not as the first requests ask: opening one takes tens of milliseconds, which is
@@ -69,15 +74,56 @@ pub async fn connect(db: &DbSettings) -> anyhow::Result<PgPool> {
         .before_acquire(|conn, meta| {
             Box::pin(async move {
                 use sqlx::Connection;
+                if fc_store::health::is_stale(meta.age) {
+                    return Ok(false);
+                }
                 if meta.idle_for >= PING_IDLE_AFTER {
-                    conn.ping().await?;
+                    // Dead, or not answering in time: either way not this connection.
+                    return Ok(matches!(tokio::time::timeout(PING_TIMEOUT, conn.ping()).await, Ok(Ok(()))));
                 }
                 Ok(true)
             })
         })
+        // sqlx pings a connection as it is returned, which drops a dead one; this drops one that is alive but was opened
+        // before a failover fault (a primary that was demoted answers pings and refuses every write).
+        .after_release(|_, meta| Box::pin(async move { Ok(!fc_store::health::is_stale(meta.age)) }))
+}
+
+/// Connects the pool. Fails when the database cannot be reached.
+///
+/// `FLEETCORE_DB_MAX_CONNECTIONS` is the number of connections for requests and workers. The notification listener
+/// (the process's one `LISTEN` session, see `fc_app`) holds a connection of the pool for good, so the pool is one
+/// larger than that. `LISTEN` needs a session that lasts: connect to PostgreSQL directly or through a pooler in session
+/// mode, never through PgBouncer in transaction mode.
+pub async fn connect(db: &DbSettings) -> anyhow::Result<PgPool> {
+    pool_options(db)
         .connect(&db.database_url)
         .await
         .context("cannot connect to the database: check DATABASE_URL and that PostgreSQL is running")
+}
+
+/// Connects and migrates, trying again until it works or a stop signal arrives. A process that starts while the
+/// database is down, or while it is mid-failover and still read-only, waits for it instead of exiting: nobody has to
+/// restart it afterward.
+async fn connect_and_migrate(db: &DbSettings) -> anyhow::Result<Option<PgPool>> {
+    let mut wait = Duration::from_millis(500);
+    let mut stop = std::pin::pin!(stop_signal());
+    loop {
+        let attempt = async {
+            let pool = connect(db).await?;
+            migrate(&pool).await?;
+            anyhow::Ok(pool)
+        };
+        match attempt.await {
+            Ok(pool) => return Ok(Some(pool)),
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), retry_in = ?wait, "the database is not ready; waiting for it"),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = &mut stop => return Ok(None),
+        }
+        wait = (wait * 2).min(Duration::from_secs(10));
+    }
 }
 
 /// Runs the embedded migrations. Safe when several instances start together.
@@ -197,8 +243,7 @@ pub async fn assemble(pool: PgPool, settings: &Settings, opts: Options) -> anyho
 
 /// `fleetcore serve`: migrate, listen, and run until SIGTERM or SIGINT.
 pub async fn serve(settings: Settings, logging: &Logging) -> anyhow::Result<()> {
-    let pool = connect(&settings.db).await?;
-    migrate(&pool).await?;
+    let Some(pool) = connect_and_migrate(&settings.db).await? else { return Ok(()) };
     let running = assemble(pool.clone(), &settings, Options { catalog: Some(Arc::new(catalog::HttpCatalogSource::new())), ..Default::default() }).await?;
     logging.apply(LogFormat::parse(running.app.settings().log_format()));
     let listener = tokio::net::TcpListener::bind(settings.listen)

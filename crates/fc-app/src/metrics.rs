@@ -232,8 +232,8 @@ struct BuildLabels {
 }
 
 type Seconds = Gauge<f64, AtomicU64>;
-/// An event stream's resume cursor: transaction id and sequence.
-type Cursor = Option<(u64, i64)>;
+/// An event stream's resume cursor: timeline, transaction id and sequence.
+type Cursor = Option<fc_store::events::Cursor>;
 /// What the sampler published last time: `(shard, consumer)` series and `consumer` series.
 type Published = (HashSet<(u16, String)>, HashSet<String>);
 type Hist = fn() -> Histogram;
@@ -293,7 +293,7 @@ struct StreamEntry {
     shard: u16,
     consumer: String,
     /// The cursor of the last batch sent (the stream's resume point).
-    cursor: Mutex<Option<(u64, i64)>>,
+    cursor: Mutex<Option<fc_store::events::Cursor>>,
 }
 
 /// An open event stream's registration. Dropping it (the stream ended, or the client went away) removes the stream
@@ -306,7 +306,7 @@ pub struct StreamGuard {
 
 impl StreamGuard {
     /// A batch of `events` was handed to the client; `cursor` is where the stream resumes after it.
-    pub fn sent(&self, events: usize, cursor: Option<(u64, i64)>) {
+    pub fn sent(&self, events: usize, cursor: Option<fc_store::events::Cursor>) {
         *self.entry.cursor.lock().unwrap_or_else(|p| p.into_inner()) = cursor;
         let c = ConsumerLabels { consumer: self.entry.consumer.clone() };
         if events == 0 {
@@ -599,7 +599,7 @@ impl Metrics {
             db_retries: reg!("db_retries", "Statements sent a second time on a fresh connection because the first found its connection dead (reads and the opening of a transaction only).", Counter::default()),
             db_writable: reg!("db_writable", "1 when the last readiness probe found the database accepting writes, 0 when it was read-only or unreachable.", Gauge::default()),
             db_timeline: reg!("db_timeline", "The PostgreSQL timeline the last event read saw (0: not read yet or a standby). A change means the database was promoted.", Gauge::default()),
-            event_feed_rewinds: reg!("event_feed_rewinds", "Event readers whose cursor was not from this database's history, by reason (ahead_of_database, other_timeline). Each was told to resync.", Family::default()),
+            event_feed_rewinds: reg!("event_feed_rewinds", "Event readers whose cursor named a position this database does not have, by reason (ahead_of_database, other_timeline). Each was told once to resync; the feed went on from the last event the database has before it.", Family::default()),
             request_types: Bounded::new(MAX_REQUEST_TYPES),
             consumers: Bounded::new(MAX_CONSUMERS),
             calls: Bounded::new(MAX_CALLS),
@@ -868,7 +868,7 @@ impl Metrics {
     }
 
     /// Registers an open event stream for the lag metrics. `cursor` is where it starts.
-    pub fn open_stream(self: &Arc<Self>, consumer: &str, shard: u16, cursor: Option<(u64, i64)>) -> StreamGuard {
+    pub fn open_stream(self: &Arc<Self>, consumer: &str, shard: u16, cursor: Option<fc_store::events::Cursor>) -> StreamGuard {
         let entry = Arc::new(StreamEntry { shard, consumer: self.consumer_label(consumer), cursor: Mutex::new(cursor) });
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed);
         self.streams.lock().unwrap_or_else(|p| p.into_inner()).insert(id, entry.clone());

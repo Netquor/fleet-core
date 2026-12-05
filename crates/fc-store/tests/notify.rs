@@ -43,14 +43,30 @@ async fn authenticate_checkout_forget_and_certificate_changes_are_announced() {
     let mut c = pool.acquire().await.unwrap();
     let w = Duration::from_secs(5);
 
+    // A device that is new has nothing cached anywhere, and announcing it would make its transaction take the lock every
+    // notifying transaction queues for until its commit is durable: first enrollments are silent.
     let d = uniq("n-dev");
     e::authenticate(&mut c, &device(&d), &info()).await.unwrap();
+    cert_auth::replace(&mut c, &id(&d), b"first").await.unwrap();
+    assert!(!hears(&mut l, &d, Duration::from_millis(500)).await, "the first authenticate of a device announces nothing");
+    // Authenticating again starts the enrollment afresh: that is announced.
+    e::authenticate(&mut c, &device(&d), &info()).await.unwrap();
     assert!(hears(&mut l, &d, w).await, "authenticate");
+    // Replacing the certificate with the same one removes nothing; with another one it does.
+    cert_auth::replace(&mut c, &id(&d), b"first").await.unwrap();
+    assert!(!hears(&mut l, &d, Duration::from_millis(500)).await, "nothing was removed");
+    cert_auth::replace(&mut c, &id(&d), b"second").await.unwrap();
+    assert!(hears(&mut l, &d, w).await, "a certificate was removed");
 
-    // A user channel announces its device.
+    // A user channel announces its device, when it was there before.
     let d2 = uniq("n-dev2");
     e::authenticate(&mut c, &user(&d2, "u"), &info()).await.unwrap();
+    assert!(!hears(&mut l, &d2, Duration::from_millis(500)).await, "a new user channel is silent too");
+    e::authenticate(&mut c, &user(&d2, "u"), &info()).await.unwrap();
     assert!(hears(&mut l, &d2, w).await, "a user channel's authenticate names the device");
+    // A device that authenticates again also starts its user channels afresh.
+    e::authenticate(&mut c, &device(&d2), &info()).await.unwrap();
+    assert!(hears(&mut l, &d2, w).await, "the device's authenticate");
 
     let d3 = uniq("n-dev3");
     seed(&pool, &[id(&d3)]).await;

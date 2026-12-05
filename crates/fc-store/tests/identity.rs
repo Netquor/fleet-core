@@ -14,6 +14,10 @@ use time::OffsetDateTime;
 
 const EMPTY_ORIGIN: serde_json::Value = serde_json::Value::Null;
 
+/// Pruning and rolling up act on every link and every use row in the database, whoever made them: the tests that call
+/// them, or count what they act on, run one at a time.
+static LINK_MAINTENANCE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The authority table has one row for the whole database: tests that touch it run one at a time.
 static AUTHORITY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -263,6 +267,7 @@ async fn params_and_mode_round_trip() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pruning_deletes_expired_challenges_and_old_codes_only() {
+    let _g = LINK_MAINTENANCE.lock().await;
     let pool = pool().await;
     let mut c = pool.acquire().await.unwrap();
     let (old, _) = mint(&pool, 1, 600.0).await;
@@ -377,4 +382,169 @@ async fn a_renewal_is_put_on_record_only_for_an_enrollment_that_exists() {
     assert!(cert_auth::is_associated(&mut c, &dev, &s).await.unwrap());
     let gone = id(&uniq("gone"));
     assert!(!certs::associate_renewal(&mut c, &gone, &s).await.unwrap(), "no enrollment, no record, no error");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Counting the uses of a link without a row that every enrollment waits for
+// ---------------------------------------------------------------------------------------------------------------
+
+async fn pending_rows(pool: &fc_store::PgPool, link: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM enrollment_link_uses WHERE link_id = $1").bind(link).fetch_one(pool).await.unwrap()
+}
+
+async fn stored_counter(pool: &fc_store::PgPool, link: &str) -> i32 {
+    sqlx::query_scalar("SELECT uses FROM enrollment_links WHERE id = $1").bind(link).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_with_a_large_limit_counts_in_rows_and_a_roll_up_folds_them_into_its_counter() {
+    let _g = LINK_MAINTENANCE.lock().await;
+    let pool = pool().await;
+    let limit = links::EXACT_BELOW + 2;
+    let (id, code) = mint(&pool, limit, 600.0).await;
+    let mut c = pool.acquire().await.unwrap();
+    for _ in 0..3 {
+        assert!(links::take_use(&mut c, &code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap().is_some());
+    }
+    // The use is counted in a row, not on the link's row; reading the link adds the two.
+    assert_eq!((stored_counter(&pool, &id).await, pending_rows(&pool, &id).await), (0, 3));
+    assert_eq!(links::get(&mut c, &id).await.unwrap().unwrap().uses, 3);
+
+    links::roll_up_uses(&mut c).await.unwrap();
+    assert_eq!((stored_counter(&pool, &id).await, pending_rows(&pool, &id).await), (3, 0), "folded, once");
+    assert_eq!(links::get(&mut c, &id).await.unwrap().unwrap().uses, 3, "the count a reader sees does not change when it is folded");
+
+    // Up to the limit, across a roll-up, and not past it when the uses come one after another.
+    for _ in 3..limit - 1 {
+        assert!(links::take_use(&mut c, &code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap().is_some());
+    }
+    links::roll_up_uses(&mut c).await.unwrap();
+    assert!(links::take_use(&mut c, &code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap().is_some(), "the last one");
+    assert!(links::take_use(&mut c, &code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap().is_none(), "used up");
+    let l = links::get(&mut c, &id).await.unwrap().unwrap();
+    assert_eq!((l.state, l.uses), (LinkState::UsedUp, limit));
+    // A request that rolls back leaves no use.
+    let (id2, code2) = mint(&pool, links::EXACT_BELOW, 600.0).await;
+    let mut tx = pool.begin().await.unwrap();
+    assert!(links::take_use(&mut tx, &code2, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap().is_some());
+    tx.rollback().await.unwrap();
+    assert_eq!(links::get(&mut c, &id2).await.unwrap().unwrap().uses, 0);
+    // Pruning a link takes its rows (and its challenges) with it. (A grace of an hour: only links that expired more than an
+    // hour ago go, not another test's link that has just expired.)
+    sqlx::query("UPDATE enrollment_links SET expires_at = now() - interval '2 hours' WHERE id = $1").bind(&id).execute(&pool).await.unwrap();
+    links::take_use(&mut c, &code2, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap();
+    links::prune(&mut c, 3600.0).await.unwrap();
+    assert!(links::get(&mut c, &id).await.unwrap().is_none());
+    assert_eq!(pending_rows(&pool, &id).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_limit_is_exact_and_a_large_one_is_exceeded_by_less_than_the_requests_in_flight() {
+    let _g = LINK_MAINTENANCE.lock().await;
+    let pool = pool().await; // 30 connections: at most 30 requests are in flight at once
+    let run = |max_uses: i32| {
+        let pool = pool.clone();
+        async move {
+            let (id, code) = mint(&pool, max_uses, 600.0).await;
+            let mut tasks = Vec::new();
+            for _ in 0..300 {
+                let (pool, code) = (pool.clone(), code.clone());
+                tasks.push(tokio::spawn(async move {
+                    let mut tx = pool.begin().await.unwrap();
+                    let got = links::take_use(&mut tx, &code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap();
+                    // Hold the transaction open a moment, as a slow commit does, so requests really overlap.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    tx.commit().await.unwrap();
+                    got.is_some()
+                }));
+            }
+            let mut admitted = 0;
+            for t in tasks {
+                admitted += i32::from(t.await.unwrap());
+            }
+            (id, admitted)
+        }
+    };
+    let (_, admitted) = run(links::EXACT_BELOW - 1).await;
+    assert_eq!(admitted, links::EXACT_BELOW - 1, "below the threshold the limit is exact");
+    let (id, admitted) = run(links::EXACT_BELOW).await;
+    assert!((links::EXACT_BELOW..=links::EXACT_BELOW + 29).contains(&admitted), "admitted {admitted} of a limit of {}: more than the 29 others in flight", links::EXACT_BELOW);
+    let mut c = pool.acquire().await.unwrap();
+    assert_eq!(links::get(&mut c, &id).await.unwrap().unwrap().uses, admitted, "every admitted use is counted, once");
+    // Two roll-ups at once fold each use once.
+    let (a, b) = (pool.clone(), pool.clone());
+    tokio::join!(
+        async move { links::roll_up_uses(&mut a.acquire().await.unwrap()).await.unwrap() },
+        async move { links::roll_up_uses(&mut b.acquire().await.unwrap()).await.unwrap() }
+    );
+    links::roll_up_uses(&mut c).await.unwrap();
+    assert_eq!((stored_counter(&pool, &id).await, pending_rows(&pool, &id).await), (admitted, 0));
+}
+
+/// One test at a time may own the slow-commit table.
+static SLOW_COMMIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// What a commit that waits for a replica looks like to the rest of the system: the transaction holds everything it has
+/// locked for this long before it is over. A deferred constraint trigger runs at commit, after the statements and before
+/// the locks are released.
+async fn make_commits_slow(pool: &fc_store::PgPool, seconds: f64) {
+    sqlx::query("CREATE TABLE IF NOT EXISTS test_slow_commit (n int)").execute(pool).await.unwrap();
+    sqlx::query(&format!("CREATE OR REPLACE FUNCTION test_slow_commit_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep({seconds}); RETURN NULL; END $$")).execute(pool).await.unwrap();
+    sqlx::query("DROP TRIGGER IF EXISTS test_slow_commit_trg ON test_slow_commit").execute(pool).await.unwrap();
+    sqlx::query("CREATE CONSTRAINT TRIGGER test_slow_commit_trg AFTER INSERT ON test_slow_commit DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_slow_commit_fn()")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// What a device that enrolls through a link does in the store: spends a use, records its enrollment and certificate, and
+/// commits (slowly).
+async fn enroll_through(pool: &fc_store::PgPool, code: &str) -> bool {
+    let mut tx = pool.begin().await.unwrap();
+    let Some(_) = links::take_use(&mut tx, code, &uniq("ch"), 60.0, fc_domain::IdentityKind::Scep).await.unwrap() else { return false };
+    let d = id(&uniq("slow-dev"));
+    let info = enrollments::AuthenticateInfo { topic: "com.apple.mgmt.test", serial_number: None, model: None, os_version: None, device_name: None };
+    enrollments::authenticate(&mut tx, &fc_domain::Resolved { id: d.clone(), kind: fc_domain::EnrollmentKind::Device, parent: None }, &info).await.unwrap();
+    cert_auth::replace(&mut tx, &d, uniq("cert").as_bytes()).await.unwrap();
+    sqlx::query("INSERT INTO test_slow_commit VALUES (1)").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    true
+}
+
+async fn enroll_many(pool: &fc_store::PgPool, code: &str, n: usize) -> (usize, Duration) {
+    let started = std::time::Instant::now();
+    let tasks: Vec<_> = (0..n)
+        .map(|_| {
+            let (pool, code) = (pool.clone(), code.to_owned());
+            tokio::spawn(async move { enroll_through(&pool, &code).await })
+        })
+        .collect();
+    let mut done = 0;
+    for t in tasks {
+        done += usize::from(t.await.unwrap());
+    }
+    (done, started.elapsed())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrollments_through_one_link_do_not_queue_behind_each_other_when_every_commit_is_slow() {
+    let _g = SLOW_COMMIT.lock().await;
+    let pool = pool().await;
+    const COMMIT: f64 = 0.25;
+    make_commits_slow(&pool, COMMIT).await;
+
+    // The control: a link whose limit is exact counts on its row, and its enrollments do queue (the harness shows the
+    // problem it is meant to show). 12 enrollments, each holding the row for one commit.
+    let (_, small_code) = mint(&pool, links::EXACT_BELOW - 1, 600.0).await;
+    let (done, took) = enroll_many(&pool, &small_code, 12).await;
+    assert_eq!(done, 12);
+    assert!(took >= Duration::from_secs_f64(12.0 * COMMIT * 0.9), "the control should serialize on the row: {took:?}");
+
+    // 200 enrollments through one link with a large limit: the 30 connections are the only limit, so about seven rounds
+    // of one commit each, not 200.
+    let (_, code) = mint(&pool, 100_000, 600.0).await;
+    let (done, took) = enroll_many(&pool, &code, 200).await;
+    assert_eq!(done, 200, "all of them are admitted");
+    assert!(took < Duration::from_secs_f64(200.0 * COMMIT / 5.0), "200 enrollments took {took:?}: they queued behind each other (one after another would be {:.0}s)", 200.0 * COMMIT);
+    sqlx::query("DROP TABLE test_slow_commit").execute(&pool).await.unwrap();
 }

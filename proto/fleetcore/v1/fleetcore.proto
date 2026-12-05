@@ -194,11 +194,14 @@ message DeletePushCertResponse {}
 
 message EventCursor {
   // Opaque to the consumer: store it and send it back, all of it.
+  // The feed is ordered by (timeline, txid, seq), compared in that order.
   uint64 txid = 1;
   uint64 seq = 2;
-  // The database timeline the cursor was read on. Send it back unchanged. 0 (absent) means the cursor does not say, as
-  // one from before this field was added, or kept by a consumer that drops it: the server can then only tell that the
-  // cursor is past everything the database has committed, not that the database was promoted since.
+  // The database timeline the event was committed on. Send it back unchanged. After a failover the new primary hands
+  // out transaction ids again, and the timeline is what puts its events after the old history's. 0 (absent) means the
+  // cursor does not say, as one from before this field was added or kept by a consumer that drops it: the server finds
+  // the event the cursor names to learn its timeline, and treats a cursor it cannot find as one it must tell the
+  // consumer about.
   uint32 timeline = 3;
 }
 
@@ -231,16 +234,17 @@ message EventBatch {
   repeated Event events = 1;
   // The cursor to resume from once this batch is handled (the last event's).
   EventCursor cursor = 2;
-  // True when the feed was rewound: the cursor the stream was resumed from is not from this database's history, because
+  // True on a notice: the cursor the stream was resumed from names a position this database does not have, because
   // the database failed over to a replica that was missing the last transactions (or is a different database). State
-  // built from events after `rewound_from` may be gone, and events were committed that this consumer was never sent.
-  // The consumer must resync: read the current state through the API, then carry on from `cursor`. Such a batch has no
-  // events; `cursor` is the position the stream resumes from, and every event committed after it is sent.
+  // built from events after `rewound_from` may be gone. The consumer must resync: read the current state through the
+  // API. The notice never skips anything: such a batch has no events, `cursor` is the last event the database has at
+  // or before `rewound_from` (or empty when it has none), and every event that exists after it is sent next, in
+  // order. A failover that lost nothing the consumer had seen produces no notice at all.
   bool rewound = 3;
-  // The cursor that was found not to be from this database's history (the one the consumer sent).
+  // The cursor that names a position the database does not have (the one the consumer sent).
   EventCursor rewound_from = 4;
-  // Why: "ahead_of_database" (the cursor is past everything this database has committed) or "other_timeline" (the
-  // database was promoted since the cursor was issued).
+  // Why: "ahead_of_database" (the cursor is past everything this database has) or "other_timeline" (the cursor is on an
+  // older timeline and the event it names is not in this database: it was promoted from a copy that did not have it).
   string rewound_reason = 5;
 }
 

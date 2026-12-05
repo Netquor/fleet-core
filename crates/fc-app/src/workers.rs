@@ -430,6 +430,25 @@ async fn last_seen_loop(app: App, mut rx: watch::Receiver<bool>) {
         if let Err(e) = app.flush_sent().await {
             tracing::warn!(error = %e, "sent-at flush failed; will retry");
         }
+        if let Err(e) = app.roll_up_link_uses().await {
+            tracing::warn!(error = %e, "enrollment link use roll-up failed; will retry");
+        }
+    }
+}
+
+impl App {
+    /// Folds the uses that enrollment links with large limits counted in rows of their own into the links' counters
+    /// (see `fc_store::links::roll_up_uses`). Cheap when there is nothing to fold. Returns how many it folded.
+    pub async fn roll_up_link_uses(&self) -> Result<u64> {
+        let mut c = self.acquire().await?;
+        let mut total = 0;
+        loop {
+            let n = fc_store::links::roll_up_uses(&mut c).await?;
+            total += n;
+            if n < 100_000 {
+                return Ok(total);
+            }
+        }
     }
 }
 

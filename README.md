@@ -107,6 +107,10 @@ call SettingsService/Update '{"changes":[{"key":"server.public_url","valueJson":
 call EnrollmentLinkService/Mint '{"paramsJson":"{\"team\":\"ops\"}","expiresInSeconds":3600,"maxUses":1}'
 #    -> {"link":{"id":"...","state":"ENROLLMENT_LINK_STATE_ACTIVE",...},"code":"<shown once>","enrollUrl":"https://mdm.example.com/enroll?code=<code>"}
 
+#    A code with fewer than 100 uses never admits more than maxUses. A code with 100 or more counts uses without a lock
+#    (so thousands of devices can enroll through one at once) and may admit a few more than maxUses when requests race:
+#    fewer than the number of profile requests for that code in flight at the same moment.
+
 # 3. The device opens the URL and installs the profile (signed by the authority). Or fetch the same profile yourself:
 curl -fsS "$B/enroll?code=<code>" -o enroll.mobileconfig
 call EnrollmentLinkService/Profile '{"code":"<code>"}'      # the same bytes in "profile" (counts as the use)
@@ -440,7 +444,7 @@ Every instance has its own numbers; scrape each (the gauges of shared state agre
 | `apps_licenses_total{outcome}`, `apps_license_rows{outcome}` | License rows the workers settled (`assigned`, `revoked`, `failed`); license rows by state (read from the database) |
 | `listener_connected`, `listener_reconnects_total` | The `LISTEN` connection (the certificate cache is used only while it is up) |
 | `db_writable`, `db_faults_total{kind}`, `db_retries_total`, `db_timeline` | Failover: 1 when the last readiness probe found the database accepting writes; faults a failover produces (`connection`, `shutdown`, `read_only`); statements retried once on a fresh connection; the PostgreSQL timeline the last event read saw (a change means a promotion) |
-| `event_feed_rewinds_total{kind}` | Event readers whose cursor was not from this database's history (`ahead_of_database`, `other_timeline`); each was told to resync |
+| `event_feed_rewinds_total{kind}` | Event readers whose cursor named a position this database does not have (`ahead_of_database`, `other_timeline`); each was told once to resync |
 | `auth_cache_hits_total`, `auth_cache_misses_total`, `auth_cache_entries` | The certificate authorization cache |
 | `settings_reloads_total` | Settings snapshot reloads |
 | `build_info{version,commit,built}` | Always 1; says which build this is |
@@ -544,7 +548,7 @@ curl -sS -X POST http://127.0.0.1:9000/fleetcore.v1.CertExceptionService/Decide 
 
 `EventService/Stream` stays open and sends batches of events. A batch may be empty: while nothing happens the server sends a heartbeat every 15 seconds, an `EventBatch` with no events and the cursor to resume from. Clients must accept it (it keeps load balancers from closing an idle connection) and may store its cursor.
 
-**After a failover the feed can be rewound.** If the database was promoted while replication was behind, transaction numbers handed out afterward reuse ones a consumer has seen, so a cursor it holds can be past events it never received. The server notices (every cursor carries the database's `timeline`, and is also compared with the next transaction id) and says so instead of skipping: it sends a batch with `rewound = true`, `rewound_from` (the cursor it could not trust), `rewound_reason` (`ahead_of_database` or `other_timeline`), no events, and in `cursor` the position it resumes from; every event committed after that is sent. A consumer must store the whole cursor (`timeline` too) and send it back unchanged, and on a `rewound` batch must treat state built from events after `rewound_from` as possibly gone, resync from the management API, and continue from `cursor`. Any promotion flags every consumer whose cursor predates it, once, even one that lost nothing. See "Failover and replication" in `ARCHITECTURE.md`.
+**After a failover the feed carries on in order.** Events are ordered by `(timeline, txid, seq)`: a promotion starts a new PostgreSQL timeline, and the transaction numbers the new primary reuses sort after everything of the old one. A consumer that resumes from an old cursor is sent the events of the old timeline after it that survived, then every event of the new timeline, each once, and is told nothing when its cursor's event is still in the database. When it is not (the promoted copy never had it), the server sends one notice, a batch with `rewound = true`, `rewound_from` (the cursor it could not trust), `rewound_reason` (`ahead_of_database` or `other_timeline`), no events, and in `cursor` the last event the database has before it; every event that exists after that is sent next. A consumer must store the whole cursor (`timeline` too) and send it back unchanged, and on a `rewound` batch must treat state built from events after `rewound_from` as possibly gone and resync from the management API. See "Failover and replication" in `ARCHITECTURE.md`.
 
 Name your consumer in `StreamEventsRequest.consumer` (a short name such as `fleet`: letters, digits, `.`, `-`, `_`; empty means `anonymous`). Every stream of one consumer shares the name, one per shard, and the metrics report how far behind each is (see "Metrics"). Name the consumer, never the connection.
 

@@ -225,3 +225,79 @@ async fn lag_counts_what_a_reader_has_not_been_sent_and_ages_the_first_of_it() {
     // A cursor beyond everything: caught up.
     assert_eq!(ev::lag(&mut c, shard, Some((i64::MAX as u64, 0)), 1000).await.unwrap(), (None, 0));
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Failover: a cursor that this database's history no longer contains
+// ---------------------------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_feed_state_says_which_history_the_database_is_on_and_how_far_it_has_come() {
+    let pool = ready().await;
+    let mut c = pool.acquire().await.unwrap();
+    let d = uniq("fs");
+    let (t, _) = ev::append(&mut c, &event(EventKind::Idle, &d, 1)).await.unwrap();
+    let state = ev::feed_state(&mut c).await.unwrap();
+    assert!(state.next_xid > t, "every committed event has a transaction id below the next one");
+    assert!(state.horizon <= state.next_xid);
+    // The timeline is the one the server's WAL is on.
+    let file: String = sqlx::query_scalar("SELECT pg_walfile_name(pg_current_wal_lsn())").fetch_one(&mut *c).await.unwrap();
+    assert_eq!(i64::from(state.timeline), i64::from_str_radix(&file[..8], 16).unwrap());
+    assert!(state.timeline >= 1);
+    // Nothing the database has committed is flagged.
+    assert_eq!(ev::rewound(t, state.timeline, &state), None);
+    assert_eq!(ev::rewound(t, 0, &state), None, "a cursor that does not say its timeline is compared by id only");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_cursor_from_a_lost_history_is_reported_once_and_moved_to_a_safe_position() {
+    let pool = ready().await;
+    let mut c = pool.acquire().await.unwrap();
+    let (d, who) = (uniq("rw"), uniq("consumer"));
+    let shard = shard_of(&id(&d));
+    let state = ev::feed_state(&mut c).await.unwrap();
+
+    // A cursor past everything this database has committed: what a promoted replica that was behind leaves a consumer with.
+    let ahead = (state.next_xid + 5_000_000, 77);
+    ev::set_cursor_on(&mut c, &who, shard, ahead, state.timeline).await.unwrap();
+    let resume = match ev::resume_from_stored(&mut c, &who, shard).await.unwrap() {
+        ev::Resume::Rewound { reason, was, resume } => {
+            assert_eq!(reason, ev::Rewind::AheadOfDatabase);
+            assert_eq!(was, ahead);
+            resume
+        }
+        other => panic!("expected a rewind, got {other:?}"),
+    };
+    // Reported once: the stored cursor was moved, so the next ask resumes from there.
+    assert_eq!(ev::resume_from_stored(&mut c, &who, shard).await.unwrap(), ev::Resume::At(resume));
+
+    // Every event written from now on is after it, and nothing older is.
+    let (t_new, s_new) = ev::append(&mut c, &event(EventKind::Idle, &d, 2)).await.unwrap();
+    assert!((t_new, s_new) > resume);
+    let got = read_mine(&pool, &d, Some(resume), 1).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].txid, got[0].seq), (t_new, s_new));
+
+    // A cursor whose number looks fine but that was issued on another timeline (ids caught up after a promotion).
+    let other = uniq("consumer");
+    ev::set_cursor_on(&mut c, &other, shard, (1, 1), state.timeline + 1).await.unwrap();
+    assert!(matches!(
+        ev::resume_from_stored(&mut c, &other, shard).await.unwrap(),
+        ev::Resume::Rewound { reason: ev::Rewind::OtherTimeline, .. }
+    ));
+
+    // A cursor stored before the timeline was recorded is sound by its id and is stamped, so the next promotion is caught.
+    let old = uniq("consumer");
+    ev::set_cursor_on(&mut c, &old, shard, (1, 1), 0).await.unwrap();
+    assert_eq!(ev::resume_from_stored(&mut c, &old, shard).await.unwrap(), ev::Resume::At((1, 1)));
+    let stamped: i32 = sqlx::query_scalar("SELECT timeline FROM event_cursors WHERE consumer = $1 AND shard = $2").bind(&old).bind(shard as i16).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(stamped, state.timeline);
+
+    // No cursor at all: from the oldest event kept.
+    assert_eq!(ev::resume_from_stored(&mut c, &uniq("nobody"), shard).await.unwrap(), ev::Resume::Fresh);
+
+    // `set_cursor` stamps the timeline the database is on.
+    let plain = uniq("consumer");
+    ev::set_cursor(&mut c, &plain, shard, (2, 2)).await.unwrap();
+    let stamped: i32 = sqlx::query_scalar("SELECT timeline FROM event_cursors WHERE consumer = $1 AND shard = $2").bind(&plain).bind(shard as i16).fetch_one(&mut *c).await.unwrap();
+    assert_eq!(stamped, state.timeline);
+}

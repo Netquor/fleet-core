@@ -172,6 +172,78 @@ Each process holds one `LISTEN` connection, owned by `fc-app`'s listener task; t
 
 Anything an instance caches from the database is dropped by notification, not left to expire. A transaction that revokes something (forgetting an enrollment, a check-out, a new Authenticate, a decision on a certificate exception) sends `NOTIFY fleetcore_invalidate` with the enrollment id; Postgres delivers it to every instance when the transaction commits, and each drops its cached entries for that enrollment. While an instance's listener connection is down it does not use the cache at all, and when the connection comes back it empties the cache and reloads settings. So the cache never decides anything the database would not, and a lost notification cannot leave a revoked device accepted. No broker is involved: Postgres is already the one thing every instance shares.
 
+## Failover and replication
+
+fleetcore runs on one PostgreSQL primary behind a TCP endpoint that always leads to the current primary (HAProxy in front of Patroni, say), with replicas that take over. Replication may be synchronous and may degrade to asynchronous when the replica is away. fleetcore knows nothing of Patroni or HAProxy; it needs only that the endpoint it is given leads to the writable server, and it copes with the endpoint being briefly wrong. This section is what that costs and what a consumer must do.
+
+### The event feed after a failover
+
+Events are read in `(txid, seq)` order, and a consumer resumes from a cursor it holds. If the primary is lost while replication is asynchronous, the promoted replica is missing the last transactions. Transaction ids and `events.seq` values handed out after the promotion **reuse** numbers a consumer has already seen, so a cursor the consumer holds is ahead of the new history, and without a check the consumer would silently skip every new event until the counters caught up with its cursor.
+
+What fleetcore does, in `fc-store` (`events::feed_state`, `events::rewound`) and `App::read_feed`:
+
+- **Every cursor carries the timeline it was read on.** A PostgreSQL timeline is the identity of a database's history: promoting a standby starts a new one, and a restore to a point in time too. `EventCursor.timeline` (additive) is stamped on every event and heartbeat, from the SQL function `fc_timeline()` (migration `0009`), which on a primary is the timeline of the WAL being written. It changes the moment a promotion finishes, which `pg_control_checkpoint()` does not (that lags until the end-of-recovery checkpoint). `event_cursors` got the same column.
+- **Each batch read first asks one cheap statement** where the database stands: its timeline, the next transaction id it will hand out (`pg_snapshot_xmax`) and the oldest running one. Nothing is checked per event, and nothing on the device path pays: only a reader reading a batch does.
+- **A cursor is flagged when either test fails.** (1) `txid >= next transaction id`: every event the database ever committed has a smaller id, so this cursor is past everything it has (`ahead_of_database`). Alone this is not enough, because the counter catches up with a cursor from the lost history, and then the number looks valid. (2) The cursor's timeline is not the database's (`other_timeline`). That is the test that stays true after the counters have caught up. A cursor with timeline 0 (a consumer that drops the field, or a cursor stored before this change) is checked by test 1 only and is stamped on the next batch. A standby cannot say its timeline (0), and then only test 1 applies.
+- **It never skips silently.** A flagged cursor gets an `EventBatch` of its own with `rewound = true`, `rewound_from` (the cursor it could not trust), `rewound_reason`, no events, and `cursor`: the position the stream resumes from, which is just before everything that has yet to commit. Every event committed after it is sent. The event is counted (`fleetcore_event_feed_rewinds_total{kind}`) and logged once at warn level (the stream continues from the new cursor, so it is not flagged again). A promotion that is observed is logged once, and `fleetcore_db_timeline` shows the timeline. A consumer that keeps its cursor in `event_cursors` asks `App::stored_cursor`, which does the same check and moves the stored cursor, so a rewind is reported once.
+
+**What a consumer must do.** Store the whole cursor, `timeline` included, and send it back unchanged. When a batch has `rewound` set: treat everything derived from events after `rewound_from` as possibly gone, resync from the management API (read current state), and continue from the batch's `cursor`; the events committed between the promotion and that batch are not replayed (they are in the state it reads). Handle events at least once as before.
+
+What it does not do, and why. It cannot tell a promotion that lost transactions from one that lost none: a cursor does not say whether the events it passed were replicated, so every promotion flags every consumer whose cursor predates it, once. That is the price of never skipping; with synchronous replication the resync is unnecessary but harmless. A transaction that was committed on the lost primary with a number below the promotion point, whose events the consumer saw and the replica never got, leaves no sign in the new history; the consumer is flagged anyway by the timeline, which is why test 2 exists. A restore from a logical dump into a new cluster starts at timeline 1 with its own counters, and only test 1 can notice it. And `desired_epoch` and `events.seq` are sequences: after a promotion that lost WAL they may hand out numbers a lost transaction had used, but never a number below one a surviving row holds, because a `nextval` is logged ahead of the row that stores it. Nothing compares them with anything outside the database.
+
+### What a request gets when the database is failing over
+
+| What happened | Device endpoints | Management API |
+| --- | --- | --- |
+| No connection within the budget (`device.db_wait_ms`, `api.db_wait_ms`) | 503, `Retry-After` 15 to 45 s | `unavailable` |
+| The connection died mid-request (I/O error, class 08) | 503, `Retry-After` | `unavailable` |
+| The server is going down or cannot take connections now (57P01, 57P02, 57P03) | 503, `Retry-After` | `unavailable` |
+| The server refuses a write (25006): the endpoint still points at a demoted primary or a standby | 503, `Retry-After` | `unavailable` |
+| The database did not answer within `device.request_timeout_ms` (a half-open connection to a server that vanished) | 503, `Retry-After`; the pool is told | not bounded |
+
+Never 500, and never a 400 or 401: a device that is answered 4xx can be made to unenroll (see "Overload"), a 503 is "come back later". The rule is in one place, `AppError::from(sqlx::Error)`: a failover fault is `Unavailable`; everything else that is not a retryable code stays `Internal`.
+
+**Connections are retired, not trusted.** sqlx pings a connection as it is returned to the pool, which drops a dead one, but a connection to a server that was demoted answers pings and refuses writes. So any failover fault (a dead connection, a server shutdown, a 25006, a probe that finds the database read-only, a request that ran past its timeout) stamps the time, and every connection opened before that is closed as it is returned or taken, with no round trip. A connection that met a 25006 therefore never goes back to use. A connection opened after the stamp is kept until it meets a fault itself. The first 25006 therefore purges the whole pool (the other connections are almost certainly on the same demoted server), and while `/readyz` finds the database read-only it purges again every 5 s, because the pool refills from an endpoint that may still lead to the old server. This was found on a real Patroni switchover, where about 32 connections stayed on the demoted node for minutes, every worker logged "cannot execute UPDATE in a read-only transaction", management writes answered 500 and `/readyz` stayed 200; 25006 was an ordinary internal error then, and no one looked at the server's state. The check of a connection idle for 10 s or more has a 3 s bound, since a half-open connection never answers a ping. One failover costs the pool one reconnect of its connections, once.
+
+**Retrying: decided yes for what is safe, no otherwise.** After a failover every pooled connection is dead, so without a retry each of them fails one device request. Two things are therefore tried once more, on a fresh connection, and only on a dead or shut-down connection: the `BEGIN` that opens a transaction (nothing has been done), and the reads of the hot path that write nothing (the certificate lookup on a cache miss and the idle poll's `peek_next`). A write transaction that failed after `BEGIN` is not retried in the server: it may have committed (the failure may be the answer to `COMMIT` being lost), and the device will send it again after the `Retry-After`, as it must anyway. A 25006 is not retried: the next connection may lead to the same server. The retries are counted (`fleetcore_db_retries_total`). The faults are counted by kind (`fleetcore_db_faults_total{kind}`).
+
+### The process never needs a restart
+
+- **The pool** replaces its connections as above, and `connect` waits at start: a process started while the database is down or still read-only keeps trying (with a growing pause, up to 10 s) and does not exit; SIGTERM still stops it.
+- **The notification listener** reconnects with a backoff of up to 5 s, and each time it connects it empties the certificate cache, reloads the settings and the authority, and wakes every event stream, because notifications are not replicated and any that were sent around the failover are gone. A listener on a server that stopped answering is dropped after 35 s of silence. A heartbeat the server refuses (a standby cannot take a notification, and a standby neither delivers other instances' notifications nor says so) ends the session at once and starts a new one, on a connection that is not one of those retired by the fault. `LISTEN` itself fails on a standby, so an instance whose connections are all on a demoted server has no listener and is not ready.
+- **Every worker** (push, last-seen and sent-at flushers, housekeeping and partition maintenance, the sampler, the event announcer, Apple Business, catalogs, the reconciler's two loops, compliance, workflows, the three Apps and Books loops, the re-push sweeper) was read for a path that leaves its loop on a database error. None does: each logs the error and tries again on its own schedule. They are also supervised: a worker that panics is started again after a second (`workers::supervise`).
+- **Streams** wait out an unavailable database and carry on; they do not end.
+- **`/readyz`** is 503 `database unavailable` while the database does not answer in time, 503 `database is read-only` while it answers but does not accept writes (`pg_is_in_recovery()` or a session that is read-only), and 200 again once it does, with no restart; then the listener check and the authority check follow as before. The probe is one statement and its answer is reused for one second, so a crowd of load balancers costs one round trip a second. `fleetcore_db_writable` shows it. `/healthz` never touches the database.
+
+**TLS to Apple (a note from the same deployment).** The Apple release feeds (GDMF) and the other outbound calls use `reqwest` with rustls and the platform's certificate verifier, which reads the operating system's trust store (on Linux `/etc/ssl/certs`, or `SSL_CERT_FILE` / `SSL_CERT_DIR`). The container image installs `ca-certificates`; a VM or a bare install needs that package (and a correct clock), and a proxy that inspects TLS needs its CA added to the system store. The binary carries no certificate bundle of its own. This was read from the code and the Dockerfile, not tested against the failing hosts.
+
+### Leases and time
+
+Leases use the database's clock (`now()` in the statement), so every instance agrees with each other whatever their own clocks do. After a failover the new primary's clock may differ from the old one's by some skew. A clock that moved forward makes a lease look expired a little early: a second instance may then run a job the first is still running, and every job under a lease (housekeeping, the re-push sweep, catalog fetches, the roll-up, Apple Business and Apps and Books syncs) is safe to run twice. A clock that moved back makes a lease look held for longer than its holder meant: the holder renews it (renewing sets it to `now() + ttl` and so heals it), and if the holder is gone, a lease more than a minute beyond `ttl` from now cannot have been written by a correct clock and is treated as expired (`leases::FUTURE_GRACE_SECS`). So: any skew is tolerated; a skew up to `ttl` plus a minute can cost a wait of that long (the longest `ttl` is the housekeeping lease's 30 minutes, which only delays a pass that runs hourly), and beyond that the lease heals at once. The partition maintenance uses the process's clock for which days to create (two days ahead): a database clock more than two days off would put events in `events_default`, which is far beyond any failover. `events.at`, queue times and `last_seen_at` are the database's own time and simply continue.
+
+### What does not replicate
+
+Checked in the migrations and the code:
+
+- **UNLOGGED tables:** none. Every table is logged and replicated.
+- **Temporary tables:** none are used.
+- **Advisory locks:** only transaction-scoped ones (`pg_advisory_xact_lock`: authority creation, partition DDL, the reconciler's device stripes), which end with their transaction and are never held across a failover. The one session-level lock is the one sqlx takes while it migrates at start.
+- **`LISTEN` state and notifications:** they belong to a connection and are not replicated. See the listener above: it starts over on every connection, and notifications are an optimization with a poll behind them (a missed one costs a poll interval; the certificate cache is off while the listener is down).
+- **Sequences:** `desired_epoch` and the identity columns (`events.seq`, the command queue's `seq`). Their exact values after a promotion are not relied on, as above. `pg_snapshot_xmin` used as a label in the reconciler is written by the transaction that read it, so no replicated row carries one the promoted database could hand out again.
+- **Prepared statements and session settings:** per connection; a new connection starts clean.
+
+### Optional read replicas
+
+Not built: the app has one pool and does no read/write splitting. If it is added, these reads could go to a replica, because the caller accepts "as of a few seconds ago" and does nothing with the answer but show it: the lists and searches of the management API a console shows (enrollments, groups, blueprints, commands history, certificate lists, exceptions, compliance numbers), event lag and queue gauges, and catalog listings.
+
+These must not, ever:
+
+- **Anything that feeds a write decision**: the reconciler's inputs, claims with `FOR UPDATE SKIP LOCKED` (they cannot run on a replica anyway), leases, workflow steps, idempotency lookups, the check before a use case writes.
+- **The event feed.** A replica's visible set and its transaction counters are behind the primary's, and its timeline is not the primary's until it is promoted: a consumer's cursor would be compared with the wrong history.
+- **The device path's certificate check.** After a revoke, a replica that has not yet replayed it would accept the certificate. The check is also why a notification can be trusted.
+- **Anything done because a notification arrived** (the settings and authority reloads, cache refills): the notification is sent when the primary commits, and the replica may not have replayed that commit.
+- **`/readyz`'s write check**, which must ask the server the instance writes to.
+
 ## Certificate exceptions
 
 By default one certificate serves one device, and a device is only accepted with a certificate on record for it. Two situations break that: a certificate that already serves another device (a shared identity in a hand-made profile, a device restored from another's backup, a migration), and an enrolled device with no certificate on record (enrollments imported from another server). What happens is a setting for each (`auth.duplicate_certificates`, `auth.missing_certificate`): `refuse`, `review` (the default) or `allow`.
@@ -197,6 +269,8 @@ LIMIT $4
 The cursor is the pair `(txid, seq)`. A stream that has nothing to send emits a heartbeat batch every 15 seconds: no events, and the cursor to resume from. Consumers must accept an empty batch. Delivery is at least once; a consumer stores the cursor in the same transaction in which it handles a batch, which makes handling effectively exactly once.
 
 `sqlx` has no `xid8` type: read it as `txid::text` and parse to `u64`; bind it as text and cast `::text::xid8`.
+
+After a failover to a replica that was behind, a cursor can be past events the consumer never received; every cursor carries the database's timeline and a batch can say `rewound`. See "Failover and replication", which says what a consumer must do.
 
 Day partitions must exist before rows arrive (rows that land in `events_default` block creating the partition that should have held them). Housekeeping creates today's and the next two days' partitions at start and hourly, and drops partitions older than the retention period (7 days by default).
 
@@ -435,5 +509,7 @@ The names of the keys in the answers to the common commands and the secret keys 
 ```sh
 scripts/remote.sh main cargo test --workspace
 ```
+
+The failover tests that need real PostgreSQL clusters (a base backup of a primary, promoted while stale, and the engine's endpoint pointed at it) are `#[ignore]`d in `crates/fleetcore/tests/ha.rs` and run with `scripts/ha-tests.sh`, which starts throwaway clusters on the build VM on ports 55432 and 55433 and removes them after. The others in that file (a read-only database, an unreachable one, a rewound feed) run with the workspace tests.
 
 `scripts/remote.sh <name> <command>` copies the workspace to the build VM under `build/<name>`, makes an empty database `fleetcore_<name>`, sets `DATABASE_URL`, and runs the command there. Use a different name per person or agent so builds do not wait on each other. Tests that need Postgres read `DATABASE_URL` and run the migrations themselves.

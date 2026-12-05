@@ -123,17 +123,10 @@ async fn metrics(State(s): State<Arc<Shared>>, headers: axum::http::HeaderMap) -
 /// instance that cannot hear the others should not be sent traffic by a load balancer; the body says which of the
 /// two is wrong.
 async fn readyz(State(s): State<Arc<Shared>>) -> (StatusCode, &'static str) {
-    let probe = sqlx::query("SELECT 1").execute(s.app.pool());
-    match tokio::time::timeout(s.cfg.ready_timeout, probe).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "not ready: the database failed the probe");
-            return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
-        }
-        Err(_) => {
-            tracing::warn!("not ready: the database probe timed out");
-            return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
-        }
+    match s.app.database_readiness(s.cfg.ready_timeout).await {
+        fc_app::DbReadiness::Ready => {}
+        fc_app::DbReadiness::Unreachable => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable"),
+        fc_app::DbReadiness::ReadOnly => return (StatusCode::SERVICE_UNAVAILABLE, "database is read-only"),
     }
     let listener = s.app.listener_status();
     if !listener.connected {

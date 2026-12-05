@@ -318,22 +318,22 @@ impl App {
         let (tx, rx) = watch::channel(false);
         let app = self.for_background();
         let handles = vec![
-            tokio::spawn(listener::run(app.clone(), rx.clone())),
-            tokio::spawn(last_seen_loop(app.clone(), rx.clone())),
-            tokio::spawn(push_loop(app.clone(), rx.clone())),
-            tokio::spawn(housekeeping_loop(app.clone(), rx.clone())),
-            tokio::spawn(sampler_loop(app.clone(), rx.clone())),
-            tokio::spawn(event_notifier(app.clone(), rx.clone())),
-            tokio::spawn(crate::ade::ade_loop(app.clone(), rx.clone())),
-            tokio::spawn(crate::catalog::catalog_loop(app.clone(), rx.clone())),
-            tokio::spawn(crate::desired::reconcile_job_loop(app.clone(), rx.clone())),
-            tokio::spawn(crate::desired::reconcile_dirty_loop(app.clone(), rx.clone())),
-            tokio::spawn(crate::compliance::compliance_loop(app.clone(), rx.clone())),
-            tokio::spawn(crate::workflows::workflow_loop(app.clone(), rx.clone())),
-            tokio::spawn(crate::apps::apps_license_loop(app.clone(), rx.clone())),
-            tokio::spawn(crate::apps::apps_event_loop(app.clone(), rx.clone())),
-            tokio::spawn(crate::apps::apps_sync_loop(app.clone(), rx.clone())),
-            tokio::spawn(repush_loop(app, rx)),
+            supervise("listener", &app, &rx, listener::run),
+            supervise("last-seen", &app, &rx, last_seen_loop),
+            supervise("push", &app, &rx, push_loop),
+            supervise("housekeeping", &app, &rx, housekeeping_loop),
+            supervise("sampler", &app, &rx, sampler_loop),
+            supervise("event-notifier", &app, &rx, event_notifier),
+            supervise("apple-business", &app, &rx, crate::ade::ade_loop),
+            supervise("catalog", &app, &rx, crate::catalog::catalog_loop),
+            supervise("reconcile-jobs", &app, &rx, crate::desired::reconcile_job_loop),
+            supervise("reconcile-dirty", &app, &rx, crate::desired::reconcile_dirty_loop),
+            supervise("compliance", &app, &rx, crate::compliance::compliance_loop),
+            supervise("workflows", &app, &rx, crate::workflows::workflow_loop),
+            supervise("apps-licenses", &app, &rx, crate::apps::apps_license_loop),
+            supervise("apps-events", &app, &rx, crate::apps::apps_event_loop),
+            supervise("apps-sync", &app, &rx, crate::apps::apps_sync_loop),
+            supervise("repush", &app, &rx, repush_loop),
         ];
         Background { app: self.clone(), stop: tx, handles }
     }
@@ -342,8 +342,33 @@ impl App {
     /// that need instances to stay in step but must not run the workers.
     pub fn spawn_listener(&self) -> Background {
         let (tx, rx) = watch::channel(false);
-        Background { app: self.clone(), stop: tx, handles: vec![tokio::spawn(listener::run(self.for_background(), rx.clone())), tokio::spawn(event_notifier(self.for_background(), rx))] }
+        let app = self.for_background();
+        Background { app: self.clone(), stop: tx, handles: vec![supervise("listener", &app, &rx, listener::run), supervise("event-notifier", &app, &rx, event_notifier)] }
     }
+}
+
+/// Runs a worker loop and starts it again if it panics, so a bug met once (on data a failover left half written, say)
+/// does not leave the process without, for example, its push worker until someone restarts it. A loop that returns
+/// has been told to stop. Every loop already survives a database error on its own (it logs and tries again on its
+/// schedule); this is for what it does not expect.
+fn supervise<F, Fut>(name: &'static str, app: &App, stop: &watch::Receiver<bool>, run: F) -> JoinHandle<()>
+where
+    F: Fn(App, watch::Receiver<bool>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (app, stop) = (app.clone(), stop.clone());
+    tokio::spawn(async move {
+        loop {
+            match tokio::spawn(run(app.clone(), stop.clone())).await {
+                Ok(()) => break,
+                Err(e) if e.is_panic() && !*stop.borrow() => {
+                    tracing::error!(worker = name, "a background worker panicked; starting it again in a second");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(_) => break,
+            }
+        }
+    })
 }
 
 /// The running workers. Dropping it does not stop them; call [`Background::shutdown`].

@@ -193,9 +193,13 @@ message DeletePushCertRequest {
 message DeletePushCertResponse {}
 
 message EventCursor {
-  // Opaque to the consumer: store it and send it back.
+  // Opaque to the consumer: store it and send it back, all of it.
   uint64 txid = 1;
   uint64 seq = 2;
+  // The database timeline the cursor was read on. Send it back unchanged. 0 (absent) means the cursor does not say, as
+  // one from before this field was added, or kept by a consumer that drops it: the server can then only tell that the
+  // cursor is past everything the database has committed, not that the database was promoted since.
+  uint32 timeline = 3;
 }
 
 message StreamEventsRequest {
@@ -227,6 +231,17 @@ message EventBatch {
   repeated Event events = 1;
   // The cursor to resume from once this batch is handled (the last event's).
   EventCursor cursor = 2;
+  // True when the feed was rewound: the cursor the stream was resumed from is not from this database's history, because
+  // the database failed over to a replica that was missing the last transactions (or is a different database). State
+  // built from events after `rewound_from` may be gone, and events were committed that this consumer was never sent.
+  // The consumer must resync: read the current state through the API, then carry on from `cursor`. Such a batch has no
+  // events; `cursor` is the position the stream resumes from, and every event committed after it is sent.
+  bool rewound = 3;
+  // The cursor that was found not to be from this database's history (the one the consumer sent).
+  EventCursor rewound_from = 4;
+  // Why: "ahead_of_database" (the cursor is past everything this database has committed) or "other_timeline" (the
+  // database was promoted since the cursor was issued).
+  string rewound_reason = 5;
 }
 
 message DescribeEventsRequest {}

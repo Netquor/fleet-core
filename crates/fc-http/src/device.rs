@@ -79,7 +79,17 @@ pub(crate) async fn tracked<F: Future<Output = Response>>(s: &Shared, endpoint: 
         return unavailable();
     }
     let started = Instant::now();
-    let response = work.await;
+    // A request that hangs on a connection that went half open (a server that vanished without closing it) must not hold
+    // a device, a connection and a slot of the in-flight limit for as long as TCP takes to notice. Giving up is the same
+    // answer as a refused connection: the device tries again later, and the pool drops what it opened before.
+    let response = match tokio::time::timeout(s.app.settings().device_request_timeout, work).await {
+        Ok(r) => r,
+        Err(_) => {
+            tracing::warn!(endpoint = ?endpoint, "a device request ran past device.request_timeout_ms (the database did not answer); answered 503");
+            s.app.note_database_stall();
+            unavailable()
+        }
+    };
     m.device_request(endpoint, Outcome::of_status(response.status().as_u16()), started.elapsed());
     response
 }

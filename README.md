@@ -29,6 +29,10 @@ scripts/remote.sh main cargo test --workspace
 
 `scripts/remote.sh <name>` copies the workspace to the build VM, creates an empty database for the run, and runs the command there. Use a different name per person or agent.
 
+## Running on replicated PostgreSQL
+
+fleetcore needs one TCP endpoint that always leads to the writable primary (HAProxy in front of Patroni, for example). It survives the primary being replaced: connections that died or met a read-only server are retired, a device is answered 503 with `Retry-After` while the database is away, the workers and the `LISTEN` connection start over on their own, and `/readyz` says `database is read-only` or `database unavailable` until the endpoint leads to a writable server again. No restart is needed. Event consumers must handle a `rewound` batch (see "The event stream"). The failover tests that need real clusters run with `scripts/ha-tests.sh`. See "Failover and replication" in `ARCHITECTURE.md`.
+
 ## Run with Docker Compose
 
 The image is built from `Dockerfile` (multi-stage; the runtime image runs as a non-root user). `deploy/compose.yaml` starts PostgreSQL 16 and fleetcore.
@@ -72,7 +76,7 @@ Device endpoints (called by enrolled devices):
 | `GET /enroll/account/authenticate` | The device's web sign-in: redirects to the product's page (`account.login_url`), and, back with `?grant=`, answers 308 to Apple's callback scheme with the access token |
 | `POST /enroll/account/byod`, `POST /enroll/account/adde` | The device asks for its enrollment profile: **401** with `WWW-Authenticate: Bearer method="apple-as-web", url="..."` until it has a good bearer token, then the profile with its Managed Apple Account in it. The only 401 a device is ever answered |
 | `GET /healthz` | Liveness: the process is up |
-| `GET /readyz` | Readiness: 200 when the database answers and the notification listener is connected; otherwise 503 with `database unavailable` or `notification listener not connected` |
+| `GET /readyz` | Readiness: 200 when the database answers and accepts writes and the notification listener is connected; otherwise 503 with `database unavailable`, `database is read-only` (a standby, or a primary that was demoted while the endpoint still leads to it) or `notification listener not connected`. It is ready again by itself when the database is |
 | `GET /metrics` | Prometheus text format. Needs the API key (Bearer or Basic) unless the setting `metrics.public` is on. See "Metrics" below |
 
 A device whose certificate is missing, not on record or refused is answered **400, never 401**. In the MDM protocol a 401 has meaning and may make a device unenroll, so fleetcore answers 400 here. (The management API is different: a missing or wrong API key is 401 / `unauthenticated`.)
@@ -435,6 +439,8 @@ Every instance has its own numbers; scrape each (the gauges of shared state agre
 | `apps_tokens`, `apps_syncs_total{outcome}`, `apps_api_calls_total{call,outcome}` | Apps and Books tokens; syncs (`ok`, `busy`, `token_rejected`, `unavailable`, `error`); calls to Apple by call and outcome (`ok`, `rate_limited`, `rejected`, `unavailable`, `failed`) |
 | `apps_licenses_total{outcome}`, `apps_license_rows{outcome}` | License rows the workers settled (`assigned`, `revoked`, `failed`); license rows by state (read from the database) |
 | `listener_connected`, `listener_reconnects_total` | The `LISTEN` connection (the certificate cache is used only while it is up) |
+| `db_writable`, `db_faults_total{kind}`, `db_retries_total`, `db_timeline` | Failover: 1 when the last readiness probe found the database accepting writes; faults a failover produces (`connection`, `shutdown`, `read_only`); statements retried once on a fresh connection; the PostgreSQL timeline the last event read saw (a change means a promotion) |
+| `event_feed_rewinds_total{kind}` | Event readers whose cursor was not from this database's history (`ahead_of_database`, `other_timeline`); each was told to resync |
 | `auth_cache_hits_total`, `auth_cache_misses_total`, `auth_cache_entries` | The certificate authorization cache |
 | `settings_reloads_total` | Settings snapshot reloads |
 | `build_info{version,commit,built}` | Always 1; says which build this is |
@@ -460,6 +466,7 @@ An instance protects itself instead of queuing work it cannot do. These settings
 | --- | --- | --- |
 | `device.db_wait_ms` | 1000 | The longest a device request waits for a database connection. Past it: 503 with `Retry-After` of 15 to 45 seconds (a different value each time, so refused devices do not return together) |
 | `api.db_wait_ms` | 2000 | The same for a management call; past it the call fails with Connect code `unavailable` |
+| `device.request_timeout_ms` | 30000 | The longest one device request may take in all. A request still waiting on the database after it (a connection that went half open when a server vanished) is answered 503 with `Retry-After`, and the connections opened before are retired |
 | `device.max_in_flight` | 0 | The most device requests one instance serves at once; past it a request is answered 503 with `Retry-After` before its body is read. 0 means 512 times the pool; it guards memory, and `device.db_wait_ms` is what protects the database |
 
 A refused request has done no work and holds nothing; refusals are counted (`device_refusals_total`, `db_acquire_timeouts_total`, `device_requests_total{outcome="unavailable"}`). See "Overload" in `ARCHITECTURE.md` for what is refused, when and why.
@@ -515,7 +522,7 @@ curl -sS -X POST http://127.0.0.1:9000/fleetcore.v1.SettingsService/Update \
   -d '{"changes":[{"key":"auth.duplicate_certificates","valueJson":"\"allow\""}]}'
 ```
 
-`SettingsService/Reset` with `{"keys":["..."]}` puts settings back to their defaults. The settings include `device.cert_source` (`signature` or `header`), `device.cert_header`, `device.max_body_bytes`, `push.enabled`, `push.apns_url`, `auth.require_own_certificates`, `auth.duplicate_certificates` and `auth.missing_certificate`, `server.public_url`, `enroll.organization`, `enroll.profile_identifier`, `enroll.sign_profiles`, `enroll.open`, `enroll.challenge_seconds`, `ca.common_name`, `ca.organization` (the last two are used once, when the authority is created), `ca.device_cert_days`, `device.db_wait_ms`, `api.db_wait_ms`, `device.max_in_flight`, `metrics.public`, `metrics.sample_seconds` (the last five are described under "Metrics" and "Overload" below), and `log.format` (read once at start: logs are text until the settings are loaded).
+`SettingsService/Reset` with `{"keys":["..."]}` puts settings back to their defaults. The settings include `device.cert_source` (`signature` or `header`), `device.cert_header`, `device.max_body_bytes`, `push.enabled`, `push.apns_url`, `auth.require_own_certificates`, `auth.duplicate_certificates` and `auth.missing_certificate`, `server.public_url`, `enroll.organization`, `enroll.profile_identifier`, `enroll.sign_profiles`, `enroll.open`, `enroll.challenge_seconds`, `ca.common_name`, `ca.organization` (the last two are used once, when the authority is created), `ca.device_cert_days`, `device.db_wait_ms`, `device.request_timeout_ms`, `api.db_wait_ms`, `device.max_in_flight`, `metrics.public`, `metrics.sample_seconds` (the last five are described under "Metrics" and "Overload" below), and `log.format` (read once at start: logs are text until the settings are loaded).
 
 ### Certificate exceptions
 
@@ -536,6 +543,8 @@ curl -sS -X POST http://127.0.0.1:9000/fleetcore.v1.CertExceptionService/Decide 
 ### The event stream
 
 `EventService/Stream` stays open and sends batches of events. A batch may be empty: while nothing happens the server sends a heartbeat every 15 seconds, an `EventBatch` with no events and the cursor to resume from. Clients must accept it (it keeps load balancers from closing an idle connection) and may store its cursor.
+
+**After a failover the feed can be rewound.** If the database was promoted while replication was behind, transaction numbers handed out afterward reuse ones a consumer has seen, so a cursor it holds can be past events it never received. The server notices (every cursor carries the database's `timeline`, and is also compared with the next transaction id) and says so instead of skipping: it sends a batch with `rewound = true`, `rewound_from` (the cursor it could not trust), `rewound_reason` (`ahead_of_database` or `other_timeline`), no events, and in `cursor` the position it resumes from; every event committed after that is sent. A consumer must store the whole cursor (`timeline` too) and send it back unchanged, and on a `rewound` batch must treat state built from events after `rewound_from` as possibly gone, resync from the management API, and continue from `cursor`. Any promotion flags every consumer whose cursor predates it, once, even one that lost nothing. See "Failover and replication" in `ARCHITECTURE.md`.
 
 Name your consumer in `StreamEventsRequest.consumer` (a short name such as `fleet`: letters, digits, `.`, `-`, `_`; empty means `anonymous`). Every stream of one consumer shares the name, one per shard, and the metrics report how far behind each is (see "Metrics"). Name the consumer, never the connection.
 

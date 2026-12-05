@@ -14,6 +14,24 @@ use time::OffsetDateTime;
 /// to learn whether another page exists, so the use cases allow one over.
 const MAX_PAGE: i64 = 1001;
 
+/// A consumer's place in the feed, with the database timeline it was read on (0: not known).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedPosition {
+    pub txid: u64,
+    pub seq: i64,
+    pub timeline: i32,
+}
+
+/// What [`App::read_feed`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FeedRead {
+    /// The cursor is sound: the events after it (possibly none), and the timeline they were read on.
+    Events { events: Vec<StoredEvent>, timeline: i32 },
+    /// The cursor is not from this database's history. State the consumer built from events after `was` may be gone;
+    /// it must resync, and read on from `resume`.
+    Rewound { reason: events::Rewind, was: FeedPosition, resume: FeedPosition },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnqueueOutcome {
     /// Queue rows added (an enrollment that already had the command adds none).
@@ -216,6 +234,62 @@ impl App {
         } else {
             Err(AppError::NotFound(format!("push certificate {topic}")))
         }
+    }
+
+    /// The feed as a consumer with a cursor should read it: like [`App::read_events`], after first checking that the
+    /// cursor is from this database's history (see "Failover" in ARCHITECTURE.md). One extra cheap statement per call,
+    /// never per event. A cursor that is not is counted, logged once, and answered with [`FeedRead::Rewound`] and the
+    /// position to resume from, instead of events that would silently skip.
+    pub async fn read_feed(&self, shard: u16, after: Option<FeedPosition>, limit: i64, kinds: &[EventKind]) -> Result<FeedRead> {
+        if shard >= fc_domain::event::EVENT_SHARDS {
+            return Err(AppError::Invalid(format!("shard must be below {}", fc_domain::event::EVENT_SHARDS)));
+        }
+        let mut c = self.acquire().await?;
+        let state = events::feed_state(&mut c).await?;
+        self.observe_timeline(state.timeline);
+        if let Some(p) = after {
+            if let Some(reason) = events::rewound(p.txid, p.timeline, &state) {
+                self.inner.metrics.feed_rewound(reason.as_str());
+                let resume = events::resume_position(&state);
+                tracing::warn!(
+                    shard, reason = reason.as_str(), cursor_txid = p.txid, cursor_timeline = p.timeline, next_xid = state.next_xid,
+                    timeline = state.timeline,
+                    "the event feed was rewound: a consumer's cursor is not from this database's history (a failover to a replica that was behind?); it is told to resync and resumes from the current position"
+                );
+                return Ok(FeedRead::Rewound { reason, was: p, resume: FeedPosition { txid: resume.0, seq: resume.1, timeline: state.timeline } });
+            }
+        }
+        let rows = events::read(&mut c, shard, after.map(|p| (p.txid, p.seq)), clamp_limit(limit, 5000), kinds).await?;
+        Ok(FeedRead::Events { events: rows, timeline: state.timeline })
+    }
+
+    /// Notes the timeline an event read saw; a change is logged once, because it means the database was promoted.
+    fn observe_timeline(&self, timeline: i32) {
+        use std::sync::atomic::Ordering;
+        if timeline == 0 {
+            return;
+        }
+        let before = self.inner.timeline.swap(timeline, Ordering::AcqRel);
+        if before != timeline {
+            self.inner.metrics.db_timeline(timeline);
+            if before != 0 {
+                tracing::warn!(from = before, to = timeline, "the database's timeline changed: it was promoted (a failover)");
+            }
+        }
+    }
+
+    /// Where a consumer that keeps its cursor in `event_cursors` should resume, checked against this database's history.
+    /// A cursor that is not from it is replaced by the position to resume from (so this reports it once), counted and
+    /// logged.
+    pub async fn stored_cursor(&self, consumer: &str, shard: u16) -> Result<events::Resume> {
+        let mut tx = self.begin().await?;
+        let r = events::resume_from_stored(&mut tx, consumer, shard).await?;
+        tx.commit().await?;
+        if let events::Resume::Rewound { reason, was, .. } = &r {
+            self.inner.metrics.feed_rewound(reason.as_str());
+            tracing::warn!(consumer, shard, reason = reason.as_str(), cursor_txid = was.0, "the stored event cursor is not from this database's history; it was moved to the current position and the consumer must resync");
+        }
+        Ok(r)
     }
 
     /// Events of one shard after the cursor `(txid, seq)`; empty `kinds` means all. See ARCHITECTURE.md.

@@ -97,3 +97,28 @@ async fn migrate_is_safe_to_run_many_times_at_once() {
         t.await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_written_under_a_clock_that_ran_behind_does_not_block_for_long() {
+    let pool = pool().await;
+    let mut c = pool.acquire().await.unwrap();
+    let ttl = Duration::from_secs(60);
+
+    // The old primary's clock was a day behind this one's: its holder's lease looks like it lies a day in the future.
+    let name = uniq("skew");
+    sqlx::query("INSERT INTO leases (name, holder, expires_at) VALUES ($1, 'ghost', now() + interval '1 day')").bind(&name).execute(&mut *c).await.unwrap();
+    assert!(leases::try_acquire(&mut c, &name, "b", ttl).await.unwrap(), "a lease further out than ttl plus the grace cannot be a correct one, so it is taken");
+
+    // A skew within ttl plus the grace is a wait, not a failure; and the holder, if it is alive, renews and heals it.
+    let name = uniq("skew");
+    sqlx::query("INSERT INTO leases (name, holder, expires_at) VALUES ($1, 'ghost', now() + interval '100 seconds')").bind(&name).execute(&mut *c).await.unwrap();
+    assert!(!leases::try_acquire(&mut c, &name, "b", ttl).await.unwrap(), "100 s ahead is within ttl (60 s) plus the grace (60 s)");
+    assert!(leases::try_acquire(&mut c, &name, "ghost", ttl).await.unwrap(), "its holder renews");
+    let left: f64 = sqlx::query_scalar("SELECT extract(epoch FROM expires_at - now())::float8 FROM leases WHERE name = $1").bind(&name).fetch_one(&mut *c).await.unwrap();
+    assert!(left <= 60.5, "renewing pulls a lease that lay too far ahead back to now plus ttl: {left}");
+
+    // A clock that is ahead only makes a lease expire early, which `try_acquire` already treats as expired.
+    let name = uniq("skew");
+    sqlx::query("INSERT INTO leases (name, holder, expires_at) VALUES ($1, 'ghost', now() - interval '1 second')").bind(&name).execute(&mut *c).await.unwrap();
+    assert!(leases::try_acquire(&mut c, &name, "b", ttl).await.unwrap());
+}

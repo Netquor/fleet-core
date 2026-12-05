@@ -70,8 +70,18 @@ impl App {
                 }
             };
             if !fresh {
-                let mut c = self.acquire().await?;
-                let next = commands::peek_next(&mut c, id, include).await?.map(|c| self.open_command(c)).transpose()?;
+                // The idle poll writes nothing: a dead connection is retried once on a fresh one (see `retry_fresh`).
+                let peeked = {
+                    let mut attempt = 0;
+                    loop {
+                        let mut c = self.acquire().await?;
+                        match commands::peek_next(&mut c, id, include).await {
+                            Err(e) if self.retry_fresh_store(&e, &mut attempt) => continue,
+                            r => break r?,
+                        }
+                    }
+                };
+                let next = peeked.map(|c| self.open_command(c)).transpose()?;
                 self.handed_out(id, &next);
                 return Ok(next);
             }

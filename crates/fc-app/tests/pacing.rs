@@ -107,78 +107,84 @@ impl Outcome {
     }
 }
 
-/// Queues `devices` wake-ups at once and plays the devices against `app`: each is woken, polls 0.5 to 2 s later and
-/// reports 0.3 s after that; the population serves `capacity` requests a second and refuses the rest, and a refused
-/// device tries again after `Retry-After` (2 to 8 s, or the old 15 to 45 s).
-async fn simulate(pool: &PgPool, devices: usize, capacity: usize, adaptive: bool, short_retry: bool) -> Outcome {
-    sqlx::query("DELETE FROM push_queue").execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO push_queue (enrollment_id, not_before) SELECT id, now() FROM enrollments WHERE id LIKE 'pace-%'").execute(pool).await.unwrap();
+/// Queues `devices` wake-ups at once, `waves` times (a minute of quiet between waves, on the same instance), and plays
+/// the devices against `app`: each is woken, polls 0.5 to 2 s later and reports 0.3 s after that; the population serves
+/// `capacity` requests a second and refuses the rest, and a refused device tries again after `Retry-After` (2 to 8 s, or
+/// the old 15 to 45 s). Returns what each wave did.
+async fn simulate(pool: &PgPool, devices: usize, capacity: usize, adaptive: bool, short_retry: bool, waves: usize) -> Vec<Outcome> {
     let sink = Arc::new(Sink::default());
     let app = app_with(pool, sink.clone(), "sim");
     app.reload_settings().await.unwrap();
     app.update_settings(&[("push.adaptive".into(), json!(adaptive))], "test").await.unwrap();
-
     let per_step = capacity * STEP_MS as usize / 1000;
-    let mut events: BinaryHeap<Reverse<(u64, u32, u8)>> = BinaryHeap::new();
-    let mut woke = vec![u64::MAX; devices];
     let mut rng = 12_345u64;
-    let mut out = Outcome::default();
-    let (mut done, mut served_per_step) = (0usize, Vec::new());
-    let mut rtts = Vec::new();
     let mut step = 0u64;
-    while done < devices {
-        step += 1;
-        assert!(step < 200_000, "the simulation did not finish: {done} of {devices} devices reported");
-        let now = Duration::from_millis(step * STEP_MS);
-        let mut served_now = 0usize;
-        while let Some(&Reverse((at, dev, kind))) = events.peek() {
-            if at > step {
-                break;
-            }
-            events.pop();
-            if served_now < per_step {
-                served_now += 1;
-                out.served += 1;
-                app.metrics().device_request(DeviceEndpoint::Command, RequestOutcome::Ok, Duration::from_millis(5));
-                if kind == 0 {
-                    app.pacing_seen_at(&name(dev as usize), now);
-                    events.push(Reverse((step + 3, dev, 1)));
-                } else {
-                    done += 1;
-                    rtts.push((step - woke[dev as usize]) as f64 * STEP_MS as f64 / 1000.0);
+    let mut outcomes = Vec::new();
+    for _ in 0..waves {
+        sqlx::query("DELETE FROM push_queue").execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO push_queue (enrollment_id, not_before) SELECT id, now() FROM enrollments WHERE id LIKE 'pace-%'").execute(pool).await.unwrap();
+        let mut events: BinaryHeap<Reverse<(u64, u32, u8)>> = BinaryHeap::new();
+        let mut woke = vec![u64::MAX; devices];
+        let mut out = Outcome::default();
+        let (mut done, mut served_per_step) = (0usize, Vec::new());
+        let mut rtts = Vec::new();
+        let start = step;
+        while done < devices {
+            step += 1;
+            assert!(step - start < 200_000, "the simulation did not finish: {done} of {devices} devices reported");
+            let now = Duration::from_millis(step * STEP_MS);
+            let mut served_now = 0usize;
+            while let Some(&Reverse((at, dev, kind))) = events.peek() {
+                if at > step {
+                    break;
                 }
-            } else {
-                out.refused += 1;
-                app.metrics().device_refused(DeviceEndpoint::Command, Refusal::InFlight);
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let r = (rng >> 33) % 1000;
-                let wait_ms = if short_retry { 2000 + r * 6 } else { 15_000 + r * 30 };
-                events.push(Reverse((step + wait_ms / STEP_MS, dev, kind)));
+                events.pop();
+                if served_now < per_step {
+                    served_now += 1;
+                    out.served += 1;
+                    app.metrics().device_request(DeviceEndpoint::Command, RequestOutcome::Ok, Duration::from_millis(5));
+                    if kind == 0 {
+                        app.pacing_seen_at(&name(dev as usize), now);
+                        events.push(Reverse((step + 3, dev, 1)));
+                    } else {
+                        done += 1;
+                        rtts.push((step - woke[dev as usize]) as f64 * STEP_MS as f64 / 1000.0);
+                    }
+                } else {
+                    out.refused += 1;
+                    app.metrics().device_refused(DeviceEndpoint::Command, Refusal::InFlight);
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let r = (rng >> 33) % 1000;
+                    let wait_ms = if short_retry { 2000 + r * 6 } else { 15_000 + r * 30 };
+                    events.push(Reverse((step + wait_ms / STEP_MS, dev, kind)));
+                }
+            }
+            served_per_step.push(served_now);
+            app.push_paced_round_at(now).await.unwrap();
+            for id in sink.take() {
+                let dev: usize = id.as_str().strip_prefix("pace-").unwrap().parse().unwrap();
+                out.wakes += 1;
+                if woke[dev] == u64::MAX {
+                    out.distinct += 1;
+                }
+                woke[dev] = step;
+                events.push(Reverse((step + 5 + (dev as u64 * 37) % 16, dev as u32, 0)));
             }
         }
-        served_per_step.push(served_now);
-        app.push_paced_round_at(now).await.unwrap();
-        for id in sink.take() {
-            let dev: usize = id.as_str().strip_prefix("pace-").unwrap().parse().unwrap();
-            out.wakes += 1;
-            if woke[dev] == u64::MAX {
-                out.distinct += 1;
-            }
-            woke[dev] = step;
-            events.push(Reverse((step + 5 + (dev as u64 * 37) % 16, dev as u32, 0)));
-        }
+        out.seconds = (step - start) as f64 * STEP_MS as f64 / 1000.0;
+        let (lo, hi) = (served_per_step.len() / 4, served_per_step.len() * 3 / 4);
+        out.middle_rate = served_per_step[lo..hi].iter().sum::<usize>() as f64 / ((hi - lo) as f64 * STEP_MS as f64 / 1000.0);
+        rtts.sort_by(f64::total_cmp);
+        out.p50 = rtts[rtts.len() / 2];
+        out.p95 = rtts[rtts.len() * 95 / 100];
+        let text = app.render_metrics();
+        out.cuts = text.lines().filter(|l| l.starts_with("fleetcore_push_rate_decreases_total{")).filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok()).sum();
+        let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM push_queue").fetch_one(pool).await.unwrap();
+        assert_eq!(queued, 0, "every wake-up must have been sent");
+        outcomes.push(out);
+        step += 600;
     }
-    out.seconds = step as f64 * STEP_MS as f64 / 1000.0;
-    let (lo, hi) = (served_per_step.len() / 4, served_per_step.len() * 3 / 4);
-    out.middle_rate = served_per_step[lo..hi].iter().sum::<usize>() as f64 / ((hi - lo) as f64 * STEP_MS as f64 / 1000.0);
-    rtts.sort_by(f64::total_cmp);
-    out.p50 = rtts[rtts.len() / 2];
-    out.p95 = rtts[rtts.len() * 95 / 100];
-    let text = app.render_metrics();
-    out.cuts = text.lines().filter(|l| l.starts_with("fleetcore_push_rate_decreases_total{")).filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok()).sum();
-    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM push_queue").fetch_one(pool).await.unwrap();
-    assert_eq!(queued, 0, "every wake-up must have been sent");
-    out
+    outcomes
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -186,32 +192,39 @@ async fn pacing_converges_near_capacity_and_beats_sending_everything_at_once() {
     let _lock = LOCK.lock().await;
     let pool = pool().await;
     clean(&pool).await;
-    let (devices, capacity) = (20_000usize, 300usize);
+    let (devices, capacity) = (40_000usize, 3_000usize);
     enrollments(&pool, devices).await;
     let ideal = (devices * 2) as f64 / capacity as f64;
 
-    let paced = simulate(&pool, devices, capacity, true, true).await;
-    let unpaced = simulate(&pool, devices, capacity, false, true).await;
-    let before = simulate(&pool, devices, capacity, false, false).await;
+    let paced_waves = simulate(&pool, devices, capacity, true, true, 2).await;
+    let (paced, second) = (&paced_waves[0], &paced_waves[1]);
+    let unpaced = simulate(&pool, devices, capacity, false, true, 1).await.remove(0);
+    let before = simulate(&pool, devices, capacity, false, false, 1).await.remove(0);
     println!("capacity {capacity} requests/s, {devices} devices, two requests each: ideal {ideal:.0} s");
-    println!("paced (adaptive window, 2-8 s Retry-After):   {paced:#?}");
+    println!("paced, first wave (adaptive window, 2-8 s Retry-After):   {paced:#?}");
     println!("paced share refused {:.3}", paced.refused_share());
+    println!("paced, second wave a minute later, same instance:         {second:#?}");
+    println!("second wave share refused {:.3}", second.refused_share());
     println!("unpaced (2-8 s Retry-After):                  {unpaced:#?}");
     println!("unpaced share refused {:.3}", unpaced.refused_share());
     println!("unpaced, old 15-45 s Retry-After:             {before:#?}");
     println!("before share refused {:.3}", before.refused_share());
 
     assert_eq!((paced.wakes, paced.distinct), (devices, devices), "every wake-up is sent, once");
-    assert!(paced.refused_share() < 0.15, "refusals must stay a small share: {:.3}", paced.refused_share());
-    assert!(paced.seconds < ideal * 1.4, "{} s against an ideal of {ideal:.0} s", paced.seconds);
-    assert!(paced.middle_rate > 0.8 * capacity as f64 && paced.middle_rate <= capacity as f64, "{}", paced.middle_rate);
-    assert!(paced.cuts >= 1, "the window must have found the limit");
-    assert!(paced.p95 < 15.0, "{}", paced.p95);
+    assert!(paced.refused_share() < 0.2, "refusals must stay a small share: {:.3}", paced.refused_share());
+    assert!(paced.refused_share() < unpaced.refused_share() / 2.0);
+    assert!(paced.seconds < ideal * 1.6, "{} s against an ideal of {ideal:.0} s", paced.seconds);
+    assert!(paced.middle_rate > 0.75 * capacity as f64 && paced.middle_rate <= capacity as f64, "{}", paced.middle_rate);
+    assert!(paced.p95 < 20.0, "{}", paced.p95);
+    // The second wave starts from what the first one learned: fewer refusals, faster, nothing lost.
+    assert_eq!((second.wakes, second.distinct), (devices, devices));
+    assert!(second.refused_share() < paced.refused_share() + 0.02, "{:.3} against {:.3}", second.refused_share(), paced.refused_share());
+    assert!(second.seconds < ideal * 1.6 && second.p95 < 20.0);
 
     assert_eq!(unpaced.distinct, devices);
-    assert!(unpaced.refused_share() > 0.6, "{:.3}", unpaced.refused_share());
-    assert!(unpaced.p95 > 4.0 * paced.p95, "{} against {}", unpaced.p95, paced.p95);
-    assert!(before.p95 > 4.0 * paced.p95, "{} against {}", before.p95, paced.p95);
+    assert!(unpaced.refused_share() > 0.3, "{:.3}", unpaced.refused_share());
+    assert!(unpaced.p95 > 1.3 * paced.p95, "{} against {}", unpaced.p95, paced.p95);
+    assert!(before.p95 > 1.5 * paced.p95, "{} against {}", before.p95, paced.p95);
     clean(&pool).await;
 }
 

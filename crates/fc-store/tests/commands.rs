@@ -189,3 +189,59 @@ async fn pending_stats_count_pending_rows_and_age_the_oldest() {
         .unwrap();
     assert_eq!(still, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn marking_sent_never_waits_for_a_row_a_device_report_holds_and_only_marks_unsent_rows() {
+    let pool = pool().await;
+    let p = uniq("sent");
+    let ids: Vec<EnrollmentId> = (0..40).map(|i| id(&format!("{p}-{i:02}"))).collect();
+    seed(&pool, &ids).await;
+    let cmd = command(&uniq("cmd"));
+    let mut c = pool.acquire().await.unwrap();
+    q::enqueue(&mut c, &cmd, &ids).await.unwrap();
+    let pairs: Vec<(EnrollmentId, String)> = ids.iter().map(|i| (i.clone(), cmd.uuid.clone())).collect();
+
+    // A device report holds one row (its transaction is open).
+    let mut report = pool.begin().await.unwrap();
+    assert!(q::state_for_update(&mut report, &ids[7], &cmd.uuid).await.unwrap().is_some());
+    let changed = tokio::time::timeout(Duration::from_secs(10), q::mark_sent(&mut c, &pairs)).await.expect("the flush must not wait for the report").unwrap();
+    assert_eq!(changed, 39, "every row but the held one");
+    let held: Option<time::OffsetDateTime> = sqlx::query_scalar("SELECT sent_at FROM command_queue WHERE enrollment_id = $1").bind(ids[7].as_str()).fetch_one(&pool).await.unwrap();
+    assert!(held.is_none(), "the held row was skipped");
+    report.commit().await.unwrap();
+
+    // A second flush marks only what is still unsent, and a row marked once keeps its first time.
+    assert_eq!(q::mark_sent(&mut c, &pairs).await.unwrap(), 1);
+    assert_eq!(q::mark_sent(&mut c, &pairs).await.unwrap(), 0);
+    assert_eq!(q::mark_sent(&mut c, &[]).await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_report_is_never_held_up_by_the_flush_beyond_a_short_bound() {
+    let pool = pool().await;
+    let p = uniq("held");
+    let ids: Vec<EnrollmentId> = (0..3000).map(|i| id(&format!("{p}-{i:05}"))).collect();
+    seed(&pool, &ids).await;
+    let cmd = command(&uniq("cmd"));
+    let mut c = pool.acquire().await.unwrap();
+    q::enqueue(&mut c, &cmd, &ids).await.unwrap();
+    let pairs: Vec<(EnrollmentId, String)> = ids.iter().map(|i| (i.clone(), cmd.uuid.clone())).collect();
+
+    // The flush runs in chunks of 250, as the app does, while reports lock rows of the same chunks.
+    let flush_pool = pool.clone();
+    let flush = tokio::spawn(async move {
+        let mut c = flush_pool.acquire().await.unwrap();
+        for chunk in pairs.chunks(250) {
+            q::mark_sent(&mut c, chunk).await.unwrap();
+        }
+    });
+    // A report waits for a lock at most 2 s here (a row held for a second, as on the real cluster, would fail this); in
+    // practice it is a few milliseconds.
+    for k in (0..3000).step_by(97) {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout = '2s'").execute(&mut *tx).await.unwrap();
+        q::state_for_update(&mut tx, &ids[k], &cmd.uuid).await.expect("no report may wait more than the bound for the flush");
+        tx.commit().await.unwrap();
+    }
+    flush.await.unwrap();
+}

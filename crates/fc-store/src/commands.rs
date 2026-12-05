@@ -81,8 +81,12 @@ pub async fn peek_next(conn: &mut PgConnection, id: &EnrollmentId, include_not_n
         .transpose()
 }
 
-/// Sets `sent_at` on the queue rows `(enrollment, command)` in one statement, in key order so concurrent callers lock in
-/// the same order. Returns the rows changed (a row answered and deleted meanwhile is simply not there).
+/// Sets `sent_at` on the queue rows `(enrollment, command)` that have none yet, in one statement. `sent_at` is
+/// informational, so this never makes a device wait and never waits for one: rows are taken in key order with
+/// `FOR UPDATE SKIP LOCKED`, and a row another transaction holds (a device report answering that very command, which
+/// is about to delete it) is left alone. Returns the rows changed; a row answered and deleted meanwhile, locked or
+/// already marked is simply not counted. A caller with many rows sends them in sorted chunks (see `App::flush_sent`),
+/// so no statement holds many locks and a commit that waits for a replica holds few.
 pub async fn mark_sent(conn: &mut PgConnection, sent: &[(EnrollmentId, String)]) -> Result<u64> {
     if sent.is_empty() {
         return Ok(0);
@@ -90,9 +94,13 @@ pub async fn mark_sent(conn: &mut PgConnection, sent: &[(EnrollmentId, String)])
     let ids: Vec<&str> = sent.iter().map(|(i, _)| i.as_str()).collect();
     let uuids: Vec<&str> = sent.iter().map(|(_, u)| u.as_str()).collect();
     let r = sqlx::query(
-        "UPDATE command_queue q SET sent_at = now()
-         FROM (SELECT DISTINCT e, u FROM unnest($1::text[], $2::text[]) AS t(e, u) ORDER BY e, u) t
-         WHERE q.enrollment_id = t.e AND q.command_uuid = t.u",
+        "WITH t AS (SELECT DISTINCT e, u FROM unnest($1::text[], $2::text[]) AS t(e, u)),
+              lk AS (
+                  SELECT q.enrollment_id, q.command_uuid FROM command_queue q JOIN t ON q.enrollment_id = t.e AND q.command_uuid = t.u
+                  WHERE q.sent_at IS NULL ORDER BY q.enrollment_id, q.command_uuid FOR UPDATE OF q SKIP LOCKED
+              )
+         UPDATE command_queue q SET sent_at = now() FROM lk
+         WHERE q.enrollment_id = lk.enrollment_id AND q.command_uuid = lk.command_uuid",
     )
     .bind(ids)
     .bind(uuids)

@@ -22,27 +22,40 @@ fn result_label(t: &str) -> &'static str {
 
 /// Most hand-outs held for the next flush; past it `sent_at` is simply not recorded for the excess (it is informational).
 const MAX_UNFLUSHED_SENT: usize = 200_000;
+/// Rows of `sent_at` written by one statement.
+const SENT_CHUNK: usize = 250;
 
 impl App {
-    /// Writes `sent_at` for the commands handed out since the last flush, in one statement. On failure they are kept
-    /// for the next flush. Returns how many rows changed.
+    /// Writes `sent_at` for the commands handed out since the last flush, in key order, [`SENT_CHUNK`] rows to a
+    /// statement, each statement its own short transaction: no statement holds many row locks, and none holds one
+    /// across the next chunk (a commit that waits for a replica is what keeps locks, so it must keep few). Rows a device
+    /// report holds are skipped (see `commands::mark_sent`). On failure what was not written is kept for the next flush.
+    /// Returns how many rows changed.
     pub async fn flush_sent(&self) -> Result<u64> {
-        let batch: Vec<(fc_domain::EnrollmentId, String)> = std::mem::take(&mut *self.inner.sent.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut batch: Vec<(fc_domain::EnrollmentId, String)> = std::mem::take(&mut *self.inner.sent.lock().unwrap_or_else(|p| p.into_inner()));
         if batch.is_empty() {
             return Ok(0);
         }
+        batch.sort_unstable_by(|a, b| (a.0.as_str(), &a.1).cmp(&(b.0.as_str(), &b.1)));
+        let mut changed = 0;
+        let mut done = 0;
         let res = async {
             let mut c = self.acquire().await?;
-            Ok::<_, AppError>(commands::mark_sent(&mut c, &batch).await?)
+            for chunk in batch.chunks(SENT_CHUNK) {
+                changed += commands::mark_sent(&mut c, chunk).await?;
+                done += chunk.len();
+            }
+            Ok::<_, AppError>(())
         }
         .await;
-        if res.is_err() {
+        if let Err(e) = res {
             let mut sent = self.inner.sent.lock().unwrap_or_else(|p| p.into_inner());
-            if sent.len() + batch.len() <= MAX_UNFLUSHED_SENT {
-                sent.extend(batch);
+            if sent.len() + batch.len() - done <= MAX_UNFLUSHED_SENT {
+                sent.extend(batch.drain(done..));
             }
+            return Err(e);
         }
-        res
+        Ok(changed)
     }
 
     /// A command report (or an Idle) and the answer to it: the next command, if any.

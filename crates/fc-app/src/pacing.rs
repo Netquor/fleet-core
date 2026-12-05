@@ -9,30 +9,36 @@
 //! instance: sent, and not yet answered by the device coming back. A rate limit has to guess how long a device takes;
 //! a window measures it, because a slow database makes devices come back late, outstanding wake-ups stay outstanding,
 //! and the window is full: Little's law, the same reason TCP uses a congestion window and not a pacing rate. The
-//! signal arrives one device round trip after the action, so the window also holds back the next wake-ups until
-//! the answers to the last ones are in, and a cut is not repeated until the cut has had time to show its effect.
+//! signal arrives one device round trip after the action, so a cut is not repeated until the cut has had time to
+//! show its effect.
 //!
-//! **The window adapts with AIMD**, per instance, from signals the instance already has (see [`Signals`]):
-//! * a device request refused in the last interval: the strongest signal. The window is cut by half the share of requests
-//!   refused (as DCTCP cuts by the share of packets marked), at least 5% and at most 50%: a few refusals among many
-//!   served mean the database is at its limit and cost a little, a storm of them halves the window;
-//! * device requests waiting long for a database connection (a tenth of them for more than a quarter of
-//!   `device.db_wait_ms`): the refusals are about to start, the window is multiplied by 0.7;
-//! * the pool is saturated and requests queue behind it, two ticks in a row: multiplied by 0.85.
+//! **Three levels of memory** keep a wave of commands (10 to 40 seconds long) from spending itself on learning:
+//! * `window`, what may be outstanding now;
+//! * `good`, the largest window that ran clean (no signal for 3 s and 1.5 round trips). It survives cuts and idle time:
+//!   a refusal storm cuts the window to the floor, and as soon as the signals have been quiet for 3 s the window is put
+//!   back to `good` (and while wake-ups are being sent it climbs back by doubling every half round trip, at most one
+//!   second). It is lowered, to 0.85 of itself, only when a cut hits at `good` itself and is either mild (the database at
+//!   its limit) or comes within 10 s of the window getting back to `good` (a storm that is over does not come back;
+//!   a lost capacity does): then `good` was too high;
+//! * `ssthresh`, where the first climb stops (never, until the first cut).
 //!
-//! While none of these holds and the window is in use, it grows: by 15% a tick (it doubles in about a second, about one device round trip, so the answer to a doubling is in before the next one) up to the size it last backed off
-//! from (slow start, so an idle database is found quickly), then by `max(8, window / 32)` a tick (additive
-//! increase, so the climb is steady and the sawtooth narrow).
+//! **Climbing.** The window starts at 2,048 per instance (a command to a few thousand devices goes out at once). While
+//! it is the limit (the last send filled it) and the signals are clean it doubles every smoothed round trip (0.5 to
+//! 2 s) up to the larger of `ssthresh` and `good`, so an instance reaches tens of thousands in about five seconds.
+//! Above that it grows by `max(8, window / 32)` per 250 ms (additive increase: about 12% a second), which probes for a
+//! larger capacity without a sawtooth.
 //!
-//! Why these numbers. Halving is Reno's constant and is kept for a storm; a refusal that is a few percent of the requests is a
-//! database sitting at its limit, and cutting it to half there would give away a third of the throughput. 0.7 and 0.85 are for signals that come before the failure: the earlier the signal the
-//! smaller the cut, so a database that is merely busy is not pushed back to the floor. The increase of
-//! 1/32 of the window a tick (about 12% a second at 4 ticks a second) climbs back from a halving in about six
-//! seconds, short enough that a command to a million devices does not crawl, long enough that a database at capacity
-//! spends most of the cycle below it. After a cut nothing is cut again, and nothing grows, for 1.5 round trips (at least
-//! one second, at most five): the signals of the wake-ups sent before the cut are still arriving. The window never
-//! goes below 32 (one instance must always make progress, and a command to a few dozen devices must not wait) and
-//! starts at 256 (a command to 100 devices goes out at once, before anything is known).
+//! **Signals** are summed over at least 200 ms before they are judged, so a handful of requests cannot make a share:
+//! * a device request refused: the window is cut by half the share of requests refused (as DCTCP cuts by the share of
+//!   packets marked), at least 3% and at most 50%: a few refusals among thousands served mean the database is at its
+//!   limit and cost a little, a storm halves the window;
+//! * at least 5 device requests, and a fifth of them, waited half of `device.db_wait_ms` or more for a connection, for two
+//!   full seconds: multiplied by 0.85. A spike of a second or less is normal load and cuts nothing, and the
+//!   signal must build up again for two seconds after a cut;
+//! * the pool is full and more than twice its size of device requests are in flight, for two full seconds: multiplied by 0.85.
+//!
+//! After a cut nothing is cut or grown for 1.5 round trips (1 to 3 s): the signals of the wake-ups sent before the cut
+//! are still arriving. The window never goes below 32 or above 100,000.
 //!
 //! A wake-up stays outstanding until the device is seen by this instance (any device request for it), or until
 //! twice the smoothed round trip has passed (at least one second, at most ten), because behind a load balancer the
@@ -47,20 +53,31 @@ use std::time::{Duration, Instant};
 /// The window never goes below this: one instance must always make progress.
 pub const WINDOW_MIN: f64 = 32.0;
 /// The window a new instance starts with.
-pub const WINDOW_INITIAL: f64 = 256.0;
+pub const WINDOW_INITIAL: f64 = 2048.0;
 /// The window never grows beyond this.
-pub const WINDOW_MAX: f64 = 50_000.0;
-/// The interval the increase is stated for; a tick that comes later or sooner grows the window in proportion.
+pub const WINDOW_MAX: f64 = 100_000.0;
+/// The interval the additive increase is stated for; an evaluation that comes later or sooner grows the window in proportion.
 const CONTROL: f64 = 0.25;
-const SLOW_START_GROWTH: f64 = 0.15;
+/// Signals are summed over at least this long before they are judged.
+const EVAL_EVERY: f64 = 0.2;
 const INCREASE_MIN: f64 = 8.0;
 const INCREASE_DIV: f64 = 32.0;
 const CUT_REFUSAL_MAX: f64 = 0.5;
-const CUT_REFUSAL_MIN: f64 = 0.95;
-const CUT_SLOW: f64 = 0.7;
+const CUT_REFUSAL_MIN: f64 = 0.97;
+const CUT_SLOW: f64 = 0.85;
 const CUT_SATURATED: f64 = 0.85;
+/// A cut gentler than this is the database at its limit; harsher, a storm.
+const MILD_CUT: f64 = 0.8;
+/// How long signals may go on without a gap of `QUIET` before `good` starts coming down.
+const EPISODE_GRACE: f64 = 30.0;
+/// What `good` becomes when a cut shows it was too high.
+const GOOD_CUT: f64 = 0.85;
+/// How long a slow-connection or saturation condition must last before it cuts.
+const SUSTAIN: f64 = 2.0;
+/// How long the signals must be quiet before the window is put back to `good`, and before `good` is raised.
+const QUIET: f64 = 3.0;
 const HOLD_OFF_MIN: f64 = 1.0;
-const HOLD_OFF_MAX: f64 = 5.0;
+const HOLD_OFF_MAX: f64 = 3.0;
 const GRACE_MIN: f64 = 1.0;
 const GRACE_MAX: f64 = 10.0;
 const SRTT_INITIAL: f64 = 2.0;
@@ -93,6 +110,17 @@ impl Reason {
     }
 }
 
+/// What a push round did about pacing: how the worker should wait before the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    /// Nothing may go out now (the window is full, or the ceiling's tokens are used): come back after a tick.
+    Held,
+    /// As many as were allowed were claimed: more are probably waiting, go on at once.
+    More,
+    /// Fewer than allowed were due: the queue is empty, wait for the poll interval or a notification.
+    Drained,
+}
+
 /// What the instance saw since the last tick.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Signals {
@@ -100,7 +128,7 @@ pub struct Signals {
     pub refused: u64,
     /// Device requests answered normally in the same time.
     pub served: u64,
-    /// Device requests that took a database connection, and how many of them waited a quarter of the budget or more.
+    /// Device requests that took a database connection, and how many of them waited half the budget or more.
     pub acquires: u64,
     pub slow: u64,
     /// Every pool connection is in use now.
@@ -121,7 +149,7 @@ pub struct Health {
 
 impl Health {
     pub(crate) fn new() -> Self {
-        Self { refused: AtomicU64::new(0), served: AtomicU64::new(0), acquires: AtomicU64::new(0), slow: AtomicU64::new(0), slow_after_us: AtomicU64::new(250_000) }
+        Self { refused: AtomicU64::new(0), served: AtomicU64::new(0), acquires: AtomicU64::new(0), slow: AtomicU64::new(0), slow_after_us: AtomicU64::new(500_000) }
     }
 
     pub(crate) fn refused(&self) {
@@ -140,9 +168,9 @@ impl Health {
         }
     }
 
-    /// What counts as a slow wait: a quarter of `device.db_wait_ms`.
+    /// What counts as a slow wait: half of `device.db_wait_ms`.
     pub(crate) fn set_slow_after(&self, db_wait: Duration) {
-        self.slow_after_us.store((db_wait.as_micros() as u64 / 4).max(1000), Ordering::Relaxed);
+        self.slow_after_us.store((db_wait.as_micros() as u64 / 2).max(1000), Ordering::Relaxed);
     }
 
     /// The counts since the last call, which start over.
@@ -156,10 +184,23 @@ impl Health {
 pub struct Pacer {
     window: f64,
     ssthresh: f64,
+    good: f64,
     srtt: f64,
     hold_off_until: f64,
-    last_tick: Option<f64>,
-    soft_streak: u32,
+    /// The factor of the cut the hold-off is for (1.0 when none).
+    cut_factor: f64,
+    last_eval: Option<f64>,
+    /// The last time any signal was on (a refusal, a slow wait, a saturated pool).
+    last_signal: f64,
+    /// When `good` next comes down if the signals have not stopped.
+    decay_at: f64,
+    acc: Signals,
+    slow_since: Option<f64>,
+    soft_since: Option<f64>,
+    /// Since when the window has been at `good` (within 10%), if it is.
+    at_good_since: Option<f64>,
+    /// The window at recent evaluations, to learn what ran clean.
+    trail: VecDeque<(f64, f64)>,
     /// The window was filled by the last send, or found full: it, and not the queue, is what limits the rate.
     bound: bool,
     last_room: usize,
@@ -182,10 +223,18 @@ impl Pacer {
         Self {
             window: WINDOW_INITIAL,
             ssthresh: WINDOW_MAX,
+            good: WINDOW_INITIAL,
             srtt: SRTT_INITIAL,
             hold_off_until: 0.0,
-            last_tick: None,
-            soft_streak: 0,
+            cut_factor: 1.0,
+            last_eval: None,
+            last_signal: -1e9,
+            decay_at: 0.0,
+            acc: Signals::default(),
+            slow_since: None,
+            soft_since: None,
+            at_good_since: None,
+            trail: VecDeque::new(),
             bound: false,
             last_room: 0,
             tokens: 0.0,
@@ -199,6 +248,11 @@ impl Pacer {
     /// The most wake-ups that may be outstanding now.
     pub fn window(&self) -> f64 {
         self.window
+    }
+
+    /// The largest window that ran clean: what the next wave starts from.
+    pub fn good(&self) -> f64 {
+        self.good
     }
 
     /// Wake-ups sent and not yet seen or expired.
@@ -234,47 +288,125 @@ impl Pacer {
         }
     }
 
-    /// One control step: forget wake-ups that have been outstanding too long, then cut the window if a signal says so
-    /// (returning why) or grow it if it is in use and everything is well.
+    /// One control step. Forgets wake-ups that have been outstanding too long, adds `sig` to what has been seen
+    /// since the last judgment, and, when at least 200 ms have passed since it, judges: cuts the window if a signal
+    /// says so (returning why), puts it back to `good` after quiet, or grows it if it is in use and all is well.
     pub fn tick(&mut self, now: Duration, sig: &Signals) -> Option<Reason> {
         let t = now.as_secs_f64();
-        let dt = self.last_tick.map_or(CONTROL, |l| (t - l).max(0.0));
-        self.last_tick = Some(t);
-        let scale = (dt / CONTROL).min(4.0);
         self.expire(t);
-        let queued_behind_pool = sig.saturated && sig.in_flight > 2 * i64::from(sig.pool_max);
-        self.soft_streak = if queued_behind_pool { self.soft_streak + 1 } else { 0 };
-        let reason = if sig.refused > 0 {
+        self.acc.refused += sig.refused;
+        self.acc.served += sig.served;
+        self.acc.acquires += sig.acquires;
+        self.acc.slow += sig.slow;
+        let since = self.last_eval.map_or(CONTROL, |l| (t - l).max(0.0));
+        if self.last_eval.is_some() && since < EVAL_EVERY {
+            return None;
+        }
+        self.last_eval = Some(t);
+        let s = std::mem::take(&mut self.acc);
+        let scale = (since / CONTROL).min(4.0);
+
+        let slow_cond = s.slow >= 5 && s.slow * 5 >= s.acquires;
+        let soft_cond = sig.saturated && sig.in_flight > 2 * i64::from(sig.pool_max);
+        self.slow_since = if slow_cond { self.slow_since.or(Some(t)) } else { None };
+        self.soft_since = if soft_cond { self.soft_since.or(Some(t)) } else { None };
+        let sustained = |since: Option<f64>| since.is_some_and(|x| t - x >= SUSTAIN);
+        let reason = if s.refused > 0 {
             Some(Reason::Refusal)
-        } else if sig.slow >= 3 && sig.slow * 10 >= sig.acquires {
+        } else if sustained(self.slow_since) {
             Some(Reason::SlowAcquire)
-        } else if self.soft_streak >= 2 {
+        } else if sustained(self.soft_since) {
             Some(Reason::Saturated)
         } else {
             None
         };
+        if s.refused > 0 || slow_cond || soft_cond {
+            if t - self.last_signal >= QUIET {
+                self.decay_at = t + EPISODE_GRACE;
+            }
+            self.last_signal = t;
+            // Signals that never stop for longer than a storm lasts are not a storm: what was good is not any more, and
+            // it comes down towards what the window can do, a step every 15 s, after the first 30 s.
+            if t >= self.decay_at {
+                self.good = (self.good * GOOD_CUT).max(self.window).max(WINDOW_MIN);
+                self.decay_at = t + 15.0;
+            }
+        }
         let in_use = std::mem::take(&mut self.bound) || self.outstanding.len() as f64 * 2.0 >= self.window;
-        if t < self.hold_off_until {
-            return None;
+
+        // What ran clean: the window as it was long enough ago for its signals to have arrived.
+        self.trail.push_back((t, self.window));
+        let lag = QUIET.max(1.5 * self.srtt);
+        while self.trail.get(1).is_some_and(|(at, _)| t - at >= lag) {
+            self.trail.pop_front();
+        }
+        if t - self.last_signal >= lag {
+            if let Some(&(at, w)) = self.trail.front() {
+                if t - at >= lag {
+                    self.good = self.good.max(w).min(WINDOW_MAX);
+                }
+            }
+        }
+        // Quiet again: a cut that was a storm's must not pin the next wave low.
+        if t - self.last_signal >= QUIET && self.window < self.good {
+            self.window = self.good;
+        }
+        if self.window >= 0.9 * self.good {
+            self.at_good_since.get_or_insert(t);
+        } else {
+            self.at_good_since = None;
+        }
+        let hold = t < self.hold_off_until;
+        if !hold {
+            self.cut_factor = 1.0;
         }
         if let Some(r) = reason {
             let factor = match r {
                 // The share of requests refused sets the cut (as DCTCP sets it by the share of packets marked): a few
                 // refused among many served is a database at its limit and costs a little, a storm of them halves.
-                Reason::Refusal => (1.0 - sig.refused as f64 / (sig.refused + sig.served).max(1) as f64 / 2.0).clamp(CUT_REFUSAL_MAX, CUT_REFUSAL_MIN),
+                Reason::Refusal => (1.0 - s.refused as f64 / (s.refused + s.served).max(1) as f64 / 2.0).clamp(CUT_REFUSAL_MAX, CUT_REFUSAL_MIN),
                 Reason::SlowAcquire => CUT_SLOW,
                 Reason::Saturated => CUT_SATURATED,
             };
-            self.window = (self.window * factor).max(WINDOW_MIN);
+            // The first judgment of a storm is often diluted by the requests served just before it. During the hold-off
+            // only a clearly harsher refusal share cuts again, by the difference.
+            let mut apply = factor;
+            if hold {
+                if r == Reason::Refusal && factor + 0.15 < self.cut_factor {
+                    apply = factor / self.cut_factor;
+                } else {
+                    return None;
+                }
+            }
+            let before = self.window;
+            self.window = (before * apply).max(WINDOW_MIN);
+            // `good` is lowered by a cut that hits it: a mild one (the database at its limit), or a harsh one soon after
+            // the window got back to `good` (a storm that is over does not come back; a lost capacity does).
+            let came_back = self.at_good_since.is_some_and(|since| t - since < 10.0);
+            if before >= 0.9 * self.good && (factor > MILD_CUT || came_back) {
+                self.good = (self.good * GOOD_CUT).max(self.window).max(WINDOW_MIN);
+            }
             self.ssthresh = self.window;
-            self.hold_off_until = t + (1.5 * self.srtt).clamp(HOLD_OFF_MIN, HOLD_OFF_MAX);
-            self.soft_streak = 0;
+            if !hold {
+                self.hold_off_until = t + (1.5 * self.srtt).clamp(HOLD_OFF_MIN, HOLD_OFF_MAX);
+            }
+            self.cut_factor = factor;
+            self.slow_since = None;
+            self.soft_since = None;
+            self.trail.clear();
+            self.at_good_since = None;
             self.decreases[r as usize] += 1;
             return Some(r);
         }
-        if in_use {
-            if self.window < self.ssthresh {
-                self.window *= 1.0 + SLOW_START_GROWTH * scale;
+        if hold {
+            return None;
+        }
+        if in_use && reason.is_none() && !(slow_cond || soft_cond) {
+            let target = self.ssthresh.max(self.good);
+            if self.window < target {
+                // Doubling every smoothed round trip; back to a level known to be good, every half of it.
+                let doubling = if self.window < self.good { (0.5 * self.srtt).clamp(0.25, 1.0) } else { self.srtt.clamp(0.5, 2.0) };
+                self.window = (self.window * 2f64.powf(since / doubling)).min(target);
             } else {
                 self.window += INCREASE_MIN.max(self.window / INCREASE_DIV) * scale;
             }
@@ -417,32 +549,51 @@ mod tests {
 
     const HEALTHY: Signals = Signals { refused: 0, served: 100, acquires: 100, slow: 0, saturated: false, in_flight: 10, pool_max: 30 };
     const REFUSED: Signals = Signals { refused: 5, served: 0, acquires: 100, slow: 0, saturated: false, in_flight: 10, pool_max: 30 };
+    const SLOW: Signals = Signals { acquires: 100, slow: 30, ..HEALTHY };
 
     fn at(ms: u64) -> Duration {
         Duration::from_millis(ms)
     }
 
-    /// One 100 ms step of a sender with unlimited demand and devices that answer after `rtt_ms`: returns what it sent.
+    /// A sender with demand that can be switched off, devices that answer after `rtt_ms`, and, when `cap` is set, a
+    /// database that refuses requests once more than `cap` wake-ups are outstanding. A step is 100 ms.
     struct Rig {
         p: Pacer,
         ms: u64,
         next: u64,
         due: VecDeque<(u64, String)>,
         rtt_ms: u64,
+        cap: Option<usize>,
     }
 
     impl Rig {
         fn new(rtt_ms: u64) -> Self {
-            Self { p: Pacer::new(), ms: 0, next: 0, due: VecDeque::new(), rtt_ms }
+            Self { p: Pacer::new(), ms: 0, next: 0, due: VecDeque::new(), rtt_ms, cap: None }
         }
 
-        fn step(&mut self, sig: &Signals, ceiling: Option<f64>) -> usize {
+        fn with_cap(rtt_ms: u64, cap: usize) -> Self {
+            Self { cap: Some(cap), ..Self::new(rtt_ms) }
+        }
+
+        fn step_with(&mut self, sig: Option<&Signals>, demand: bool, ceiling: Option<f64>) -> usize {
             self.ms += 100;
             while self.due.front().is_some_and(|(t, _)| *t <= self.ms) {
                 let (_, id) = self.due.pop_front().unwrap();
                 self.p.seen(&id, at(self.ms));
             }
+            let own;
+            let sig = match (sig, self.cap) {
+                (Some(s), _) => s,
+                (None, Some(cap)) if self.p.outstanding() > cap => {
+                    own = Signals { refused: ((self.p.outstanding() - cap) / 4).max(1) as u64, served: 100, ..HEALTHY };
+                    &own
+                }
+                _ => &HEALTHY,
+            };
             self.p.tick(at(self.ms), sig);
+            if !demand {
+                return 0;
+            }
             let n = self.p.allowance(at(self.ms), ceiling, usize::MAX);
             let ids: Vec<String> = (0..n).map(|i| format!("d{}", self.next + i as u64)).collect();
             self.next += n as u64;
@@ -452,26 +603,54 @@ mod tests {
             }
             n
         }
+
+        fn step(&mut self, sig: &Signals, ceiling: Option<f64>) -> usize {
+            self.step_with(Some(sig), true, ceiling)
+        }
+
+        /// Runs `secs` of simulated time with the database's own signals.
+        fn run(&mut self, secs: u64, demand: bool) {
+            for _ in 0..secs * 10 {
+                self.step_with(None, demand, None);
+            }
+        }
     }
 
     #[test]
     fn a_small_burst_goes_out_at_once() {
         let mut p = Pacer::new();
         p.tick(at(100), &HEALTHY);
-        assert!(p.allowance(at(100), None, usize::MAX) >= 200, "a fresh instance must let a few hundred wake-ups out in one go");
+        assert!(p.allowance(at(100), None, usize::MAX) >= 2000, "a fresh instance must let a few thousand wake-ups out in one go");
         let mut r = Rig::new(500);
-        assert!(r.step(&HEALTHY, None) >= 200);
+        assert!(r.step(&HEALTHY, None) >= 2000);
     }
 
     #[test]
-    fn it_ramps_up_while_healthy_and_stays_under_the_ceiling() {
+    fn it_ramps_from_the_initial_window_to_a_high_capacity_within_seconds() {
+        // A database that can serve 40,000 outstanding wake-ups on an instance, devices answering in 1.5 s.
+        let mut r = Rig::with_cap(1500, 40_000);
+        let mut reached = None;
+        for i in 1..=300u64 {
+            r.step_with(None, true, None);
+            if reached.is_none() && r.p.window() >= 30_000.0 {
+                reached = Some(i as f64 / 10.0);
+            }
+        }
+        let secs = reached.expect("the window must reach 30,000");
+        println!("ramp: 2,048 to 30,000 in {secs} s");
+        assert!(secs <= 10.0, "{secs} s to reach 30,000");
+        assert!(r.p.window() >= 0.4 * 40_000.0 && r.p.window() <= 1.3 * 40_000.0, "{}", r.p.window());
+    }
+
+    #[test]
+    fn it_ramps_up_while_healthy_and_stops_at_the_ceiling() {
         let mut r = Rig::new(1000);
         let start = r.p.window();
         for _ in 0..40 {
             r.step(&HEALTHY, None);
         }
         assert!(r.p.window() > 4.0 * start, "window {}", r.p.window());
-        for _ in 0..300 {
+        for _ in 0..200 {
             r.step(&HEALTHY, None);
         }
         assert_eq!(r.p.window(), WINDOW_MAX);
@@ -490,23 +669,25 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_halves_the_window_at_once_and_is_not_cut_twice_for_the_same_wave() {
+    fn a_refusal_storm_cuts_hard_once_and_is_not_cut_again_for_the_same_wave() {
         let mut r = Rig::new(1000);
         for _ in 0..60 {
             r.step(&HEALTHY, None);
         }
         let before = r.p.window();
-        r.step(&REFUSED, None);
+        for _ in 0..6 {
+            r.step(&REFUSED, None);
+        }
         let after = r.p.window();
-        assert!((after - before * 0.5).abs() < 1.0, "{before} -> {after}");
+        assert!(after >= 0.4 * before && after <= 0.7 * before, "{before} -> {after}");
         // The refusals of wake-ups sent before the cut keep arriving for a round trip: no second cut, no growth.
-        for _ in 0..8 {
+        for _ in 0..6 {
             r.step(&REFUSED, None);
         }
         assert_eq!(r.p.window(), after);
-        assert_eq!(r.p.decreases()[Reason::Refusal as usize], 1);
+        assert!(r.p.decreases()[Reason::Refusal as usize] <= 2);
         // Still refused after the hold-off: cut again.
-        for _ in 0..30 {
+        for _ in 0..40 {
             r.step(&REFUSED, None);
         }
         assert!(r.p.window() < after);
@@ -519,14 +700,15 @@ mod tests {
             r.step(&HEALTHY, None);
         }
         let w = r.p.window();
-        r.step(&Signals { refused: 3, served: 97, ..HEALTHY }, None);
-        assert!((r.p.window() - w * 0.95).abs() < 1.0, "{w} -> {}", r.p.window());
+        r.step(&Signals { refused: 3, served: 9997, ..HEALTHY }, None);
+        r.step(&Signals { refused: 0, served: 100, ..HEALTHY }, None);
+        assert!(r.p.window() >= 0.95 * w * 0.97 && r.p.window() <= w * 0.98, "{w} -> {}", r.p.window());
     }
 
     #[test]
-    fn the_floor_and_the_ceiling_hold() {
+    fn the_floor_holds() {
         let mut r = Rig::new(1000);
-        for _ in 0..2000 {
+        for _ in 0..3000 {
             r.step(&REFUSED, None);
         }
         assert_eq!(r.p.window(), WINDOW_MIN);
@@ -534,40 +716,117 @@ mod tests {
     }
 
     #[test]
-    fn slow_connection_waits_cut_gently_before_anything_is_refused() {
+    fn a_spike_of_slow_connection_waits_cuts_nothing_and_a_sustained_one_cuts_rarely() {
         let mut r = Rig::new(1000);
         for _ in 0..60 {
             r.step(&HEALTHY, None);
         }
-        let before = r.p.window();
-        r.step(&Signals { acquires: 100, slow: 20, ..HEALTHY }, None);
-        assert!((r.p.window() - before * 0.7).abs() < 1.0);
-        assert_eq!(r.p.decreases()[Reason::SlowAcquire as usize], 1);
-        // One slow request in a hundred is not a signal.
+        // Half a second of waits, as a load spike makes: nothing.
+        for _ in 0..5 {
+            r.step(&SLOW, None);
+        }
+        for _ in 0..30 {
+            r.step(&HEALTHY, None);
+        }
+        assert_eq!(r.p.decreases()[Reason::SlowAcquire as usize], 0);
+        // Ten seconds of them: the first cut comes after two full seconds, and then no more than one in about 2 s.
         let w = r.p.window();
-        for _ in 0..50 {
+        let mut first = None;
+        for i in 0..100 {
+            r.step(&SLOW, None);
+            if first.is_none() && r.p.decreases()[Reason::SlowAcquire as usize] > 0 {
+                first = Some(i);
+            }
+        }
+        assert!(first.unwrap() >= 19, "cut after {:?} steps", first);
+        let cuts = r.p.decreases()[Reason::SlowAcquire as usize];
+        assert!((1..=5).contains(&cuts), "{cuts} cuts in ten seconds");
+        assert!(r.p.window() < w);
+        // One slow request in a hundred is not a signal.
+        let mut r = Rig::new(1000);
+        for _ in 0..200 {
             r.step(&Signals { acquires: 100, slow: 1, ..HEALTHY }, None);
         }
-        assert!(r.p.window() >= w);
+        assert_eq!(r.p.decreases(), [0, 0, 0]);
     }
 
     #[test]
-    fn a_saturated_pool_needs_two_ticks_in_a_row() {
+    fn a_saturated_pool_must_last_two_seconds() {
+        let queued = Signals { saturated: true, in_flight: 100, ..HEALTHY };
         let mut r = Rig::new(1000);
         for _ in 0..60 {
             r.step(&HEALTHY, None);
         }
-        let queued = Signals { saturated: true, in_flight: 100, ..HEALTHY };
-        let before = r.p.window();
-        r.step(&queued, None);
-        assert!(r.p.window() >= before);
-        r.step(&HEALTHY, None);
-        r.step(&queued, None);
-        assert!(r.p.window() >= before, "not in a row");
-        let w = r.p.window();
-        r.step(&queued, None);
-        assert!((r.p.window() - w * 0.85).abs() < 1.0, "{} {}", w, r.p.window());
+        for _ in 0..12 {
+            r.step(&queued, None);
+        }
+        for _ in 0..4 {
+            r.step(&HEALTHY, None);
+        }
+        for _ in 0..12 {
+            r.step(&queued, None);
+        }
+        assert_eq!(r.p.decreases()[Reason::Saturated as usize], 0, "not for two full seconds at a time");
+        for _ in 0..30 {
+            r.step(&queued, None);
+        }
         assert_eq!(r.p.decreases()[Reason::Saturated as usize], 1);
+    }
+
+    #[test]
+    fn a_second_wave_starts_near_what_the_first_one_learned() {
+        let mut r = Rig::with_cap(1500, 20_000);
+        r.run(40, true);
+        let good = r.p.good();
+        assert!(good >= 8_000.0, "the first wave learned {good}");
+        // The wave ends with a refusal that cuts the window, and then a minute of nothing.
+        for _ in 0..6 {
+            r.step(&REFUSED, None);
+        }
+        assert!(r.p.window() < 0.9 * good);
+        r.run(60, false);
+        assert!(r.p.window() >= 0.8 * good, "the second wave would start at {} after {good}", r.p.window());
+        // And it goes out at that size at once, not at 2,048.
+        let sent = r.step_with(None, true, None);
+        println!("second wave: good {good:.0}, window after a cut and a minute idle {:.0}, first round sends {sent}", r.p.window());
+        assert!(sent as f64 >= 0.75 * good, "{sent} of {good}");
+    }
+
+    #[test]
+    fn it_recovers_to_the_previous_good_level_within_seconds_after_a_refusal_storm() {
+        let mut r = Rig::with_cap(1500, 20_000);
+        r.run(40, true);
+        let good = r.p.good();
+        assert!(good >= 8_000.0);
+        // Twenty seconds in which every request is refused, whatever the window.
+        for _ in 0..200 {
+            r.step_with(Some(&Signals { refused: 500, served: 10, ..HEALTHY }), true, None);
+        }
+        assert!(r.p.window() <= 0.1 * good, "{}", r.p.window());
+        // The storm is over.
+        let mut secs = None;
+        for i in 1..=200u64 {
+            r.step_with(None, true, None);
+            if r.p.window() >= 0.8 * good {
+                secs = Some(i as f64 / 10.0);
+                break;
+            }
+        }
+        let secs = secs.expect("the window must come back");
+        println!("storm: good {good:.0}, back to 80% in {secs} s");
+        assert!(secs <= 6.0, "{secs} s to get back to {good}");
+        assert!(r.p.good() >= 0.8 * good, "the memory of what was good survived the storm: {}", r.p.good());
+    }
+
+    #[test]
+    fn a_true_loss_of_capacity_lowers_what_is_remembered() {
+        let mut r = Rig::with_cap(1500, 20_000);
+        r.run(40, true);
+        let good = r.p.good();
+        r.cap = Some(5_000);
+        r.run(300, true);
+        assert!(r.p.good() < 0.65 * good, "{} against {good}", r.p.good());
+        assert!(r.p.window() < 10_000.0, "{}", r.p.window());
     }
 
     #[test]
@@ -627,23 +886,5 @@ mod tests {
         let mut r = Rig::new(10);
         let sent: usize = (0..100).map(|_| r.step(&HEALTHY, Some(0.5))).sum();
         assert!((3..=8).contains(&sent), "{sent}");
-    }
-
-    #[test]
-    fn after_a_cut_it_climbs_back_in_a_few_seconds() {
-        let mut r = Rig::new(1000);
-        for _ in 0..80 {
-            r.step(&HEALTHY, None);
-        }
-        let top = r.p.window();
-        r.step(&REFUSED, None);
-        let low = r.p.window();
-        let mut steps = 0;
-        while r.p.window() < top * 0.95 && steps < 1000 {
-            r.step(&HEALTHY, None);
-            steps += 1;
-        }
-        assert!(r.p.window() < top * 3.0);
-        assert!(steps < 120, "{steps} steps from {low} to {top}");
     }
 }

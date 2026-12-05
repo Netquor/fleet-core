@@ -3,7 +3,7 @@ use crate::rules::{push_backoff, push_decision, PushDecision};
 use crate::settings::Settings;
 use crate::{listener, App, Result};
 use fc_domain::EnrollmentId;
-use crate::pacing::{Signals, BEAT_LIVE};
+use crate::pacing::{Pace, Signals, BEAT_LIVE};
 use fc_store::{events, idempotency, instances, leases, push};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -109,11 +109,11 @@ impl App {
     /// how many wake-ups may go out now (the window's room, at most `push.batch`, and this instance's share of
     /// `push.max_per_second`), claims **only that many**, sends them and records them as outstanding. Wake-ups that are
     /// not claimed stay in `push_queue` for any instance. Returns the round and whether to come back after a tick
-    /// (something was held back, or more is waiting) and not after the poll interval.
-    pub async fn push_paced_round_at(&self, now: Duration) -> Result<(PushRound, bool)> {
+    /// (`Pace::Held`), straight away (`Pace::More`, as many as were allowed were claimed) or after the poll interval (`Pace::Drained`).
+    pub async fn push_paced_round_at(&self, now: Duration) -> Result<(PushRound, Pace)> {
         let s = self.settings();
         if !s.push_enabled() {
-            return Ok((PushRound::default(), false));
+            return Ok((PushRound::default(), Pace::Drained));
         }
         let m = &self.inner.metrics;
         let pacing = &self.inner.pacing;
@@ -139,7 +139,7 @@ impl App {
             n
         };
         if allowed == 0 {
-            return Ok((PushRound::default(), true));
+            return Ok((PushRound::default(), Pace::Held));
         }
         let young = allowed / 4;
         let (round, sent) = self.push_claimed(&s, (allowed - young) as i64, young as i64).await?;
@@ -152,7 +152,7 @@ impl App {
             }
             pacing.publish(&p);
         }
-        Ok((round, round.claimed >= allowed))
+        Ok((round, if round.claimed >= allowed { Pace::More } else { Pace::Drained }))
     }
 
     /// The clock the push worker's pacing runs on.
@@ -554,31 +554,34 @@ async fn push_loop(app: App, mut rx: watch::Receiver<bool>) {
             let s = app.inner.settings.load();
             (s.push_batch, s.push_adaptive || s.push_max_per_second > 0)
         };
-        let again = if paced {
+        let pace = if paced {
             match app.push_paced_round_at(app.pacing_now()).await {
-                Ok((_, again)) => again,
+                Ok((_, pace)) => pace,
                 Err(e) => {
                     tracing::warn!(error = %e, "push round failed");
-                    false
+                    Pace::Drained
                 }
             }
         } else {
             match app.push_round().await {
-                Ok(r) => r.claimed as i64 >= batch,
+                Ok(r) if r.claimed as i64 >= batch => Pace::More,
+                Ok(_) => Pace::Drained,
                 Err(e) => {
                     tracing::warn!(error = %e, "push round failed");
-                    false
+                    Pace::Drained
                 }
             }
         };
-        if again {
-            if paced {
+        match pace {
+            Pace::More => continue,
+            Pace::Held => {
                 tokio::select! {
                     _ = tokio::time::sleep(PACE_TICK) => {}
                     r = rx.changed() => if r.is_err() { break },
                 }
+                continue;
             }
-            continue;
+            Pace::Drained => {}
         }
         let poll = app.inner.settings.load().push_poll_interval;
         let woken = tokio::select! {

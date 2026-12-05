@@ -12,6 +12,8 @@ use tokio::sync::{Mutex, OnceCell};
 /// Dropping a partition needs a brief exclusive lock on `events`, which waits for open transactions that wrote to it.
 /// The test that holds one open on purpose therefore runs apart from the DDL tests (a second write on another
 /// connection queues behind the waiting DDL, which would deadlock the test until the lock timeout).
+/// Every test in this file holds this lock: they share one events table, an event is readable only once no older transaction is
+/// open anywhere (so one test's open transaction hides another's events), and partition changes take locks the readers need.
 static DDL: Mutex<()> = Mutex::const_new(());
 
 /// Today's partitions exist before any test writes, so no row lands in events_default.
@@ -50,6 +52,7 @@ async fn read_mine(pool: &PgPool, device: &str, after: Option<ev::Cursor>, want:
 
 #[tokio::test(flavor = "multi_thread")]
 async fn append_read_and_filter_by_kind() {
+    let _g = DDL.lock().await;
     let pool = ready().await;
     let mut c = pool.acquire().await.unwrap();
     let d = uniq("evt");
@@ -103,6 +106,7 @@ async fn a_late_commit_is_not_skipped() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn append_notifies_the_shard_on_commit() {
+    let _g = DDL.lock().await;
     let pool = ready().await;
     let mut l = PgListener::connect_with(&pool).await.unwrap();
     l.listen(ev::NOTIFY_CHANNEL).await.unwrap();
@@ -123,6 +127,7 @@ async fn append_notifies_the_shard_on_commit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cursors_round_trip() {
+    let _g = DDL.lock().await;
     let pool = pool().await;
     let mut c = pool.acquire().await.unwrap();
     let who = uniq("consumer");
@@ -277,11 +282,10 @@ async fn page_through(c: &mut sqlx::PgConnection, shard: u16, who: &str, mut aft
 
 /// The timelines 5 and 6 are used by this test only (the database under test is on timeline 1), so what it inserts is
 /// the only thing there, and nothing else sorts between its rows.
-static TWO_TIMELINES: Mutex<()> = Mutex::const_new(());
 
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_promotion_the_feed_sends_the_rest_of_the_old_history_then_the_new_one_without_skipping_or_repeating() {
-    let _only = TWO_TIMELINES.lock().await;
+    let _only = DDL.lock().await;
     let pool = ready().await;
     let mut c = pool.acquire().await.unwrap();
     let who = uniq("tl");
@@ -353,7 +357,7 @@ async fn after_a_promotion_the_feed_sends_the_rest_of_the_old_history_then_the_n
 
 #[tokio::test(flavor = "multi_thread")]
 async fn events_of_an_older_timeline_are_readable_at_once_and_those_of_the_current_one_wait_for_older_transactions() {
-    let _only = TWO_TIMELINES.lock().await;
+    let _only = DDL.lock().await;
     let pool = ready().await;
     let mut c = pool.acquire().await.unwrap();
     let who = uniq("vis");
@@ -371,6 +375,7 @@ async fn events_of_an_older_timeline_are_readable_at_once_and_those_of_the_curre
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_feed_state_says_which_history_the_database_is_on_and_new_events_carry_its_timeline() {
+    let _g = DDL.lock().await;
     let pool = ready().await;
     let mut c = pool.acquire().await.unwrap();
     let d = uniq("fs");
@@ -395,7 +400,7 @@ async fn the_feed_state_says_which_history_the_database_is_on_and_new_events_car
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stored_cursor_past_everything_is_reported_once_and_moved_to_the_last_event_the_database_has() {
-    let _only = TWO_TIMELINES.lock().await; // the last event the database has must not be one of the other test's
+    let _only = DDL.lock().await; // the last event the database has must not be one of the other test's
     let pool = ready().await;
     let mut c = pool.acquire().await.unwrap();
     let (d, who) = (uniq("rw"), uniq("consumer"));

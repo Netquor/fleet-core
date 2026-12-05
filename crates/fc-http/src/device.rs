@@ -43,18 +43,38 @@ pub(crate) async fn checkin(State(s): State<Arc<Shared>>, headers: HeaderMap, Ra
 /// time, so devices refused together do not come back together.
 const RETRY_AFTER_MIN: u64 = 15;
 const RETRY_AFTER_SPREAD: u64 = 31;
+/// The same for a request refused while this instance has woken devices that have not answered yet: 2 to 8 seconds.
+/// A device that was woken for a command and is told to wait half a minute turns a moment of overload into a half-minute
+/// delay of that command (nothing wakes it again for an hour). The wake-up pacing keeps the load the wake-ups cause
+/// within what is being served, so the devices that come back early are few, and the spread keeps them from arriving
+/// together.
+const RETRY_AFTER_WAKING_MIN: u64 = 2;
+const RETRY_AFTER_WAKING_SPREAD: u64 = 7;
 
-pub(crate) fn retry_after() -> HeaderValue {
+fn random() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     // A fresh `RandomState` is seeded randomly: all the randomness this needs.
-    let r = std::collections::hash_map::RandomState::new().build_hasher().finish();
-    HeaderValue::from(RETRY_AFTER_MIN + r % RETRY_AFTER_SPREAD)
+    std::collections::hash_map::RandomState::new().build_hasher().finish()
+}
+
+pub(crate) fn retry_after() -> HeaderValue {
+    HeaderValue::from(RETRY_AFTER_MIN + random() % RETRY_AFTER_SPREAD)
+}
+
+/// `Retry-After` for a device request refused now: short while this instance is waiting for devices it woke, the
+/// usual 15 to 45 seconds otherwise.
+pub(crate) fn retry_after_for(waking: bool) -> HeaderValue {
+    if waking {
+        HeaderValue::from(RETRY_AFTER_WAKING_MIN + random() % RETRY_AFTER_WAKING_SPREAD)
+    } else {
+        retry_after()
+    }
 }
 
 /// 503 with a jittered `Retry-After`: the answer to a device that cannot be served now.
-pub(crate) fn unavailable() -> Response {
+pub(crate) fn unavailable(waking: bool) -> Response {
     let mut r = StatusCode::SERVICE_UNAVAILABLE.into_response();
-    r.headers_mut().insert(RETRY_AFTER, retry_after());
+    r.headers_mut().insert(RETRY_AFTER, retry_after_for(waking));
     r
 }
 
@@ -76,7 +96,7 @@ pub(crate) async fn tracked<F: Future<Output = Response>>(s: &Shared, endpoint: 
     let _in_flight = InFlight(m);
     if before >= s.app.device_in_flight_limit() as i64 {
         m.device_refused(endpoint, Refusal::InFlight);
-        return unavailable();
+        return unavailable(s.app.waking());
     }
     let started = Instant::now();
     // A request that hangs on a connection that went half open (a server that vanished without closing it) must not hold
@@ -87,7 +107,7 @@ pub(crate) async fn tracked<F: Future<Output = Response>>(s: &Shared, endpoint: 
         Err(_) => {
             tracing::warn!(endpoint = ?endpoint, "a device request ran past device.request_timeout_ms (the database did not answer); answered 503");
             s.app.note_database_stall();
-            unavailable()
+            unavailable(s.app.waking())
         }
     };
     m.device_request(endpoint, Outcome::of_status(response.status().as_u16()), started.elapsed());
@@ -151,7 +171,7 @@ async fn check_in(s: &Shared, body: &Bytes, cert: DeviceCert<'_>) -> Response {
             tracing::info!(message_type, who = who(&identity), status = unsupported.as_u16(), "check-in message not supported");
             unsupported.into_response()
         }
-        Err(e) => refuse(&e, message_type, &identity),
+        Err(e) => refuse(s, &e, message_type, &identity),
     };
     s.app.metrics().checkin_message(message_type, Outcome::of_status(response.status().as_u16()), started.elapsed());
     response
@@ -176,7 +196,7 @@ async fn command_report(s: &Shared, body: &Bytes, cert: DeviceCert<'_>) -> Respo
     match result {
         Ok(Some(cmd)) => plist(cmd.payload),
         Ok(None) => StatusCode::OK.into_response(),
-        Err(e) => refuse(&e, "CommandReport", &identity),
+        Err(e) => refuse(s, &e, "CommandReport", &identity),
     }
 }
 
@@ -245,7 +265,7 @@ pub(crate) fn status_of(e: &AppError) -> StatusCode {
     }
 }
 
-fn refuse(e: &AppError, message_type: &str, identity: &Identity) -> Response {
+fn refuse(s: &Shared, e: &AppError, message_type: &str, identity: &Identity) -> Response {
     let status = status_of(e);
     if status.is_server_error() {
         tracing::warn!(message_type, who = who(identity), status = status.as_u16(), error = %e, "device request failed");
@@ -254,7 +274,31 @@ fn refuse(e: &AppError, message_type: &str, identity: &Identity) -> Response {
     }
     let mut r = status.into_response();
     if status == StatusCode::SERVICE_UNAVAILABLE {
-        r.headers_mut().insert(RETRY_AFTER, retry_after());
+        r.headers_mut().insert(RETRY_AFTER, retry_after_for(s.app.waking()));
     }
     r
+}
+
+#[cfg(test)]
+mod retry_after_tests {
+    use super::*;
+
+    fn secs(v: HeaderValue) -> u64 {
+        v.to_str().unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn a_refused_device_waits_two_to_eight_seconds_while_wake_ups_are_out_and_fifteen_to_forty_five_otherwise() {
+        let (mut waking, mut idle) = ((u64::MAX, 0), (u64::MAX, 0));
+        for _ in 0..2000 {
+            let w = secs(retry_after_for(true));
+            let i = secs(retry_after_for(false));
+            waking = (waking.0.min(w), waking.1.max(w));
+            idle = (idle.0.min(i), idle.1.max(i));
+        }
+        assert!(waking.0 >= 2 && waking.1 <= 8, "{waking:?}");
+        assert!(waking.1 - waking.0 >= 4, "the answers must be spread: {waking:?}");
+        assert!(idle.0 >= 15 && idle.1 <= 45, "{idle:?}");
+        assert!(idle.1 - idle.0 >= 20, "the answers must be spread: {idle:?}");
+    }
 }

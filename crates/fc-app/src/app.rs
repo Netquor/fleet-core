@@ -67,6 +67,8 @@ pub(crate) struct Inner {
     /// How many times this instance wrote a refused request to the database (a metric, and what tests count).
     pub exception_writes: AtomicU64,
     pub push_wake: Notify,
+    /// How many wake-ups may be on their way, and the live instances that share an operator ceiling (see `pacing.rs`).
+    pub pacing: crate::pacing::Pacing,
     /// Shards (bit i is shard i) that have events written since the readers were last told, and what wakes the task
     /// that tells them.
     pub dirty_shards: AtomicU64,
@@ -204,6 +206,7 @@ impl App {
                 exception_throttle,
                 exception_writes: AtomicU64::new(0),
                 push_wake: Notify::new(),
+                pacing: crate::pacing::Pacing::new(),
                 dirty_shards: AtomicU64::new(0),
                 events_written: Notify::new(),
                 events: Arc::new(EventSignals::new()),
@@ -398,6 +401,8 @@ impl App {
 
     /// Remembers that the enrollment was heard from; [`App::flush_last_seen`] writes it.
     pub(crate) fn touch(&self, id: &EnrollmentId) {
+        // A device that was woken has come back: its place in the wake-up window is free again.
+        self.inner.pacing.seen(id.as_str(), self.inner.pacing.now());
         let mut s = self.inner.seen.lock().unwrap_or_else(|p| p.into_inner());
         if !s.contains(id) {
             s.insert(id.clone());

@@ -24,6 +24,7 @@ mod identity;
 mod listener;
 mod manage;
 pub mod metrics;
+pub mod pacing;
 pub mod ports;
 mod push_certs;
 mod report;

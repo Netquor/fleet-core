@@ -488,6 +488,21 @@ pub static DEFINITIONS: &[SettingDef] = &[
         "How long a claimed wake-up stays invisible to other instances. It only covers a worker that crashes mid-round; \
          failed pushes are rescheduled with backoff.",
     ),
+    SettingDef::int(
+        "push.max_per_second",
+        0,
+        0,
+        1_000_000,
+        "The most wake-ups per second the whole cluster sends. Each instance takes its share (this divided by the instances that \
+         are running). 0 means no fixed ceiling: each instance paces itself from how well it is serving devices.",
+    ),
+    SettingDef::boolean(
+        "push.adaptive",
+        true,
+        "Whether each instance paces wake-ups by how well it is serving devices (a window that grows while the database keeps up \
+         and is cut when devices are refused or wait for a connection). When false wake-ups go out as fast as they are due, \
+         still within push.max_per_second.",
+    ),
     SettingDef::int("push.max_attempts", 5, 1, 100, "Times a wake-up is tried before it is given up."),
     SettingDef::int("push.poll_interval_ms", 1000, 10, 60_000, "How long the push worker sleeps, in milliseconds, when no wake-up is due."),
     SettingDef::seconds(
@@ -578,6 +593,10 @@ pub struct Settings {
     pub push_batch: i64,
     /// `push.lease_seconds`
     pub push_lease: Duration,
+    /// `push.max_per_second`; zero means no fixed ceiling.
+    pub push_max_per_second: i64,
+    /// `push.adaptive`
+    pub push_adaptive: bool,
     /// `push.max_attempts`
     pub push_max_attempts: i32,
     /// `push.poll_interval_ms`
@@ -647,6 +666,8 @@ impl Settings {
             last_seen_interval: dur("device.last_seen_interval_seconds", cfg.last_seen_interval, 1),
             push_batch: int("push.batch"),
             push_lease: dur("push.lease_seconds", cfg.push_lease, 1),
+            push_max_per_second: int("push.max_per_second").max(0),
+            push_adaptive: values["push.adaptive"].as_bool().unwrap_or(true),
             push_max_attempts: int("push.max_attempts") as i32,
             push_poll_interval: match good.get("push.poll_interval_ms").and_then(|v| v.as_i64()) {
                 Some(ms) => Duration::from_millis(ms.max(0) as u64),

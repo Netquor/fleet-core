@@ -413,10 +413,18 @@ async fn a_stored_cursor_past_everything_is_reported_once_and_moved_to_the_last_
     let (t_new, s_new) = ev::append(&mut c, &event(EventKind::Idle, &d, 2)).await.unwrap();
     // Everything after the resume position, of this device: the new event, and (when nothing was readable yet, so the resume
     // position is the start) the first one too, which was still hidden behind an older running transaction then.
-    let got = read_mine(&pool, &d, Some(resume), 1).await;
-    let now = ev::feed_state(&mut c).await.unwrap();
-    let seen: Vec<_> = got.iter().map(|e| e.cursor()).collect();
+    // Wait until the new event is readable: another test's open transaction can hide it (and the first event) for a while,
+    // and one of the two may become visible before the other.
     let new = k(state.timeline, t_new, s_new);
+    let mut seen: Vec<ev::Cursor> = Vec::new();
+    for _ in 0..100 {
+        seen = read_mine(&pool, &d, Some(resume), 1).await.iter().map(|e| e.cursor()).collect();
+        if seen.last() == Some(&new) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let now = ev::feed_state(&mut c).await.unwrap();
     assert_eq!(seen.last(), Some(&new), "resume {resume:?}, seen {seen:?}, state before {state:?} and now {now:?}");
     assert!(seen.iter().all(|x| *x > resume), "nothing at or before the resume position is sent again: {seen:?} after {resume:?}");
     assert!(seen.len() == 1 || (resume == ev::Cursor::START && seen == [k(state.timeline, t0, s0), new]), "{seen:?} after {resume:?}");

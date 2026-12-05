@@ -387,6 +387,13 @@ pub struct Metrics {
     push_oldest_due_age: Seconds,
     push_wakeups: Family<OutcomeLabels, Counter>,
     push_apns_seconds: Histogram,
+    push_window: Gauge<f64, AtomicU64>,
+    push_outstanding: Gauge,
+    push_rate_ceiling: Gauge<f64, AtomicU64>,
+    push_instances: Gauge,
+    push_rate_decreases: Family<KindLabels, Counter>,
+    /// What the device path saw, for the push worker's pacing (see `pacing.rs`).
+    pub(crate) health: crate::pacing::Health,
 
     events_appended: Family<KindLabels, Counter>,
     event_streams_open: Gauge,
@@ -528,6 +535,12 @@ impl Metrics {
             push_oldest_due_age: reg!("push_oldest_due_age_seconds", "How long the oldest due wake-up has been due. Read from the database.", Seconds::default()),
             push_wakeups: reg!("push_wakeups", "Wake-ups by outcome (sent, invalid, retrying, dropped).", Family::default()),
             push_apns_seconds: reg!("push_apns_duration_seconds", "Time APNs took to take a batch of wake-ups.", Histogram::new(LATENCY)),
+            push_window: reg!("push_window", "The most wake-ups this instance lets be outstanding (sent, device not yet seen): what it adapts to the database's health.", Gauge::default()),
+            push_outstanding: reg!("push_outstanding", "Wake-ups this instance has sent whose device has not been seen yet, within the window.", Gauge::default()),
+            push_rate_ceiling: reg!("push_rate_ceiling_per_second", "This instance's share of push.max_per_second (the setting divided by the live instances); 0 when there is no ceiling.", Gauge::default()),
+            push_instances: reg!("push_instances", "Instances this one counts as running, to divide push.max_per_second.", Gauge::default()),
+            push_rate_decreases: reg!("push_rate_decreases", "Times the wake-up window was cut, by reason (refusal, slow_acquire, saturated).", Family::default()),
+            health: crate::pacing::Health::new(),
             events_appended: reg!("events_appended", "Events written to the outbox by this instance, by kind (counted when written, before the transaction commits).", Family::default()),
             event_streams_open: reg!("event_streams_open", "Event streams open on this instance.", Gauge::default()),
             event_shard_lag_seconds: reg!("event_shard_lag_seconds", "Age of the oldest event an open stream has not been sent, by shard and consumer.", Family::default()),
@@ -616,6 +629,9 @@ impl Metrics {
 
     /// One device request finished.
     pub fn device_request(&self, endpoint: DeviceEndpoint, outcome: Outcome, took: Duration) {
+        if outcome == Outcome::Ok {
+            self.health.served();
+        }
         let l = DeviceLabels { endpoint: endpoint.as_str(), outcome: outcome.as_str() };
         self.device_requests.get_or_create(&l).inc();
         self.device_latency.get_or_create(&l).observe(took.as_secs_f64());
@@ -629,6 +645,7 @@ impl Metrics {
 
     /// A device request was turned away before it was read.
     pub fn device_refused(&self, endpoint: DeviceEndpoint, reason: Refusal) {
+        self.health.refused();
         self.device_refusals.get_or_create(&RefusalLabels { endpoint: endpoint.as_str(), reason: reason.as_str() }).inc();
         self.device_requests.get_or_create(&DeviceLabels { endpoint: endpoint.as_str(), outcome: Outcome::Unavailable.as_str() }).inc();
     }
@@ -658,10 +675,16 @@ impl Metrics {
     // --- the database ---------------------------------------------------------------------------------------------
 
     pub(crate) fn acquired(&self, class: DbClass, waited: Duration) {
+        if class == DbClass::Device {
+            self.health.acquired(waited);
+        }
         self.acquire_wait.get_or_create(&ClassLabels { class: class.as_str() }).observe(waited.as_secs_f64());
     }
 
     pub(crate) fn acquire_timed_out(&self, class: DbClass) {
+        if class == DbClass::Device {
+            self.health.refused();
+        }
         self.acquire_timeouts.get_or_create(&ClassLabels { class: class.as_str() }).inc();
     }
 
@@ -679,6 +702,21 @@ impl Metrics {
 
     pub(crate) fn command_answered(&self, request_type: &str, status: &'static str) {
         self.commands_answered.get_or_create(&AnsweredLabels { request_type: self.request_types.label(request_type), status }).inc();
+    }
+
+    pub(crate) fn push_window_cut(&self, reason: crate::pacing::Reason) {
+        self.push_rate_decreases.get_or_create(&KindLabels { kind: reason.as_str() }).inc();
+    }
+
+    pub(crate) fn in_flight_now(&self) -> i64 {
+        self.device_in_flight.get()
+    }
+
+    pub(crate) fn publish_pacing(&self, window: f64, outstanding: usize, ceiling: f64, instances: u32) {
+        self.push_window.set(window);
+        self.push_outstanding.set(outstanding as i64);
+        self.push_rate_ceiling.set(ceiling);
+        self.push_instances.set(i64::from(instances));
     }
 
     pub(crate) fn wakeups(&self, outcome: &'static str, n: usize) {
@@ -1023,6 +1061,12 @@ impl App {
         m.pool_in_use.set((size - idle).max(0));
         m.pool_max.set(i64::from(self.inner.pool.options().get_max_connections()));
         m.device_in_flight_limit.set(self.device_in_flight_limit() as i64);
+        {
+            let p = self.inner.pacing.lock();
+            let s = self.settings();
+            let ceiling = if s.push_max_per_second > 0 { s.push_max_per_second as f64 / f64::from(self.inner.pacing.instances()) } else { 0.0 };
+            m.publish_pacing(p.window(), p.outstanding(), ceiling, self.inner.pacing.instances());
+        }
         m.listener_connected.set(i64::from(self.inner.co.connected()));
         m.auth_cache_entries.set(self.inner.co.entries() as i64);
         m.event_streams_open.set(m.streams.lock().unwrap_or_else(|p| p.into_inner()).len() as i64);

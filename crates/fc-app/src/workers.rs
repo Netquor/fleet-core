@@ -3,7 +3,8 @@ use crate::rules::{push_backoff, push_decision, PushDecision};
 use crate::settings::Settings;
 use crate::{listener, App, Result};
 use fc_domain::EnrollmentId;
-use fc_store::{events, idempotency, leases, push};
+use crate::pacing::{Signals, BEAT_LIVE};
+use fc_store::{events, idempotency, instances, leases, push};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -85,7 +86,8 @@ fn jitter(base: Duration) -> Duration {
 }
 
 impl App {
-    /// Claims due wake-ups, pushes them and settles each. Safe to run on many instances at once: a claimed
+    /// Claims due wake-ups, pushes them and settles each, as fast as they are due, up to `push.batch`: no pacing
+    /// (see [`App::push_paced_round_at`], which the push worker uses). Safe to run on many instances at once: a claimed
     /// wake-up is invisible to the others until its lease ends. Reads `push.batch`, `push.lease_seconds` and
     /// `push.max_attempts` from the settings snapshot.
     ///
@@ -99,16 +101,101 @@ impl App {
             // Nothing is claimed, so every wake-up stays queued until push is turned on again.
             return Ok(PushRound::default());
         }
+        Ok(self.push_claimed(&s, s.push_batch, 0).await?.0)
+    }
+
+    /// One paced round of the push worker at `now` (time on the pacing clock: [`App::pacing_now`] in production, a
+    /// simulated clock in a test). It reads what the device path has seen, adapts the window (see `pacing.rs`), works out
+    /// how many wake-ups may go out now (the window's room, at most `push.batch`, and this instance's share of
+    /// `push.max_per_second`), claims **only that many**, sends them and records them as outstanding. Wake-ups that are
+    /// not claimed stay in `push_queue` for any instance. Returns the round and whether to come back after a tick
+    /// (something was held back, or more is waiting) and not after the poll interval.
+    pub async fn push_paced_round_at(&self, now: Duration) -> Result<(PushRound, bool)> {
+        let s = self.settings();
+        if !s.push_enabled() {
+            return Ok((PushRound::default(), false));
+        }
+        let m = &self.inner.metrics;
+        let pacing = &self.inner.pacing;
+        let ceiling = (s.push_max_per_second > 0).then(|| s.push_max_per_second as f64 / f64::from(pacing.instances()));
+        let cap = s.push_batch.max(1) as usize;
+        let allowed = {
+            m.health.set_slow_after(s.device_db_wait);
+            let (refused, served, acquires, slow) = m.health.take();
+            let pool = &self.inner.pool;
+            let pool_max = pool.options().get_max_connections();
+            let signals = Signals { refused, served, acquires, slow, saturated: pool.num_idle() == 0 && pool.size() >= pool_max, in_flight: m.in_flight_now(), pool_max };
+            let mut p = pacing.lock();
+            let n = if s.push_adaptive {
+                if let Some(reason) = p.tick(now, &signals) {
+                    m.push_window_cut(reason);
+                    tracing::info!(reason = reason.as_str(), window = p.window() as u64, "wake-up window cut");
+                }
+                p.allowance(now, ceiling, cap)
+            } else {
+                p.allowance_unwindowed(now, ceiling, cap)
+            };
+            pacing.publish(&p);
+            n
+        };
+        if allowed == 0 {
+            return Ok((PushRound::default(), true));
+        }
+        let young = allowed / 4;
+        let (round, sent) = self.push_claimed(&s, (allowed - young) as i64, young as i64).await?;
+        {
+            let mut p = pacing.lock();
+            if s.push_adaptive {
+                p.sent(now, sent.iter().map(EnrollmentId::as_str));
+            } else {
+                p.spend(sent.len());
+            }
+            pacing.publish(&p);
+        }
+        Ok((round, round.claimed >= allowed))
+    }
+
+    /// The clock the push worker's pacing runs on.
+    pub fn pacing_now(&self) -> Duration {
+        self.inner.pacing.now()
+    }
+
+    /// Tells the pacing that the device `id` was seen at `now` on the pacing clock: its wake-up has been answered. The
+    /// request path does this itself, on the real clock; a test with a simulated clock calls it.
+    pub fn pacing_seen_at(&self, id: &str, now: Duration) {
+        self.inner.pacing.seen(id, now);
+    }
+
+    /// Whether this instance has sent wake-ups that no device has answered yet: devices that come back now are
+    /// probably the ones it woke.
+    pub fn waking(&self) -> bool {
+        self.inner.pacing.waking()
+    }
+
+    /// Says this instance is running and learns how many are (rows in `instances` no older than 15 s), which divides
+    /// `push.max_per_second`. The push worker does it every five seconds.
+    pub async fn push_heartbeat(&self) -> Result<u32> {
+        let mut c = self.acquire().await?;
+        let live = instances::heartbeat(&mut c, &self.inner.cfg.holder_id, BEAT_LIVE).await?;
+        let live = live.clamp(1, 100_000) as u32;
+        self.inner.pacing.set_instances(live);
+        Ok(live)
+    }
+
+    /// Claims `oldest` due wake-ups oldest first and `youngest` more newest first, pushes and settles them. Returns the
+    /// round and the wake-ups that were sent.
+    async fn push_claimed(&self, s: &Settings, oldest: i64, youngest: i64) -> Result<(PushRound, Vec<EnrollmentId>)> {
         let (claimed, info) = {
             let mut c = self.acquire().await?;
-            let claimed = push::claim_pushes(&mut c, s.push_batch, s.push_lease).await?;
+            let claimed = if youngest > 0 { push::claim_pushes_fair(&mut c, oldest, youngest, s.push_lease).await? } else { push::claim_pushes(&mut c, oldest, s.push_lease).await? };
             if claimed.is_empty() {
-                return Ok(PushRound::default());
+                return Ok((PushRound::default(), Vec::new()));
             }
             let ids: Vec<EnrollmentId> = claimed.iter().map(|c| c.id.clone()).collect();
             let info = push::push_info(&mut c, &ids).await?;
             (claimed, info)
         };
+        let mut sent_ids: Vec<EnrollmentId> = Vec::new();
         let mut round = PushRound { claimed: claimed.len(), ..Default::default() };
         let attempts: HashMap<&EnrollmentId, i32> = claimed.iter().map(|c| (&c.id, c.attempts)).collect();
         let have: HashSet<&EnrollmentId> = info.iter().map(|(i, _)| i).collect();
@@ -128,6 +215,7 @@ impl App {
             match push_decision(&outcome, (tried - 1).max(0) as u32, s.push_max_attempts as u32) {
                 PushDecision::Complete => {
                     round.sent += 1;
+                    sent_ids.push(id.clone());
                     done.push(id.clone());
                 }
                 PushDecision::CompleteInvalid => {
@@ -169,7 +257,7 @@ impl App {
         m.wakeups("invalid", round.invalid);
         m.wakeups("retrying", round.retrying);
         m.wakeups("dropped", round.dropped);
-        Ok(round)
+        Ok((round, sent_ids))
     }
 
     /// One housekeeping pass under the `housekeeping` lease: `None` when another instance holds it.
@@ -452,16 +540,44 @@ impl App {
     }
 }
 
+/// How long the push worker waits between rounds while wake-ups are held back or more are waiting.
+const PACE_TICK: Duration = Duration::from_millis(100);
+
 async fn push_loop(app: App, mut rx: watch::Receiver<bool>) {
     while !*rx.borrow() {
-        let busy = match app.push_round().await {
-            Ok(r) => r.claimed as i64 >= app.inner.settings.load().push_batch,
-            Err(e) => {
-                tracing::warn!(error = %e, "push round failed");
-                false
+        if app.inner.pacing.beat_due() {
+            if let Err(e) = app.push_heartbeat().await {
+                tracing::warn!(error = %e, "instance heartbeat failed; keeping the last count of instances");
+            }
+        }
+        let (batch, paced) = {
+            let s = app.inner.settings.load();
+            (s.push_batch, s.push_adaptive || s.push_max_per_second > 0)
+        };
+        let again = if paced {
+            match app.push_paced_round_at(app.pacing_now()).await {
+                Ok((_, again)) => again,
+                Err(e) => {
+                    tracing::warn!(error = %e, "push round failed");
+                    false
+                }
+            }
+        } else {
+            match app.push_round().await {
+                Ok(r) => r.claimed as i64 >= batch,
+                Err(e) => {
+                    tracing::warn!(error = %e, "push round failed");
+                    false
+                }
             }
         };
-        if busy {
+        if again {
+            if paced {
+                tokio::select! {
+                    _ = tokio::time::sleep(PACE_TICK) => {}
+                    r = rx.changed() => if r.is_err() { break },
+                }
+            }
             continue;
         }
         let poll = app.inner.settings.load().push_poll_interval;
@@ -475,6 +591,10 @@ async fn push_loop(app: App, mut rx: watch::Receiver<bool>) {
             // settlement (two commits) cover all of them instead of two commits each.
             tokio::time::sleep(PUSH_COALESCE).await;
         }
+    }
+    // The others take this instance's share of push.max_per_second at their next heartbeat, not after the live window.
+    if let Ok(mut c) = app.acquire().await {
+        let _ = instances::leave(&mut c, &app.inner.cfg.holder_id).await;
     }
 }
 

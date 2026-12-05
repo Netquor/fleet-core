@@ -98,6 +98,32 @@ pub async fn claim_pushes(conn: &mut PgConnection, limit: i64, lease: Duration) 
     rows.iter().map(|r| Ok(Claimed { id: EnrollmentId(r.try_get("enrollment_id")?), attempts: r.try_get("attempts")? })).collect()
 }
 
+/// Like [`claim_pushes`], for a paced sender: takes `oldest` due wake-ups, oldest first, and `youngest` more, newest
+/// first. The oldest share guarantees every wake-up is reached in order; the youngest share means a small command queued
+/// behind a huge one is woken within a round or two instead of after the whole backlog. A row cannot be taken twice.
+pub async fn claim_pushes_fair(conn: &mut PgConnection, oldest: i64, youngest: i64, lease: Duration) -> Result<Vec<Claimed>> {
+    let rows = sqlx::query(
+        "WITH old AS (
+             SELECT enrollment_id FROM push_queue WHERE not_before <= now()
+             ORDER BY not_before LIMIT $1 FOR UPDATE SKIP LOCKED
+         ), young AS (
+             SELECT enrollment_id FROM push_queue
+             WHERE not_before <= now() AND enrollment_id NOT IN (SELECT enrollment_id FROM old)
+             ORDER BY not_before DESC LIMIT $2 FOR UPDATE SKIP LOCKED
+         ), c AS (
+             SELECT enrollment_id FROM old UNION SELECT enrollment_id FROM young
+         )
+         UPDATE push_queue p SET not_before = now() + make_interval(secs => $3), attempts = p.attempts + 1
+         FROM c WHERE p.enrollment_id = c.enrollment_id RETURNING p.enrollment_id, p.attempts",
+    )
+    .bind(oldest)
+    .bind(youngest)
+    .bind(secs(lease))
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(|r| Ok(Claimed { id: EnrollmentId(r.try_get("enrollment_id")?), attempts: r.try_get("attempts")? })).collect()
+}
+
 /// Puts claimed wake-ups back to be tried again after the given delays (from now). Returns the rows changed.
 pub async fn reschedule_pushes(conn: &mut PgConnection, items: &[(EnrollmentId, Duration)]) -> Result<u64> {
     if items.is_empty() {

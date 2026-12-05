@@ -1,7 +1,7 @@
 {
-  "ttl": 30,
-  "loop_wait": 5,
-  "retry_timeout": 10,
+  "ttl": 60,
+  "loop_wait": 10,
+  "retry_timeout": 20,
   "maximum_lag_on_failover": 1048576,
   "synchronous_mode": true,
   "synchronous_mode_strict": false,

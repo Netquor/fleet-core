@@ -16,10 +16,15 @@ setup_member() {
   apt_install "$IP" etcd-server etcd-client
   put "$IP" /etc/default/etcd 644 root:root \
     < <(render "$TEMPLATES/etcd.default.tpl" NAME IP INITIAL_CLUSTER ETCD_PEER_PORT ETCD_CLIENT_PORT)
-  # The package starts a default single-node etcd; a member that is not running with our data directory is reset.
-  if [ "$CHANGED" = 1 ] || ! rs "$IP" "sudo test -d /var/lib/etcd/fleetcore"; then
-    log "$NAME: new etcd configuration, resetting the member's data"
-    rs "$IP" "sudo systemctl stop etcd; sudo rm -rf /var/lib/etcd/fleetcore /var/lib/etcd/default.etcd"
+  # The package starts a default single-node etcd. Only a member that has never run with our data directory is reset:
+  # a member that has one keeps it, and a changed configuration (a timeout, say) is applied by a restart. Wiping a
+  # member that already belongs to the cluster costs the cluster its quorum and Patroni its state.
+  if ! rs "$IP" "sudo test -d /var/lib/etcd/fleetcore"; then
+    log "$NAME: first run, removing the package's default data"
+    rs "$IP" "sudo systemctl stop etcd; sudo rm -rf /var/lib/etcd/default.etcd"
+  elif [ "$CHANGED" = 1 ]; then
+    log "$NAME: configuration changed, restarting the member (data kept)"
+    rs "$IP" "sudo systemctl restart etcd"
   fi
   rs "$IP" "sudo systemctl enable etcd >/dev/null 2>&1; sudo systemctl is-active --quiet etcd || sudo systemctl start --no-block etcd"
 }

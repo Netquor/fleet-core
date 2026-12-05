@@ -1,2 +1,2 @@
-/nanomdm-*
-/nano2nano-*
+target/
+.env

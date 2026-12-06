@@ -144,6 +144,7 @@ async fn rig() -> Rig {
         "DELETE FROM reconcile_dirty",
         "DELETE FROM assignments",
         "DELETE FROM blueprints",
+        "DELETE FROM blueprint_revisions",
         "DELETE FROM groups",
         "DELETE FROM device_state",
         "DELETE FROM device_status",
@@ -264,10 +265,13 @@ impl Rig {
 }
 
 fn draft(name: &str, items: Vec<Item>) -> BlueprintDraft {
-    BlueprintDraft { name: name.to_owned(), description: String::new(), enabled: true, priority: 0, items, status_items: vec![], keep_on_leave: false }
+    BlueprintDraft { name: name.to_owned(), description: String::new(), enabled: true, priority: 0, items, status_items: vec![], keep_on_leave: false, scope: None, rings: vec![] }
 }
 
 fn decl(id: &str, payload: Value) -> Item {
+    // A declaration needs its object (an empty one is refused at write time); a test that does not care what is in it
+    // gets a harmless key.
+    let payload = if payload.as_object().is_some_and(|m| m.is_empty()) { json!({"RequirePasscode": true}) } else { payload };
     Item { id: id.into(), name: String::new(), spec: ItemSpec::Declaration { declaration_type: PASS.into(), payload, no_activation: false, predicate: None } }
 }
 
@@ -1016,4 +1020,158 @@ async fn a_stored_schema_set_that_cannot_be_read_does_not_stop_desired_state() {
     assert_eq!(s.source, "builtin", "the snapshot built into the binary is used");
     assert!(fresh.create_blueprint(draft("still works", vec![decl("p", json!({}))]), "x").await.is_ok());
     sqlx::query("DELETE FROM schema_sets").execute(&r.pool).await.unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Scope, rings, revisions and the application listings
+// ---------------------------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_rule_and_its_rings_decide_who_a_blueprint_reaches_and_when() {
+    let r = rig().await;
+    let all = r.devices("ds-scope-", 3).await;
+    for (i, id) in all.iter().enumerate() {
+        sqlx::query("UPDATE enrollments SET serial_number = $2, device_name = $3 WHERE id = $1")
+            .bind(id)
+            .bind(format!("SC{i}"))
+            .bind(format!("Desk {i}"))
+            .execute(&r.pool)
+            .await
+            .unwrap();
+    }
+    let id = "bp-scope-1".to_string();
+    let scope = json!({"any": [{"field": "serial", "op": "in", "value": ["SC0", "SC1"]}, {"field": "group", "op": "in", "value": ["nobody"]}]});
+    let rings = vec![
+        fc_domain::blueprint::Ring { name: "pilot".into(), percent: 50, after_seconds: 0 },
+        fc_domain::blueprint::Ring { name: "rest".into(), percent: 100, after_seconds: 3600 },
+    ];
+    let draft = |scope: Value, rings: Vec<fc_domain::blueprint::Ring>| BlueprintDraft {
+        name: "scope".into(),
+        description: String::new(),
+        enabled: true,
+        priority: 0,
+        items: vec![decl("pass", json!({"RequirePasscode": true})), command_item("info", "DeviceInformation")],
+        status_items: vec![],
+        keep_on_leave: false,
+        scope: Some(scope),
+        rings,
+    };
+    let made = r.app.create_blueprint_with_id(Some(&id), draft(scope.clone(), rings.clone()), "test").await.unwrap();
+    assert_eq!((made.blueprint.id.as_str(), made.blueprint.revision), (id.as_str(), 1));
+    assert!(matches!(r.app.create_blueprint_with_id(Some(&id), draft(scope.clone(), vec![]), "test").await, Err(AppError::Conflict(_))), "the id is taken");
+    // A rule that cannot be understood, a rollout that cannot exist, and a route name are refused at write time.
+    for (bad_scope, bad_rings) in [
+        (Some(json!({"field": "no_such_field", "op": "eq", "value": "x"})), vec![]),
+        (Some(scope.clone()), vec![fc_domain::blueprint::Ring { name: String::new(), percent: 0, after_seconds: 0 }]),
+        (Some(scope.clone()), vec![fc_domain::blueprint::Ring { name: String::new(), percent: 50, after_seconds: 0 }, fc_domain::blueprint::Ring { name: String::new(), percent: 50, after_seconds: 60 }]),
+    ] {
+        assert!(matches!(r.app.create_blueprint_with_id(Some("bp-bad"), draft(bad_scope.unwrap(), bad_rings), "test").await, Err(AppError::Unprocessable(_))));
+    }
+    assert!(matches!(r.app.create_blueprint_with_id(Some("presets"), draft(scope.clone(), vec![]), "test").await, Err(AppError::Unprocessable(_))));
+    assert!(matches!(r.app.create_blueprint_with_id(Some("preview"), draft(scope.clone(), vec![]), "test").await, Err(AppError::Unprocessable(_))));
+
+    // Who the saved blueprint reaches, and when.
+    let p = r.app.preview_blueprint(&id).await.unwrap();
+    assert_eq!(p.devices_in_scope, 2);
+    assert_eq!(p.sample.len(), 2);
+    assert!(p.sample.iter().all(|d| ["SC0", "SC1"].contains(&d.serial.as_str())), "{:?}", p.sample);
+    assert_eq!(p.rollout.values().sum::<i64>(), 2);
+    assert!(p.rollout.keys().all(|k| k == "immediately" || k.starts_with("after ") || k == "not reached"), "{:?}", p.rollout);
+    // A draft is judged the same way and writes nothing.
+    let d = r.app.preview_draft(Some(&id), Some(scope.clone()), rings.clone()).await.unwrap();
+    assert_eq!((d.devices_in_scope, d.rollout.clone()), (p.devices_in_scope, p.rollout.clone()), "the id seeds the buckets");
+    assert!(matches!(r.app.preview_draft(None, Some(json!({"field": "platform", "op": "gte", "value": "1"})), vec![]).await, Err(AppError::Unprocessable(_))));
+    assert!(matches!(r.app.preview_draft(None, Some(scope.clone()), vec![fc_domain::blueprint::Ring { name: String::new(), percent: 101, after_seconds: 0 }]).await, Err(AppError::Unprocessable(_))));
+    assert!(r.app.get_blueprint("bp-never-saved").await.is_err());
+
+    // The reconciler applies the first ring now and holds the second back.
+    r.app.reconcile_blueprint(&id, false, "test").await.unwrap();
+    r.settle().await;
+    for id2 in &all[..2] {
+        let due = made.blueprint.ring_of(id2).is_some_and(|ring| ring.after_seconds == 0);
+        assert_eq!(r.state(id2).await.is_some(), due, "{id2} in ring {:?}", made.blueprint.ring_of(id2));
+    }
+    assert!(r.state(&all[2]).await.is_none(), "outside the scope");
+    assert!(r.app.reconcile_ring_round().await.unwrap() == 0, "no boundary is due yet");
+
+    // When the boundary passes, the sweep looks again and the second ring is reached too.
+    sqlx::query("UPDATE blueprints SET rollout_at = now() - interval '2 hours' WHERE id = $1").bind(&id).execute(&r.pool).await.unwrap();
+    sqlx::query("UPDATE blueprints SET ring_due_at = now() - interval '1 second' WHERE id = $1").bind(&id).execute(&r.pool).await.unwrap();
+    assert_eq!(r.app.reconcile_ring_round().await.unwrap(), 1);
+    r.settle().await;
+    assert!(r.state(&all[0]).await.is_some() && r.state(&all[1]).await.is_some(), "both rings are reached");
+    assert_eq!(r.app.reconcile_ring_round().await.unwrap(), 0, "the boundary is claimed once");
+
+    // The history: one past revision whole, newest first, and a rollback that is a new revision.
+    let before = r.app.list_blueprint_revisions(&id, 10).await.unwrap();
+    assert_eq!(before.iter().map(|r| r.revision).collect::<Vec<_>>(), vec![1]);
+    let mut renamed = draft(scope.clone(), rings.clone());
+    renamed.name = "scope renamed".into();
+    r.app.update_blueprint(&id, renamed, None, "you").await.unwrap();
+    let revs = r.app.list_blueprint_revisions(&id, 10).await.unwrap();
+    assert_eq!(revs.iter().map(|r| r.revision).collect::<Vec<_>>(), vec![2, 1]);
+    let one = r.app.blueprint_revision(&id, 1).await.unwrap();
+    assert_eq!((one.name.as_str(), one.revision, one.rings.clone()), ("scope", 1, rings.clone()));
+    assert!(matches!(r.app.blueprint_revision(&id, 0).await, Err(AppError::Invalid(_))));
+    assert!(matches!(r.app.blueprint_revision(&id, 99).await, Err(AppError::NotFound(_))));
+    let rolled = r.app.rollback_blueprint(&id, 1, "you").await.unwrap();
+    assert_eq!((rolled.blueprint.name.as_str(), rolled.blueprint.revision), ("scope", 3));
+    // The history outlives the blueprint.
+    r.app.delete_blueprint(&id, "test").await.unwrap();
+    assert_eq!(r.app.blueprint_revision(&id, 1).await.unwrap().name, "scope");
+    r.settle().await;
+    assert_eq!(r.state(&all[0]).await.unwrap().0, fc_domain::ddm::empty_token(), "deleting it takes it off the devices it reached");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_application_listings_page_filter_and_span_blueprints() {
+    let r = rig().await;
+    let all = r.devices("ds-apps-", 3).await;
+    let bp = r.blueprint("apps", vec![decl("pass", json!({"RequirePasscode": true})), command_item("info", "DeviceInformation")]).await;
+    r.app.assign_blueprint(&bp, &[], &all, "test").await.unwrap();
+    r.settle().await;
+
+    let (first, more) = r.app.list_blueprint_applications(&bp, None, None, None, 4).await.unwrap();
+    assert_eq!((first.len(), more), (4, true));
+    let after = (first[3].device.clone(), first[3].item.clone());
+    let (second, more) = r.app.list_blueprint_applications(&bp, None, None, Some((&after.0, &after.1)), 4).await.unwrap();
+    assert_eq!((second.len(), more), (2, false));
+    let all_rows: Vec<_> = first.iter().chain(&second).collect();
+    assert_eq!(all_rows.iter().map(|a| format!("{}{}", a.device, a.item)).collect::<Vec<_>>(), {
+        let mut v: Vec<String> = all_rows.iter().map(|a| format!("{}{}", a.device, a.item)).collect();
+        v.sort();
+        v
+    }, "ordered by device, then item");
+    assert!(all_rows.iter().all(|a| a.blueprint == bp));
+    assert!(all_rows.iter().all(|a| ["pending", "applied", "not_applicable", "failed"].contains(&a.state.as_str())));
+    let text = r.app.list_blueprint_applications(&bp, None, Some(&all[1].to_lowercase()), None, 10).await.unwrap().0;
+    assert_eq!(text.iter().map(|a| a.device.clone()).collect::<Vec<_>>(), vec![all[1].clone(), all[1].clone()]);
+    let by_item = r.app.list_blueprint_applications(&bp, None, Some("INFO"), None, 10).await.unwrap().0;
+    assert_eq!(by_item.iter().map(|a| a.item.clone()).collect::<Vec<_>>(), vec!["info", "info", "info"]);
+    assert!(r.app.list_blueprint_applications(&bp, None, Some("%"), None, 10).await.unwrap().0.is_empty(), "text is not a pattern");
+    assert!(matches!(r.app.list_blueprint_applications("nobody", None, None, None, 10).await, Err(AppError::NotFound(_))));
+    assert!(matches!(r.app.list_blueprint_applications(&bp, Some("nonsense"), None, None, 10).await, Err(AppError::Unprocessable(_))));
+    assert!(matches!(r.app.find_blueprint_applications("nonsense", None, None, None, 10).await, Err(AppError::Unprocessable(_))));
+    let across = r.app.find_blueprint_applications("pending", Some(&bp), None, None, 100).await.unwrap().0;
+    assert_eq!(across.len(), 6);
+    assert!(r.app.find_blueprint_applications("applied", Some("nobody"), None, None, 10).await.unwrap().0.is_empty());
+
+    // The presets are a catalog with a schema, by name.
+    let presets = r.app.blueprint_presets();
+    assert!(presets.len() >= 2);
+    let names: Vec<&str> = presets.iter().map(|p| p.name).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted);
+    for p in presets {
+        let schema = p.schema();
+        let props = schema["properties"].as_object().unwrap();
+        let required: Vec<&str> = schema["required"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        let mut req = required.clone();
+        keys.sort();
+        req.sort();
+        assert_eq!(keys, req);
+        assert!(props.values().all(|v| v["type"] == "string"));
+    }
 }

@@ -3,6 +3,7 @@
 use crate::error::conflict_if_unique;
 use crate::{Result, StoreError};
 use fc_domain::group::GroupKind;
+use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row};
 use time::OffsetDateTime;
@@ -14,6 +15,8 @@ pub struct GroupRow {
     pub description: String,
     pub kind: GroupKind,
     pub external_ref: String,
+    /// A product's rule for a group it computes. fleetcore stores it and does not evaluate it: membership is pushed.
+    pub rule: Option<Value>,
     /// Kept exact by triggers on `group_members`, whatever removes a member.
     pub member_count: i64,
     pub created_at: OffsetDateTime,
@@ -21,7 +24,7 @@ pub struct GroupRow {
     pub updated_at: OffsetDateTime,
 }
 
-const COLUMNS: &str = "id, name, description, kind, external_ref, member_count, created_at, created_by, updated_at";
+const COLUMNS: &str = "id, name, description, kind, external_ref, rule, member_count, created_at, created_by, updated_at";
 
 fn from_row(r: &PgRow) -> Result<GroupRow> {
     let kind: String = r.try_get("kind")?;
@@ -31,6 +34,7 @@ fn from_row(r: &PgRow) -> Result<GroupRow> {
         description: r.try_get("description")?,
         kind: GroupKind::parse(&kind).ok_or_else(|| StoreError::Corrupt(format!("group kind {kind:?}")))?,
         external_ref: r.try_get("external_ref")?,
+        rule: r.try_get("rule")?,
         member_count: r.try_get("member_count")?,
         created_at: r.try_get("created_at")?,
         created_by: r.try_get("created_by")?,
@@ -38,15 +42,17 @@ fn from_row(r: &PgRow) -> Result<GroupRow> {
     })
 }
 
-pub async fn create(conn: &mut PgConnection, id: &str, name: &str, description: &str, kind: GroupKind, external_ref: &str, actor: &str) -> Result<GroupRow> {
+#[allow(clippy::too_many_arguments)]
+pub async fn create(conn: &mut PgConnection, id: &str, name: &str, description: &str, kind: GroupKind, external_ref: &str, rule: Option<&Value>, actor: &str) -> Result<GroupRow> {
     let row = sqlx::query(&format!(
-        "INSERT INTO groups (id, name, description, kind, external_ref, created_by) VALUES ($1, $2, $3, $4, $5, $6) RETURNING {COLUMNS}"
+        "INSERT INTO groups (id, name, description, kind, external_ref, rule, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {COLUMNS}"
     ))
     .bind(id)
     .bind(name)
     .bind(description)
     .bind(kind.as_str())
     .bind(external_ref)
+    .bind(rule)
     .bind(actor)
     .fetch_one(conn)
     .await
@@ -78,14 +84,15 @@ pub async fn list(conn: &mut PgConnection, limit: i64, after: Option<&str>, name
     rows.iter().map(from_row).collect()
 }
 
-pub async fn update(conn: &mut PgConnection, id: &str, name: &str, description: &str, external_ref: &str) -> Result<Option<GroupRow>> {
+pub async fn update(conn: &mut PgConnection, id: &str, name: &str, description: &str, external_ref: &str, rule: Option<&Value>) -> Result<Option<GroupRow>> {
     let row = sqlx::query(&format!(
-        "UPDATE groups SET name = $2, description = $3, external_ref = $4, updated_at = now() WHERE id = $1 RETURNING {COLUMNS}"
+        "UPDATE groups SET name = $2, description = $3, external_ref = $4, rule = $5, updated_at = now() WHERE id = $1 RETURNING {COLUMNS}"
     ))
     .bind(id)
     .bind(name)
     .bind(description)
     .bind(external_ref)
+    .bind(rule)
     .fetch_optional(conn)
     .await
     .map_err(|e| conflict_if_unique(e, || format!("a group named {name:?} already exists")))?;

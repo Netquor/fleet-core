@@ -5,10 +5,11 @@
 
 use crate::{App, AppError, Result};
 use fc_domain::group::{check_change, check_name, GroupKind};
+use fc_domain::rule::Rule;
 use fc_domain::{EnrollmentId, Event, EventKind};
 use fc_store::groups::{self, GroupRow};
 use fc_store::{desired as store, blueprints};
-use serde_json::json;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 pub use fc_store::groups::GroupRow as Group;
@@ -28,6 +29,23 @@ pub struct MembershipOutcome {
     pub reconciling: usize,
 }
 
+/// A group id a caller chooses: 1 to 256 characters, no control characters. It is text, so a product's own id fits.
+fn check_group_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+        return Err(AppError::Invalid("a group id is 1 to 256 characters with no control characters".into()));
+    }
+    Ok(())
+}
+
+/// A group's rule is kept for the product that computes its membership; it is checked here so a rule that cannot be
+/// understood is refused rather than stored and ignored. fleetcore does not evaluate it: membership is pushed.
+fn check_group_rule(rule: &Option<Value>) -> Result<()> {
+    if let Some(r) = rule {
+        Rule::parse(r).map_err(|e| AppError::Unprocessable(e.join("; ")))?;
+    }
+    Ok(())
+}
+
 fn groups_event(kind_of: &str, group: &GroupRow, actor: &str, extra: serde_json::Value) -> Event {
     let mut payload = json!({ "what": kind_of, "group": group.id, "name": group.name, "by": actor });
     if let (Some(p), Some(e)) = (payload.as_object_mut(), extra.as_object()) {
@@ -38,12 +56,25 @@ fn groups_event(kind_of: &str, group: &GroupRow, actor: &str, extra: serde_json:
 
 impl App {
     pub async fn create_group(&self, name: &str, description: &str, kind: GroupKind, external_ref: &str, actor: &str) -> Result<GroupRow> {
+        self.create_group_with_id(None, name, description, kind, external_ref, None, actor).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_group_with_id(&self, id: Option<&str>, name: &str, description: &str, kind: GroupKind, external_ref: &str, rule: Option<Value>, actor: &str) -> Result<GroupRow> {
         let name = check_name(name).map_err(AppError::Invalid)?;
+        let id = match id {
+            Some(i) => {
+                check_group_id(i)?;
+                i.to_owned()
+            }
+            None => Uuid::now_v7().to_string(),
+        };
         if kind == GroupKind::Static && !external_ref.is_empty() {
             return Err(AppError::Invalid("external_ref names a computed group in the product that keeps it: a static group has none".into()));
         }
+        check_group_rule(&rule)?;
         let mut tx = self.begin().await?;
-        let g = groups::create(&mut tx, &Uuid::now_v7().to_string(), &name, description, kind, external_ref, actor).await?;
+        let g = groups::create(&mut tx, &id, &name, description, kind, external_ref, rule.as_ref(), actor).await?;
         self.append_event(&mut tx, &groups_event("created", &g, actor, json!({}))).await?;
         tx.commit().await?;
         Ok(g)
@@ -61,13 +92,19 @@ impl App {
     }
 
     pub async fn update_group(&self, id: &str, name: &str, description: &str, external_ref: &str, actor: &str) -> Result<GroupRow> {
+        self.update_group_with_rule(id, name, description, external_ref, None, actor).await
+    }
+
+    pub async fn update_group_with_rule(&self, id: &str, name: &str, description: &str, external_ref: &str, rule: Option<Value>, actor: &str) -> Result<GroupRow> {
         let name = check_name(name).map_err(AppError::Invalid)?;
+        check_group_id(id)?;
+        check_group_rule(&rule)?;
         let mut tx = self.begin().await?;
         let current = groups::get_for_update(&mut tx, id).await?.ok_or_else(|| AppError::NotFound(format!("group {id}")))?;
         if current.kind == GroupKind::Static && !external_ref.is_empty() {
             return Err(AppError::Invalid("external_ref names a computed group in the product that keeps it: a static group has none".into()));
         }
-        let g = groups::update(&mut tx, id, &name, description, external_ref).await?.ok_or_else(|| AppError::NotFound(format!("group {id}")))?;
+        let g = groups::update(&mut tx, id, &name, description, external_ref, rule.as_ref()).await?.ok_or_else(|| AppError::NotFound(format!("group {id}")))?;
         self.append_event(&mut tx, &groups_event("updated", &g, actor, json!({}))).await?;
         tx.commit().await?;
         Ok(g)

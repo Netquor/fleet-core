@@ -70,8 +70,9 @@ pub async fn mark_dirty(conn: &mut PgConnection, ids: &[String]) -> Result<u64> 
     .rows_affected())
 }
 
-/// [`mark_dirty`] for the enrollments that something manages (a state, a membership or a direct assignment): a device
-/// that is in no group and has no blueprint has nothing to reconcile, and a new enrollment is exactly that.
+/// [`mark_dirty`] for the enrollments that something manages (a state, a membership, a direct assignment, or a blueprint
+/// whose scope rule can reach any device): a device that is in no group and has no blueprint has nothing to reconcile, and
+/// a new enrollment is exactly that.
 pub async fn mark_dirty_if_managed(conn: &mut PgConnection, ids: &[String]) -> Result<u64> {
     if ids.is_empty() {
         return Ok(0);
@@ -82,6 +83,26 @@ pub async fn mark_dirty_if_managed(conn: &mut PgConnection, ids: &[String]) -> R
          WHERE EXISTS (SELECT 1 FROM device_state s WHERE s.enrollment_id = id)
             OR EXISTS (SELECT 1 FROM group_members m WHERE m.enrollment_id = id)
             OR EXISTS (SELECT 1 FROM assignments a WHERE a.target_kind = 'enrollment' AND a.target_id = id)
+            OR EXISTS (SELECT 1 FROM blueprints b WHERE b.enabled AND b.scope IS NOT NULL)
+         GROUP BY id ORDER BY id
+         ON CONFLICT (enrollment_id) DO UPDATE SET epoch = EXCLUDED.epoch, queued_at = now(), claimed_until = NULL",
+    )
+    .bind(ids)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
+/// Marks enrollments to be looked at again when any blueprint has a scope rule, for a device whose facts are not known
+/// yet (it may still match the rule). One statement; it writes nothing when no blueprint has a scope.
+pub async fn mark_dirty_if_scoped(conn: &mut PgConnection, ids: &[String]) -> Result<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    Ok(sqlx::query(
+        "INSERT INTO reconcile_dirty (enrollment_id, epoch)
+         SELECT id, (SELECT nextval('desired_epoch')) FROM unnest($1::text[]) AS id
+         WHERE EXISTS (SELECT 1 FROM blueprints b WHERE b.enabled AND b.scope IS NOT NULL)
          GROUP BY id ORDER BY id
          ON CONFLICT (enrollment_id) DO UPDATE SET epoch = EXCLUDED.epoch, queued_at = now(), claimed_until = NULL",
     )
@@ -115,7 +136,8 @@ pub async fn mark_dirty_by_serials(conn: &mut PgConnection, serials: &[String]) 
          SELECT e.id, (SELECT nextval('desired_epoch')) FROM enrollments e
          WHERE e.serial_number = ANY($1) AND e.parent_id IS NULL
            AND (EXISTS (SELECT 1 FROM device_state s WHERE s.enrollment_id = e.id) OR EXISTS (SELECT 1 FROM group_members m WHERE m.enrollment_id = e.id)
-                OR EXISTS (SELECT 1 FROM assignments a WHERE a.target_kind = 'enrollment' AND a.target_id = e.id))
+                OR EXISTS (SELECT 1 FROM assignments a WHERE a.target_kind = 'enrollment' AND a.target_id = e.id)
+                OR EXISTS (SELECT 1 FROM blueprints b WHERE b.enabled AND b.scope IS NOT NULL))
          ORDER BY e.id
          ON CONFLICT (enrollment_id) DO UPDATE SET epoch = EXCLUDED.epoch, queued_at = now(), claimed_until = NULL",
     )
@@ -390,8 +412,14 @@ pub struct StoredState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceInput {
     pub facts: DeviceFacts,
+    /// The device's name, as Authenticate stored it (what a rule's `name` tests).
+    pub device_name: String,
+    /// The ids of the groups the device is in (what a rule's `group` tests).
+    pub groups: Vec<String>,
     /// `(blueprint id, revision)` of the enabled blueprints assigned to it, through a group or directly.
     pub blueprints: Vec<(String, i64)>,
+    /// `(blueprint id, revision)` of every enabled blueprint with a scope rule: the rules decide which of them reach it.
+    pub scoped: Vec<(String, i64)>,
     pub state: Option<StoredState>,
 }
 
@@ -399,6 +427,10 @@ pub struct DeviceInput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inputs {
     pub devices: Vec<DeviceInput>,
+    /// The database's clock when the inputs were read, in unix seconds. Ring boundaries are stored with the database's
+    /// clock (`rollout_at` is `now()`), so they are judged by it too: a process clock a fraction of a second ahead of the
+    /// database must not hold a ring back.
+    pub now: i64,
     /// The oldest transaction id still running when the inputs were read. Written with the result as a second line of
     /// defense (see [`write_states`]); it is **not** what orders two batches that touch one device. A long-running
     /// transaction (a `pg_dump`) holds this value still, so two batches that read minutes apart carry the same one. What
@@ -453,8 +485,10 @@ pub async fn lock_devices(conn: &mut PgConnection, ids: &[String]) -> Result<usi
 /// Reads the inputs of these device channels in one statement. Ids that are not device channels are left out.
 pub async fn inputs(conn: &mut PgConnection, ids: &[String]) -> Result<Inputs> {
     let rows = sqlx::query(
-        "SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint AS label, e.id, e.kind, e.platform, e.os_version, e.model, e.supervised, e.serial_number,
-                COALESCE(a.refs, '{}') AS refs, COALESCE(l.adams, '{}') AS licensed,
+        "SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint AS label, extract(epoch FROM now())::bigint AS now,
+                e.id, e.kind, e.platform, e.os_version, e.model, e.supervised, e.serial_number, e.device_name,
+                COALESCE(a.refs, '{}') AS refs, COALESCE(sc.refs, '{}') AS scoped, COALESCE(g.groups, '{}') AS groups,
+                COALESCE(l.adams, '{}') AS licensed,
                 s.token, s.manifest, s.items, s.applied, s.blueprints, s.epoch
          FROM enrollments e
          LEFT JOIN device_state s ON s.enrollment_id = e.id
@@ -462,6 +496,9 @@ pub async fn inputs(conn: &mut PgConnection, ids: &[String]) -> Result<Inputs> {
              SELECT array_agg(DISTINCT v.adam_id) AS adams FROM vpp_assignments v
              WHERE v.serial_number = upper(e.serial_number) AND v.state = 'assigned' AND v.desired = 'assigned'
          ) l ON e.serial_number IS NOT NULL
+         LEFT JOIN LATERAL (
+             SELECT array_agg(m.group_id ORDER BY m.group_id) AS groups FROM group_members m WHERE m.enrollment_id = e.id
+         ) g ON true
          LEFT JOIN LATERAL (
              SELECT array_agg(b.id || '@' || b.revision::text ORDER BY b.id) AS refs
              FROM blueprints b
@@ -471,6 +508,10 @@ pub async fn inputs(conn: &mut PgConnection, ids: &[String]) -> Result<Inputs> {
                  SELECT x.blueprint_id FROM group_members m JOIN assignments x ON x.target_kind = 'group' AND x.target_id = m.group_id
                  WHERE m.enrollment_id = e.id)
          ) a ON true
+         CROSS JOIN (
+             SELECT array_agg(b.id || '@' || b.revision::text ORDER BY b.id) AS refs
+             FROM blueprints b WHERE b.enabled AND b.scope IS NOT NULL
+         ) sc
          WHERE e.id = ANY($1) AND e.parent_id IS NULL
          ORDER BY e.id",
     )
@@ -478,12 +519,16 @@ pub async fn inputs(conn: &mut PgConnection, ids: &[String]) -> Result<Inputs> {
     .fetch_all(conn)
     .await?;
     let label = rows.first().map(|r| r.try_get::<i64, _>("label")).transpose()?.unwrap_or(0);
+    let now = rows.first().map(|r| r.try_get::<i64, _>("now")).transpose()?.unwrap_or(0);
+    let refs_of = |r: &PgRow, col: &str| -> Result<Vec<(String, i64)>> {
+        let refs: Vec<String> = r.try_get(col)?;
+        Ok(refs.iter().filter_map(|x| x.rsplit_once('@').and_then(|(id, rev)| Some((id.to_owned(), rev.parse::<i64>().ok()?)))).collect())
+    };
     let devices = rows
         .iter()
         .map(|r| {
             let kind: String = r.try_get("kind")?;
             let platform: Option<String> = r.try_get("platform")?;
-            let refs: Vec<String> = r.try_get("refs")?;
             let licensed: Vec<String> = r.try_get("licensed")?;
             let token: Option<String> = r.try_get("token")?;
             Ok(DeviceInput {
@@ -497,10 +542,10 @@ pub async fn inputs(conn: &mut PgConnection, ids: &[String]) -> Result<Inputs> {
                     serial_number: r.try_get("serial_number")?,
                     licensed: licensed.into_iter().collect(),
                 },
-                blueprints: refs
-                    .iter()
-                    .filter_map(|x| x.rsplit_once('@').and_then(|(id, rev)| Some((id.to_owned(), rev.parse::<i64>().ok()?))))
-                    .collect(),
+                device_name: r.try_get::<Option<String>, _>("device_name")?.unwrap_or_default(),
+                groups: r.try_get("groups")?,
+                blueprints: refs_of(r, "refs")?,
+                scoped: refs_of(r, "scoped")?,
                 state: match token {
                     Some(token) => Some(StoredState { token, manifest: r.try_get("manifest")?, items: r.try_get("items")?, applied: r.try_get("applied")?, blueprints: r.try_get("blueprints")?, epoch: r.try_get("epoch")? }),
                     None => None,
@@ -508,7 +553,7 @@ pub async fn inputs(conn: &mut PgConnection, ids: &[String]) -> Result<Inputs> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(Inputs { devices, label })
+    Ok(Inputs { devices, label, now })
 }
 
 /// A device's new state, to be written.
@@ -891,4 +936,239 @@ pub async fn compliance_counts(conn: &mut PgConnection, blueprint: Option<&str>)
 /// the planner keeps; exact only to the planner's statistics).
 pub async fn state_estimate(conn: &mut PgConnection) -> Result<i64> {
     Ok(sqlx::query_scalar("SELECT COALESCE(reltuples, 0)::bigint FROM pg_class WHERE oid = 'device_state'::regclass").fetch_one(conn).await?)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// One blueprint item on one device: the application listings
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One row of a blueprint application listing: an item as it stands on one device.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApplicationRow {
+    pub device: String,
+    pub blueprint: String,
+    pub item: String,
+    pub kind: String,
+    pub identifier: String,
+    pub delivery: String,
+    pub state: String,
+    pub note: String,
+    pub error: String,
+    pub attempts: i32,
+    pub updated_at: OffsetDateTime,
+    pub device_name: String,
+    pub serial: String,
+}
+
+/// The CTE every listing reads: one row per item of one device's stored state, with the state the item's application is
+/// in (the classic `applied` record for a profile, command or app; what was decided for a declaration) and the key that
+/// record is stored under.
+const APPLICATION_ROWS: &str = "
+    SELECT s.enrollment_id AS device, e.device_name, e.serial_number,
+           i->>'b' AS blueprint, i->>'i' AS item, i->>'k' AS kind,
+           COALESCE(i->>'d', '') AS decl, COALESCE(i->>'n', '') AS note, i->>'s' AS outcome,
+           s.applied, s.updated_at, COALESCE(st.declarations, '{}') AS declarations,
+           CASE i->>'k'
+               WHEN 'profile' THEN COALESCE(i->>'d', '')
+               WHEN 'command' THEN 'c:' || (i->>'b') || '/' || (i->>'i')
+               WHEN 'app' THEN 'a:' || (i->>'b') || '/' || (i->>'i')
+               ELSE '' END AS applied_key
+    FROM device_state s
+    JOIN enrollments e ON e.id = s.enrollment_id AND e.parent_id IS NULL
+    LEFT JOIN device_status st ON st.enrollment_id = s.enrollment_id
+    CROSS JOIN LATERAL jsonb_array_elements(s.items) i";
+
+/// The state and the rest of a listing row, from the CTE above.
+const APPLICATION_SELECT: &str = "
+    SELECT device, device_name, serial_number, blueprint, item, kind,
+           CASE WHEN kind = 'profile' AND starts_with(decl, 'p:') THEN substr(decl, 3) ELSE '' END AS identifier,
+           CASE WHEN kind IN ('declaration', 'asset') THEN 'declarative' WHEN kind = 'profile' THEN 'profile' ELSE '' END AS delivery,
+           CASE WHEN outcome = 'not_applicable' THEN 'not_applicable'
+                WHEN kind IN ('declaration', 'asset') AND declarations->decl->>'v' = 'invalid' THEN 'failed'
+                WHEN applied_key <> '' AND applied->applied_key->>'s' = 'failed' THEN 'failed'
+                WHEN applied_key <> '' AND applied->applied_key->>'s' = 'applied' THEN 'applied'
+                WHEN applied_key <> '' AND applied->applied_key->>'s' = 'removing' THEN 'removing'
+                WHEN applied_key <> '' AND applied->applied_key->>'s' = 'pending' THEN 'pending'
+                WHEN outcome = 'satisfied' THEN 'applied'
+                ELSE 'pending' END AS state,
+           note, COALESCE(applied->applied_key->>'e', '') AS error,
+           COALESCE((applied->applied_key->>'n')::int, 0) AS attempts,
+           updated_at
+    FROM rows";
+
+fn application_row(r: &PgRow) -> Result<ApplicationRow> {
+    Ok(ApplicationRow {
+        device: r.try_get("device")?,
+        blueprint: r.try_get("blueprint")?,
+        item: r.try_get("item")?,
+        kind: r.try_get("kind")?,
+        identifier: r.try_get("identifier")?,
+        delivery: r.try_get("delivery")?,
+        state: r.try_get("state")?,
+        note: r.try_get("note")?,
+        error: r.try_get("error")?,
+        attempts: r.try_get("attempts")?,
+        updated_at: r.try_get("updated_at")?,
+        device_name: r.try_get("device_name").unwrap_or_default(),
+        serial: r.try_get("serial_number").unwrap_or_default(),
+    })
+}
+
+fn text_filter() -> &'static str {
+    "(strpos(lower(device), $3) > 0 OR strpos(lower(item), $3) > 0 OR strpos(lower(identifier), $3) > 0
+      OR strpos(lower(error), $3) > 0 OR strpos(lower(note), $3) > 0)"
+}
+
+/// One blueprint's items on every device, ordered by device and item, after `(device, item)` for keyset paging.
+pub async fn applications_of_blueprint(conn: &mut PgConnection, blueprint: &str, state: Option<&str>, q: Option<&str>, after: Option<(&str, &str)>, limit: i64) -> Result<Vec<ApplicationRow>> {
+    let (ad, ai) = after.map_or((None, None), |(d, i)| (Some(d), Some(i)));
+    let sql = format!(
+        "WITH rows AS ({APPLICATION_ROWS} WHERE i->>'b' = $1), selected AS ({APPLICATION_SELECT})
+         SELECT * FROM selected
+         WHERE ($2::text IS NULL OR state = $2) AND ($3::text IS NULL OR {filter})
+           AND ($4::text IS NULL OR (device, item) > ($4, $5))
+         ORDER BY device, item LIMIT $6",
+        filter = text_filter()
+    );
+    let rows = sqlx::query(&sql)
+        .bind(blueprint)
+        .bind(state)
+        .bind(q.map(str::to_lowercase))
+        .bind(ad)
+        .bind(ai)
+        .bind(limit)
+        .fetch_all(conn)
+        .await?;
+    rows.iter().map(application_row).collect()
+}
+
+/// The items of every blueprint (or one) in one state, ordered by blueprint, device and item, after `(blueprint, device,
+/// item)` for keyset paging.
+pub async fn applications_across(conn: &mut PgConnection, state: &str, blueprint: Option<&str>, q: Option<&str>, after: Option<(&str, &str, &str)>, limit: i64) -> Result<Vec<ApplicationRow>> {
+    let (ab, ad, ai) = after.map_or((None, None, None), |(b, d, i)| (Some(b), Some(d), Some(i)));
+    let sql = format!(
+        "WITH rows AS ({APPLICATION_ROWS}), selected AS ({APPLICATION_SELECT})
+         SELECT * FROM selected
+         WHERE state = $1 AND ($2::text IS NULL OR blueprint = $2) AND ($3::text IS NULL OR {filter})
+           AND ($4::text IS NULL OR (blueprint, device, item) > ($4, $5, $6))
+         ORDER BY blueprint, device, item LIMIT $7",
+        filter = text_filter()
+    );
+    let rows = sqlx::query(&sql)
+        .bind(state)
+        .bind(blueprint)
+        .bind(q.map(str::to_lowercase))
+        .bind(ab)
+        .bind(ad)
+        .bind(ai)
+        .bind(limit)
+        .fetch_all(conn)
+        .await?;
+    rows.iter().map(application_row).collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Declarative management: coverage and one device's state
+// ---------------------------------------------------------------------------------------------------------------
+
+/// How many applications are in each state, by item kind and how it is delivered.
+pub async fn applications_by_delivery(conn: &mut PgConnection) -> Result<Vec<(String, String, String, i64)>> {
+    let sql = format!(
+        "WITH rows AS ({APPLICATION_ROWS}), selected AS ({APPLICATION_SELECT})
+         SELECT kind, delivery, state, count(*)::bigint AS n FROM selected GROUP BY kind, delivery, state ORDER BY kind, delivery, state"
+    );
+    let rows = sqlx::query(&sql).fetch_all(conn).await?;
+    rows.iter().map(|r| Ok((r.try_get("kind")?, r.try_get("delivery")?, r.try_get("state")?, r.try_get("n")?))).collect()
+}
+
+/// What the declarative state of one device holds: its manifest, its token, and the latest report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DdmDeviceRow {
+    pub token: String,
+    pub token_at: OffsetDateTime,
+    pub manifest: Value,
+    pub declarations: Value,
+    pub status_items: Value,
+    pub reported_at: Option<OffsetDateTime>,
+    /// When a `DeclarativeManagement` command was last handed to the device, if any.
+    pub notified_at: Option<OffsetDateTime>,
+}
+
+pub async fn ddm_device(conn: &mut PgConnection, id: &str) -> Result<Option<DdmDeviceRow>> {
+    let row = sqlx::query(
+        "SELECT s.token, s.token_at, s.manifest, COALESCE(st.declarations, '{}') AS declarations,
+                COALESCE(st.items, '{}') AS status_items, st.reported_at,
+                (SELECT max(COALESCE(q.sent_at, q.queued_at)) FROM command_queue q JOIN commands c ON c.uuid = q.command_uuid
+                 WHERE q.enrollment_id = s.enrollment_id AND c.request_type = 'DeclarativeManagement') AS notified_at
+         FROM device_state s LEFT JOIN device_status st ON st.enrollment_id = s.enrollment_id
+         WHERE s.enrollment_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref()
+        .map(|r| {
+            Ok(DdmDeviceRow {
+                token: r.try_get("token")?,
+                token_at: r.try_get("token_at")?,
+                manifest: r.try_get("manifest")?,
+                declarations: r.try_get("declarations")?,
+                status_items: r.try_get("status_items")?,
+                reported_at: r.try_get("reported_at")?,
+                notified_at: r.try_get("notified_at")?,
+            })
+        })
+        .transpose()
+}
+
+/// Unanswered commands per enrollment, in one statement over the pending rows' own index.
+pub async fn pending_counts(conn: &mut PgConnection) -> Result<Vec<(String, i64)>> {
+    let rows = sqlx::query("SELECT enrollment_id, count(*)::bigint AS n FROM command_queue WHERE state = 'queued' GROUP BY enrollment_id ORDER BY enrollment_id").fetch_all(conn).await?;
+    rows.iter().map(|r| Ok((r.try_get("enrollment_id")?, r.try_get("n")?))).collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Who a blueprint reaches: the devices a scope rule or an assignment is judged against
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One active device channel as a scope rule sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeDevice {
+    pub id: String,
+    pub serial: String,
+    pub name: String,
+    pub platform: Option<String>,
+    pub model: Option<String>,
+    pub os_version: Option<String>,
+    pub kind: String,
+    pub groups: Vec<String>,
+}
+
+/// Every active device channel with what a rule tests, in id order. A preview reads this once; it is a management call,
+/// not a device request.
+pub async fn scope_devices(conn: &mut PgConnection) -> Result<Vec<ScopeDevice>> {
+    let rows = sqlx::query(
+        "SELECT e.id, COALESCE(e.serial_number, '') AS serial_number, COALESCE(e.device_name, '') AS device_name,
+                e.platform, e.model, e.os_version, e.kind, COALESCE(g.groups, '{}') AS groups
+         FROM enrollments e
+         LEFT JOIN LATERAL (SELECT array_agg(m.group_id ORDER BY m.group_id) AS groups FROM group_members m WHERE m.enrollment_id = e.id) g ON true
+         WHERE e.parent_id IS NULL AND e.enabled
+         ORDER BY e.id",
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(ScopeDevice {
+                id: r.try_get("id")?,
+                serial: r.try_get("serial_number")?,
+                name: r.try_get("device_name")?,
+                platform: r.try_get("platform")?,
+                model: r.try_get("model")?,
+                os_version: r.try_get("os_version")?,
+                kind: r.try_get("kind")?,
+                groups: r.try_get("groups")?,
+            })
+        })
+        .collect()
 }

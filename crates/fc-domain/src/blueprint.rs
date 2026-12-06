@@ -34,8 +34,16 @@ pub enum ItemSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         predicate: Option<String>,
     },
-    /// Data a configuration refers to (`com.apple.asset.credential.userpassword`, ...), with the data inline in `payload`.
-    Asset { declaration_type: String, payload: Value },
+    /// Data a configuration refers to (`com.apple.asset.credential.userpassword`, ...). The data is inline in `payload`,
+    /// or, for a binary asset such as a certificate, in `asset_data` with its `content_type`.
+    Asset {
+        declaration_type: String,
+        payload: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset_data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_type: Option<String>,
+    },
     /// A classic configuration profile, installed with `InstallProfile` and removed with `RemoveProfile`.
     Profile { identifier: String, profile: Plist },
     /// Moves devices to a release by a deadline, with a declarative software update enforcement. `target` is `latest` (the
@@ -137,7 +145,83 @@ pub struct Blueprint {
     /// Unix seconds of the last change of the items: update deadlines count from here when it is later than the release.
     #[serde(default)]
     pub rollout_at: i64,
+    /// The rule that decides which devices the blueprint reaches by itself, besides the groups and enrollments it is
+    /// assigned to. `None` is an assigned blueprint only; `{}` reaches every device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Value>,
+    /// A staged rollout: devices fall in a stable bucket, and a ring's items go out only `after_seconds` after the items
+    /// last changed. Empty: everything at once.
+    #[serde(default)]
+    pub rings: Vec<Ring>,
 }
+
+/// One stage of a staged rollout. `percent` is cumulative: a device whose bucket is below it is in this ring (and not in
+/// an earlier one). `after_seconds` counts from the blueprint's `rollout_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ring {
+    #[serde(default)]
+    pub name: String,
+    /// 1 to 100; unique within the blueprint.
+    pub percent: u32,
+    #[serde(default)]
+    pub after_seconds: i64,
+}
+
+impl Ring {
+    /// The bucket a ring covers: below `percent`.
+    pub fn covers(&self, bucket: u32) -> bool {
+        bucket < self.percent
+    }
+}
+
+/// A stable bucket 0 to 99 for one device in one blueprint, so a ring reaches the same devices every time. It is a hash
+/// of the blueprint id and the device id, so a draft (with the id of the blueprint being edited) reaches the same devices
+/// the saved blueprint does.
+pub fn ring_bucket(blueprint: &str, device: &str) -> u32 {
+    let h = crate::platform::sha256_hex(format!("{blueprint}\u{0}{device}").as_bytes(), 2);
+    u32::from_str_radix(&h, 16).unwrap_or(0) % 100
+}
+
+/// The ids a blueprint may not take: they are route names of the management API, and a blueprint with one could not be
+/// reached.
+pub const RESERVED_IDS: &[&str] = &["presets", "preview"];
+
+/// Whether an id can be a blueprint's: 1 to 64 letters, digits, dots, dashes and underscores, starting with a letter or
+/// digit, and not a route name.
+pub fn check_id(id: &str) -> Result<(), String> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
+    if !ok {
+        return Err("a blueprint id is 1 to 64 letters, digits, dots, dashes and underscores, starting with a letter or digit".into());
+    }
+    if RESERVED_IDS.contains(&id) {
+        return Err(format!("{id} is a route name and cannot be a blueprint id"));
+    }
+    Ok(())
+}
+
+/// What is wrong with a staged rollout, for a person to read.
+pub fn ring_problems(rings: &[Ring]) -> Vec<String> {
+    let mut p = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for r in rings {
+        if !(1..=100).contains(&r.percent) {
+            p.push("a ring's percent is 1 to 100".into());
+        } else if !seen.insert(r.percent) {
+            p.push("two rings may not share a percent".into());
+        }
+        if r.after_seconds < 0 {
+            p.push("a ring's after_seconds is 0 or more".into());
+        }
+        if r.name.chars().count() > 100 {
+            p.push("a ring's name is at most 100 characters".into());
+        }
+    }
+    p
+}
+
 
 /// The identifier of the declaration an item makes.
 pub fn declaration_identifier(blueprint_id: &str, item_id: &str) -> String {
@@ -190,6 +274,9 @@ impl Blueprint {
     /// says a declaration type is, when it knows the type.
     pub fn problems(&self, set: &SchemaSet) -> Vec<String> {
         let mut p = Vec::new();
+        if let Err(e) = check_id(&self.id) {
+            p.push(e);
+        }
         let name = self.name.trim();
         if name.is_empty() || name.len() > 200 {
             p.push("the name must be 1 to 200 characters".into());
@@ -200,6 +287,12 @@ impl Blueprint {
         if self.status_items.len() > MAX_STATUS_ITEMS || self.status_items.iter().any(|s| s.is_empty() || s.len() > 200) {
             p.push(format!("status_items: at most {MAX_STATUS_ITEMS} names of at most 200 characters"));
         }
+        if let Some(scope) = &self.scope {
+            if let Err(e) = crate::rule::Rule::parse(scope) {
+                p.extend(e);
+            }
+        }
+        p.extend(ring_problems(&self.rings));
         let mut seen = std::collections::BTreeSet::new();
         let mut profiles = std::collections::BTreeSet::new();
         for it in &self.items {
@@ -220,14 +313,14 @@ impl Blueprint {
                             p.push(at(format!("{declaration_type} is a {} declaration: fleetcore makes activations itself, and an asset is an item of its own", def.kind)));
                         }
                     }
-                    if !payload.is_object() {
-                        p.push(at("payload must be a JSON object".into()));
+                    if !payload.is_object() || payload.as_object().is_some_and(|m| m.is_empty()) {
+                        p.push(at("declaration must be the configuration's keys: a non-empty JSON object".into()));
                     }
                     if predicate.as_deref().is_some_and(|s| s.len() > 2000) {
                         p.push(at("predicate is too long".into()));
                     }
                 }
-                ItemSpec::Asset { declaration_type, payload } => {
+                ItemSpec::Asset { declaration_type, payload, asset_data, content_type } => {
                     if declaration_type.is_empty() {
                         p.push(at("declaration_type is required".into()));
                     } else if let Some(def) = set.declaration(declaration_type) {
@@ -235,8 +328,12 @@ impl Blueprint {
                             p.push(at(format!("{declaration_type} is a {} declaration, not an asset", def.kind)));
                         }
                     }
-                    if !payload.is_object() {
+                    let has_data = asset_data.as_deref().is_some_and(|d| !d.is_empty());
+                    if !payload.is_object() && !has_data {
                         p.push(at("payload must be a JSON object".into()));
+                    }
+                    if has_data && content_type.as_deref().is_none_or(str::is_empty) {
+                        p.push(at("content_type is required when the asset carries data".into()));
                     }
                 }
                 ItemSpec::Profile { identifier, profile } => {
@@ -311,6 +408,33 @@ impl Blueprint {
     pub fn depends_on_releases(&self) -> bool {
         self.items.iter().any(|i| matches!(i.spec, ItemSpec::OsUpdate { .. }))
     }
+
+    /// The ring a device falls in, by its stable bucket. `None` when the rings do not cover its bucket: it is never
+    /// reached. A blueprint without rings reaches every device in its scope at once.
+    pub fn ring_of(&self, device: &str) -> Option<&Ring> {
+        if self.rings.is_empty() {
+            return None;
+        }
+        let bucket = ring_bucket(&self.id, device);
+        let mut rings: Vec<&Ring> = self.rings.iter().collect();
+        rings.sort_by_key(|r| r.percent);
+        rings.into_iter().find(|r| r.covers(bucket))
+    }
+
+    /// Whether this blueprint's items are due on the device now: a device outside every ring is never due, and a ring's
+    /// items are due `after_seconds` after the items last changed (`rollout_at`).
+    pub fn rolled_out(&self, device: &str, now: i64) -> bool {
+        if self.rings.is_empty() {
+            return true;
+        }
+        self.ring_of(device).is_some_and(|r| now >= self.rollout_at.saturating_add(r.after_seconds))
+    }
+
+    /// The next moment a ring becomes due after `now`, for the sweep that looks at devices again when it arrives. `None`
+    /// when every ring is already due.
+    pub fn next_ring_at(&self, now: i64) -> Option<i64> {
+        self.rings.iter().map(|r| self.rollout_at.saturating_add(r.after_seconds)).filter(|t| *t > now).min()
+    }
 }
 
 #[cfg(test)]
@@ -324,7 +448,7 @@ mod tests {
     }
 
     pub fn blueprint(items: Vec<Item>) -> Blueprint {
-        Blueprint { id: "bp1".into(), name: "Baseline".into(), description: String::new(), enabled: true, priority: 0, items, status_items: vec![], keep_on_leave: false, revision: 1, rollout_at: 0 }
+        Blueprint { id: "bp1".into(), name: "Baseline".into(), description: String::new(), enabled: true, priority: 0, items, status_items: vec![], keep_on_leave: false, revision: 1, rollout_at: 0, scope: None, rings: vec![] }
     }
 
     fn profile(id: &str) -> Item {
@@ -354,7 +478,7 @@ mod tests {
                 decl("dup", "com.apple.configuration.passcode.settings", json!([1])),
                 decl("dup", "com.apple.activation.simple", json!({})),
                 decl("refs", "com.apple.configuration.passcode.settings", json!({"X": "$asset:nope"})),
-                Item { id: "asset".into(), name: String::new(), spec: ItemSpec::Asset { declaration_type: "com.apple.configuration.passcode.settings".into(), payload: json!({}) } },
+                Item { id: "asset".into(), name: String::new(), spec: ItemSpec::Asset { declaration_type: "com.apple.configuration.passcode.settings".into(), payload: json!({}), asset_data: None, content_type: None } },
                 profile("same"),
                 Item { id: "p2".into(), name: String::new(), spec: ItemSpec::Profile { identifier: "same".into(), profile: Plist::Dict(BTreeMap::new()) } },
                 Item { id: "os".into(), name: String::new(), spec: ItemSpec::OsUpdate { target: "newest".into(), deadline_days: 7, deadline_hour: 30, details_url: Some("ftp://x".into()) } },
@@ -366,7 +490,7 @@ mod tests {
             "the name must be",
             "status_items",
             "item id \"a b\"",
-            "payload must be a JSON object",
+            "declaration must be",
             "used twice",
             "fleetcore makes activations itself",
             "asset \"nope\"",
@@ -422,5 +546,80 @@ mod tests {
         assert!(!blueprint(vec![cmd.clone()]).depends_on_schemas());
         assert!(blueprint(vec![cmd, profile("x")]).depends_on_schemas());
         assert!(!blueprint(vec![profile("x")]).depends_on_releases());
+    }
+
+    #[test]
+    fn an_id_is_validated_and_a_route_name_is_refused() {
+        for ok in ["bp-1", "a", "C02.X_y-z"] {
+            assert!(check_id(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "-x", "a b", "x".repeat(65).as_str(), "presets", "preview"] {
+            assert!(check_id(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_declaration_needs_its_object_and_an_asset_needs_data_or_a_payload() {
+        let set = SchemaSet::builtin();
+        let empty = Item { id: "d".into(), name: String::new(), spec: ItemSpec::Declaration { declaration_type: "com.apple.configuration.passcode.settings".into(), payload: json!({}), no_activation: false, predicate: None } };
+        let p = blueprint(vec![empty]).problems(&set).join("; ");
+        assert!(p.contains("declaration must be"), "{p}");
+        let bare = Item { id: "a".into(), name: String::new(), spec: ItemSpec::Asset { declaration_type: "com.apple.asset.credential.certificate".into(), payload: json!({}), asset_data: None, content_type: None } };
+        assert!(blueprint(vec![bare.clone()]).problems(&set).is_empty(), "an empty asset payload is a declaration body of its own");
+        let with_data = Item { id: "a".into(), name: String::new(), spec: ItemSpec::Asset { declaration_type: "com.apple.asset.credential.certificate".into(), payload: json!({}), asset_data: Some("QQ==".into()), content_type: Some("application/pem".into()) } };
+        assert!(blueprint(vec![with_data]).problems(&set).is_empty());
+        let no_type = Item { id: "a".into(), name: String::new(), spec: ItemSpec::Asset { declaration_type: "com.apple.asset.credential.certificate".into(), payload: json!({}), asset_data: Some("QQ==".into()), content_type: None } };
+        assert!(blueprint(vec![no_type]).problems(&set).join("; ").contains("content_type"));
+    }
+
+    #[test]
+    fn scope_and_rings_are_checked_at_write_time() {
+        let set = SchemaSet::builtin();
+        let mut b = blueprint(vec![]);
+        b.scope = Some(json!({"field": "no_such_field", "op": "eq", "value": "x"}));
+        assert!(b.problems(&set).join("; ").contains("unknown field"));
+        b.scope = Some(json!({"field": "platform", "op": "in", "value": ["iOS", "iPadOS"]}));
+        b.rings = vec![Ring { name: "pilot".into(), percent: 50, after_seconds: 0 }, Ring { name: "rest".into(), percent: 100, after_seconds: 86_400 }];
+        assert_eq!(b.problems(&set), Vec::<String>::new());
+        for rings in [
+            vec![Ring { name: String::new(), percent: 0, after_seconds: 0 }],
+            vec![Ring { name: String::new(), percent: 101, after_seconds: 0 }],
+            vec![Ring { name: String::new(), percent: 50, after_seconds: 0 }, Ring { name: String::new(), percent: 50, after_seconds: 60 }],
+            vec![Ring { name: String::new(), percent: 50, after_seconds: -1 }],
+        ] {
+            b.rings = rings;
+            assert!(!b.problems(&set).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_ring_reaches_the_same_devices_and_only_when_it_is_due() {
+        let mut b = blueprint(vec![]);
+        b.id = "bp1".into();
+        b.rollout_at = 1_000;
+        b.rings = vec![Ring { name: "pilot".into(), percent: 50, after_seconds: 0 }, Ring { name: "rest".into(), percent: 100, after_seconds: 3_600 }];
+        let mut early = 0;
+        let mut late = 0;
+        for i in 0..500 {
+            let d = format!("d{i}");
+            assert_eq!(ring_bucket("bp1", &d), ring_bucket("bp1", &d), "the bucket is stable");
+            let ring = b.ring_of(&d).unwrap();
+            let due = b.rolled_out(&d, 1_000);
+            if ring.percent == 50 {
+                early += 1;
+                assert!(due);
+            } else {
+                late += 1;
+                assert!(!due, "the second ring waits for its delay");
+                assert!(b.rolled_out(&d, 4_600));
+            }
+        }
+        assert!(early > 150 && late > 150, "both rings have devices: {early} {late}");
+        assert_eq!(b.next_ring_at(1_000), Some(4_600));
+        assert_eq!(b.next_ring_at(4_600), None);
+        // A blueprint with no rings is due at once and has no boundary to wait for.
+        b.rings.clear();
+        assert!(b.rolled_out("d0", 1_000));
+        assert_eq!(b.next_ring_at(1_000), None);
     }
 }

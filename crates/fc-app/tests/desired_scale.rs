@@ -98,7 +98,7 @@ async fn one_blueprint_to_a_group_of_a_hundred_thousand_enrollments() {
         Item { id: "wifi".into(), name: String::new(), spec: ItemSpec::Profile { identifier: "com.example.scale".into(), profile } },
         Item { id: "info".into(), name: String::new(), spec: ItemSpec::Command { request_type: "SecurityInfo".into(), params: serde_json::Value::Null } },
     ];
-    let bp = app.create_blueprint(BlueprintDraft { name: "scale".into(), description: String::new(), enabled: true, priority: 0, items, status_items: vec![], keep_on_leave: false }, "scale").await.unwrap().blueprint.id;
+    let bp = app.create_blueprint(BlueprintDraft { name: "scale".into(), description: String::new(), enabled: true, priority: 0, items, status_items: vec![], keep_on_leave: false, scope: None, rings: vec![] }, "scale").await.unwrap().blueprint.id;
     let probe = app.track_batch_writes();
 
     let s0 = STATEMENTS.load(Ordering::SeqCst);

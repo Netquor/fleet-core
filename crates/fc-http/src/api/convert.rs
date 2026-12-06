@@ -15,6 +15,9 @@ pub(crate) fn connect_err(e: AppError) -> ConnectError {
     match e {
         AppError::NotFound(m) => ConnectError::not_found(m),
         AppError::Invalid(m) => ConnectError::invalid_argument(m),
+        // 422 is not a Connect code: the message carries the marker the adapter turns into 422, and the HTTP status
+        // override is set too, for a client that reads the status.
+        AppError::Unprocessable(m) => ConnectError::invalid_argument(format!("unprocessable: {m}")).with_http_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY),
         AppError::Conflict(m) => ConnectError::already_exists(m),
         AppError::Unauthorized(m) => ConnectError::permission_denied(m),
         AppError::NotConfigured(m) => ConnectError::failed_precondition(m),

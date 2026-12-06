@@ -259,7 +259,7 @@ fn plist(body: Vec<u8>) -> Response {
 pub(crate) fn status_of(e: &AppError) -> StatusCode {
     match e {
         AppError::Unauthorized(_) => NOT_AUTHENTICATED,
-        AppError::Invalid(_) | AppError::NotFound(_) | AppError::Conflict(_) => StatusCode::BAD_REQUEST,
+        AppError::Invalid(_) | AppError::Unprocessable(_) | AppError::NotFound(_) | AppError::Conflict(_) => StatusCode::BAD_REQUEST,
         AppError::Unavailable(_) | AppError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
         AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }

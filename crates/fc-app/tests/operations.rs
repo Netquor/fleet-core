@@ -1013,7 +1013,7 @@ fn app_item(id: &str, adam: &str, bundle: &str) -> Item {
 }
 
 fn draft(name: &str, items: Vec<Item>) -> BlueprintDraft {
-    BlueprintDraft { name: name.to_owned(), description: String::new(), enabled: true, priority: 0, items, status_items: vec![], keep_on_leave: false }
+    BlueprintDraft { name: name.to_owned(), description: String::new(), enabled: true, priority: 0, items, status_items: vec![], keep_on_leave: false, scope: None, rings: vec![] }
 }
 
 #[tokio::test(flavor = "multi_thread")]

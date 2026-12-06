@@ -160,6 +160,13 @@ impl App {
         Ok(QueueSummary { pending, stale, stale_ids })
     }
 
+    /// Unanswered commands per enrollment, in one statement over the pending rows' own index. A NotNow answer is not
+    /// pending: the device will be handed the command again.
+    pub async fn pending_by_enrollment(&self) -> Result<Vec<(EnrollmentId, i64)>> {
+        let mut c = self.acquire().await?;
+        Ok(fc_store::desired::pending_counts(&mut c).await?.into_iter().map(|(id, n)| (EnrollmentId(id), n)).collect())
+    }
+
     pub async fn get_enrollment(&self, id: &EnrollmentId) -> Result<enrollments::Enrollment> {
         let mut c = self.acquire().await?;
         enrollments::get(&mut c, id).await?.ok_or_else(|| AppError::NotFound(format!("enrollment {id}")))

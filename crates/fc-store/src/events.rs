@@ -151,17 +151,23 @@ const COLUMNS: &str = "seq, txid, shard, kind, enrollment_id, payload, raw, at, 
 
 /// Events of one shard after the cursor, in `(timeline, txid, seq)` order, only the readable ones (see [`VISIBLE`]),
 /// so a transaction that commits late is never skipped. An empty `kinds` means all kinds.
+///
+/// The transaction id is returned as text (`txid_text`), and the name must never be the column's own: in PostgreSQL an
+/// `ORDER BY` name that matches an output column sorts by that output column, so `txid::text AS txid` made the feed
+/// order by the TEXT of the id, and "9999996" came after "10000019". It went unnoticed until the ids passed ten million
+/// (7 digits to 8). Delivery then went out of order, a page's last row could be numerically behind the rest (the next read
+/// sent them again), and a row could be left behind the cursor for good. `ORDER BY` names the table's columns.
 pub async fn read(conn: &mut PgConnection, shard: u16, after: Option<Cursor>, limit: i64, kinds: &[EventKind]) -> Result<Vec<StoredEvent>> {
     let after = after.unwrap_or(Cursor::START);
     let kinds: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
     let rows = sqlx::query(&format!(
-        "SELECT seq, timeline, txid::text AS txid, kind, enrollment_id, payload, raw, at
+        "SELECT seq, timeline, txid::text AS txid_text, kind, enrollment_id, payload, raw, at
          FROM events
          WHERE shard = $1
            AND (timeline, txid, seq) > ($2::int4, $3::text::xid8, $4::int8)
            AND {VISIBLE}
            AND (cardinality($6::text[]) = 0 OR kind = ANY($6))
-         ORDER BY timeline, txid, seq
+         ORDER BY events.timeline, events.txid, events.seq
          LIMIT $5"
     ))
     .bind(shard as i16)
@@ -175,7 +181,7 @@ pub async fn read(conn: &mut PgConnection, shard: u16, after: Option<Cursor>, li
     rows.iter()
         .map(|r| {
             let kind: String = r.try_get("kind")?;
-            let txid: String = r.try_get("txid")?;
+            let txid: String = r.try_get("txid_text")?;
             Ok(StoredEvent {
                 shard,
                 timeline: r.try_get("timeline")?,
@@ -199,7 +205,7 @@ pub async fn lag(conn: &mut PgConnection, shard: u16, after: Option<Cursor>, cou
     let after = after.unwrap_or(Cursor::START);
     let row = sqlx::query(
         "SELECT (SELECT extract(epoch FROM now() - at)::float8 FROM events
-                 WHERE shard = $1 AND (timeline, txid, seq) > ($2::int4, $3::text::xid8, $4::int8) ORDER BY timeline, txid, seq LIMIT 1) AS oldest,
+                 WHERE shard = $1 AND (timeline, txid, seq) > ($2::int4, $3::text::xid8, $4::int8) ORDER BY events.timeline, events.txid, events.seq LIMIT 1) AS oldest,
                 (SELECT count(*) FROM (SELECT 1 FROM events WHERE shard = $1 AND (timeline, txid, seq) > ($2::int4, $3::text::xid8, $4::int8) LIMIT $5) s) AS behind",
     )
     .bind(shard as i16)
@@ -367,9 +373,9 @@ async fn timeline_of(conn: &mut PgConnection, shard: u16, txid: u64, seq: i64, u
 /// The last readable event of `shard` at or before `at`, or [`Cursor::START`] when there is none.
 pub async fn last_readable_at_or_before(conn: &mut PgConnection, shard: u16, at: Cursor) -> Result<Cursor> {
     let row = sqlx::query(&format!(
-        "SELECT timeline, txid::text AS txid, seq FROM events
+        "SELECT timeline, txid::text AS txid_text, seq FROM events
          WHERE shard = $1 AND (timeline, txid, seq) <= ($2::int4, $3::text::xid8, $4::int8) AND {VISIBLE}
-         ORDER BY timeline DESC, txid DESC, seq DESC LIMIT 1"
+         ORDER BY events.timeline DESC, events.txid DESC, events.seq DESC LIMIT 1"
     ))
     .bind(shard as i16)
     .bind(at.timeline)
@@ -380,7 +386,7 @@ pub async fn last_readable_at_or_before(conn: &mut PgConnection, shard: u16, at:
     match row {
         None => Ok(Cursor::START),
         Some(r) => {
-            let txid: String = r.try_get("txid")?;
+            let txid: String = r.try_get("txid_text")?;
             Ok(Cursor { timeline: r.try_get("timeline")?, txid: parse_txid(&txid)?, seq: r.try_get("seq")? })
         }
     }

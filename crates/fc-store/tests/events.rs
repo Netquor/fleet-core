@@ -448,3 +448,41 @@ async fn a_stored_cursor_past_everything_is_reported_once_and_moved_to_the_last_
     // No cursor at all: from the oldest event kept.
     assert_eq!(ev::resume_from_stored(&mut c, &uniq("nobody"), shard).await.unwrap(), ev::Resume::Fresh);
 }
+
+/// The feed is ordered by the number of the transaction id, not by its text: "9999996" is before "10000019" (a seven-digit
+/// id before an eight-digit one). An output column named `txid` once made the `ORDER BY` sort by the text, which broke
+/// delivery the first time the ids passed ten million (see `scripts/feed-stress.sh` for the same under concurrent writers).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_feed_orders_transaction_ids_as_numbers_across_a_digit_boundary() {
+    let _g = DDL.lock().await;
+    let pool = ready().await;
+    let mut c = pool.acquire().await.unwrap();
+    let who = uniq("digits");
+    // Timeline 0 sorts before everything real and is older than the database's, so these rows are readable at once.
+    for txid in ["9999996", "10000019", "10000020", "9999999", "100000000"] {
+        sqlx::query("INSERT INTO events (shard, kind, enrollment_id, txid, timeline) VALUES (63, 'idle', $1, $2::text::xid8, 0)")
+            .bind(&who)
+            .bind(txid)
+            .execute(&mut *c)
+            .await
+            .unwrap();
+    }
+    let ids = |rows: &[ev::StoredEvent]| rows.iter().filter(|e| e.enrollment_id.as_str() == who).map(|e| e.txid).collect::<Vec<_>>();
+    let all = ev::read(&mut c, 63, None, 1000, &[]).await.unwrap();
+    assert_eq!(ids(&all), [9_999_996, 9_999_999, 10_000_019, 10_000_020, 100_000_000]);
+    // Paged one at a time, each page continues after the one before it: nothing twice, nothing skipped.
+    let mut after = None;
+    let mut paged = Vec::new();
+    loop {
+        let page = ev::read(&mut c, 63, after, 1, &[]).await.unwrap();
+        let Some(e) = page.last() else { break };
+        after = Some(e.cursor());
+        paged.extend(ids(&page));
+    }
+    assert_eq!(paged, [9_999_996, 9_999_999, 10_000_019, 10_000_020, 100_000_000]);
+    // The last readable event at or before a position is the numerically last one.
+    let at = ev::Cursor { timeline: 0, txid: 10_000_019, seq: i64::MAX };
+    let last = ev::last_readable_at_or_before(&mut c, 63, at).await.unwrap();
+    assert_eq!(last.txid, 10_000_019);
+    sqlx::query("DELETE FROM events WHERE enrollment_id = $1").bind(&who).execute(&mut *c).await.unwrap();
+}

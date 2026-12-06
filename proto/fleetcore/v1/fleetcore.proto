@@ -4,6 +4,8 @@ syntax = "proto3";
 
 package fleetcore.v1;
 
+option go_package = "fleet-core/gen/go/fleetcore/v1/fleetcore;fleetcorev1";
+
 import "google/protobuf/timestamp.proto";
 
 service CommandService {

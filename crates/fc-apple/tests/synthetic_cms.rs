@@ -152,3 +152,23 @@ fn not_signed_data_and_no_certificate() {
     let ci = ContentInfo { content_type: SIGNED_DATA, content: Any::encode_from(&sd).unwrap() };
     assert!(matches!(verify_mdm_signature(&STANDARD.encode(ci.to_der().unwrap()), BODY), Err(SignatureError::SignerNotFound)));
 }
+
+/// A real Mac (and `openssl cms -sign -stream`) writes BER: indefinite lengths, a constructed OCTET STRING. That is
+/// valid CMS and invalid DER, so the strict read must fall back to the BER rewrite instead of refusing the device.
+/// The fixture is the OpenSSL `-stream` message over `ade_body.plist`, signed by the ADE leaf.
+#[test]
+fn a_ber_indefinite_length_signature_verifies() {
+    let header = include_str!("fixtures/ade_chain_stream.b64").trim();
+    let body = include_bytes!("fixtures/ade_body.plist");
+    // The bytes really are indefinite-length: the outer SEQUENCE's length octet is 0x80.
+    let raw = STANDARD.decode(header).unwrap();
+    assert_eq!(raw[1], 0x80, "the fixture must be BER, not DER");
+
+    let signer = verify_mdm_signature(header, body).expect("a BER Mdm-Signature must verify");
+    let leaf: String = std::str::from_utf8(include_bytes!("fixtures/ade_leaf.pem"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+    assert_eq!(signer, STANDARD.decode(leaf).unwrap());
+}

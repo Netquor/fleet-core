@@ -5,6 +5,7 @@
 //! attributes. Not verified: RSASSA-PSS, other curves, EdDSA. The signer's certificate is NOT validated against any
 //! authority here (no chain, no dates); the caller decides whether it is trusted.
 
+use crate::ber;
 use crate::certificate::{device_certificate, DeviceCertificate};
 use crate::error::SignatureError as E;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -175,9 +176,20 @@ pub fn verify_mdm_signer(header_value: &str, body: &[u8]) -> Result<DeviceCertif
     verify(header_value, body, true)
 }
 
-/// Decodes a DER `ContentInfo` and checks that it holds SignedData.
+/// Decodes a `ContentInfo` and checks that it holds SignedData.
+///
+/// Apple's CMS encoder may write BER: indefinite lengths, and a constructed OCTET STRING. That is valid CMS but not
+/// DER, so a strict DER read is tried first and, only when it fails, the bytes are rewritten as DER and read again.
+/// The signature is still checked over the original body, never over the re-encoded message.
 pub(crate) fn parse_signed_data(raw: &[u8]) -> Result<SignedData, E> {
-    let ci = ContentInfo::from_der(raw).map_err(|e| E::Malformed(e.to_string()))?;
+    let ci = match ContentInfo::from_der(raw) {
+        Ok(ci) => ci,
+        Err(first) => match ber::to_der(raw).map(|d| ContentInfo::from_der(&d)) {
+            Some(Ok(ci)) => ci,
+            // Report the first error: it is about the bytes the device actually sent.
+            _ => return Err(E::Malformed(first.to_string())),
+        },
+    };
     if ci.content_type != SIGNED_DATA {
         return Err(E::NotSignedData);
     }

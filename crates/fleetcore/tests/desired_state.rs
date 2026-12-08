@@ -145,11 +145,12 @@ async fn fresh_state(pool: &PgPool) {
         "DELETE FROM reconcile_dirty",
         "DELETE FROM assignments",
         "DELETE FROM blueprints",
+        "DELETE FROM blueprint_revisions",
         "DELETE FROM groups",
         "DELETE FROM device_state",
         "DELETE FROM device_status",
         "DELETE FROM command_queue",
-        "DELETE FROM enrollments WHERE id LIKE 'dse-%'",
+        "DELETE FROM enrollments",
     ] {
         sqlx::query(sql).execute(pool).await.unwrap();
     }
@@ -176,6 +177,7 @@ struct Api {
     reconcile: ReconcileServiceClient<HttpClient>,
     compliance: ComplianceServiceClient<HttpClient>,
     commands: CommandServiceClient<HttpClient>,
+    ddm: DdmServiceClient<HttpClient>,
 }
 
 impl Api {
@@ -188,6 +190,7 @@ impl Api {
             reconcile: ReconcileServiceClient::new(HttpClient::plaintext(), cfg()),
             compliance: ComplianceServiceClient::new(HttpClient::plaintext(), cfg()),
             commands: CommandServiceClient::new(HttpClient::plaintext(), cfg()),
+            ddm: DdmServiceClient::new(HttpClient::plaintext(), cfg()),
         }
     }
 
@@ -628,4 +631,89 @@ async fn two_instances_share_a_reconcile_and_each_device_is_looked_at_once() {
 async fn changed_total(http: &reqwest::Client, base: &str) -> f64 {
     let text = http.get(format!("{base}/metrics")).header("Authorization", format!("Bearer {API_KEY}")).send().await.unwrap().text().await.unwrap();
     text.lines().find_map(|l| l.strip_prefix("fleetcore_reconcile_devices_total{outcome=\"changed\"} ").and_then(|v| v.trim().parse().ok())).unwrap_or(0.0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_management_api_takes_a_caller_id_scope_rings_history_previews_presets_and_listings() {
+    use fc_api::connectrpc::error::ErrorCode;
+    let _serial = SERIAL.lock().await;
+    let pool = migrated_pool().await;
+    fresh_state(&pool).await;
+    let a = start_node().await;
+    let api = Api::new(&a.base);
+    let scope = r#"{"field":"platform","op":"in","value":["iOS","iPadOS"]}"#.to_owned();
+    let rings = r#"[{"name":"all","percent":100,"after_seconds":0}]"#.to_owned();
+
+    let created = api
+        .blueprints
+        .create(CreateBlueprintRequest { id: "parity-bp".into(), name: "parity".into(), enabled: true, items: vec![pass_item(6)], scope_json: scope.clone(), rings_json: rings.clone(), ..Default::default() })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!((created.id.as_str(), created.revision), ("parity-bp", 1));
+    assert_eq!((created.scope_json.as_str(), created.rings_json.as_str()), (scope.as_str(), rings.as_str()));
+
+    let duplicate = api.blueprints.create(CreateBlueprintRequest { id: "parity-bp".into(), name: "dup".into(), enabled: true, ..Default::default() }).await.unwrap_err();
+    assert_eq!(duplicate.code, ErrorCode::AlreadyExists);
+    let bad = api
+        .blueprints
+        .create(CreateBlueprintRequest { id: "parity-bad".into(), name: "bad".into(), enabled: true, scope_json: r#"{"field":"no_such_field","op":"eq","value":"x"}"#.into(), ..Default::default() })
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code, ErrorCode::InvalidArgument);
+    assert!(bad.message.as_deref().unwrap_or_default().contains("unprocessable"), "{bad:?}");
+    assert!(api.blueprints.get(GetBlueprintRequest { id: "parity-bad".into(), ..Default::default() }).await.is_err(), "nothing was stored");
+
+    // The listing leaves a profile's bytes out; a read of one has them (here a declaration, so both carry its JSON).
+    let listed = api.blueprints.list(ListBlueprintsRequest { limit: 10, ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!(listed.blueprints.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), vec!["parity-bp"]);
+
+    let updated = api
+        .blueprints
+        .update(UpdateBlueprintRequest { id: "parity-bp".into(), name: "parity two".into(), enabled: true, items: vec![pass_item(8)], scope_json: scope.clone(), rings_json: rings.clone(), ..Default::default() })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(updated.blueprint.as_option().unwrap().revision, 2);
+    let revs = api.blueprints.list_revisions(ListBlueprintRevisionsRequest { id: "parity-bp".into(), limit: 10, ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!(revs.revisions.iter().map(|r| r.revision).collect::<Vec<_>>(), vec![2, 1]);
+    let one = api.blueprints.get_revision(GetBlueprintRevisionRequest { id: "parity-bp".into(), revision: 1, ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!((one.name.as_str(), one.revision), ("parity", 1));
+    assert_eq!(one.items[0].payload_json, json!({"MinimumLength": 6}).to_string());
+    assert!(api.blueprints.get_revision(GetBlueprintRevisionRequest { id: "parity-bp".into(), revision: 0, ..Default::default() }).await.is_err());
+
+    // A preview and a draft preview: no device is enrolled in this test, so both are empty and the draft wrote nothing.
+    let p = api.blueprints.preview(PreviewBlueprintRequest { id: "parity-bp".into(), ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!(p.devices_in_scope, 0);
+    let d = api.blueprints.preview_draft(PreviewBlueprintDraftRequest { id: "parity-bp".into(), scope_json: scope.clone(), rings_json: rings.clone(), ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!((d.devices_in_scope, d.rollout.clone()), (0, p.rollout.clone()));
+
+    let presets = api.blueprints.presets(PresetsRequest::default()).await.unwrap().into_owned();
+    assert!(!presets.presets.is_empty());
+    assert!(presets.presets.iter().all(|p| !p.name.is_empty() && p.parameters_json.contains("\"required\"")));
+
+    let missing = api.blueprints.list_applications(ListBlueprintApplicationsRequest { id: "nobody".into(), ..Default::default() }).await.unwrap_err();
+    assert_eq!(missing.code, ErrorCode::NotFound);
+    let none = api.blueprints.list_applications(ListBlueprintApplicationsRequest { id: "parity-bp".into(), ..Default::default() }).await.unwrap().into_owned();
+    assert!(none.applications.is_empty() && none.next_page_token.is_empty());
+    let bad_state = api
+        .blueprints
+        .list_applications(ListBlueprintApplicationsRequest { id: "parity-bp".into(), query: ApplicationQuery { state: "nonsense".into(), ..Default::default() }.into(), ..Default::default() })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_state.code, ErrorCode::InvalidArgument);
+    assert!(bad_state.message.as_deref().unwrap_or_default().contains("unprocessable"));
+
+    let cov = api.ddm.coverage(DdmCoverageRequest::default()).await.unwrap().into_owned();
+    assert!(cov.items.iter().any(|i| i.blueprint == "parity-bp" && i.kind == "declaration" && i.delivery == "declarative"), "{:?}", cov.items);
+    let ghost = api.ddm.device_state(DdmDeviceStateRequest { enrollment_id: "ghost".into(), ..Default::default() }).await.unwrap_err();
+    assert_eq!(ghost.code, ErrorCode::NotFound);
+
+    let back = api.blueprints.rollback(RollbackBlueprintRequest { id: "parity-bp".into(), revision: 1, ..Default::default() }).await.unwrap().into_owned();
+    assert_eq!((back.name.as_str(), back.revision), ("parity", 3));
+
+    let summary = api.commands.queue_summary(QueueSummaryRequest { stale_after_seconds: 60, ..Default::default() }).await.unwrap().into_owned();
+    assert!(summary.pending_by_enrollment.is_empty(), "no commands are queued");
+
+    a.stop().await;
 }

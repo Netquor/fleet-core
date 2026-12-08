@@ -5,7 +5,7 @@ mod common;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 use common::{command, id, pool, seed, uniq};
-use fc_domain::blueprint::{Blueprint, Item, ItemSpec};
+use fc_domain::blueprint::{Blueprint, Item, ItemSpec, Ring};
 use fc_domain::group::GroupKind;
 use fc_store::desired::{self, BodyWrite, FactsUpdate, Progress, StateWrite, StatusWrite};
 use fc_store::{blueprints, catalog, groups};
@@ -28,6 +28,8 @@ fn bp(name: &str) -> Blueprint {
         keep_on_leave: false,
         revision: 1,
         rollout_at: 0,
+        scope: None,
+        rings: vec![],
     }
 }
 
@@ -44,8 +46,8 @@ async fn group_membership_is_set_based_and_the_count_is_kept_by_the_database() {
     let mut c = conn(&pool).await;
     let p = uniq("sg");
     let ids = enrollments(&pool, &format!("{p}-"), 6).await;
-    let g = groups::create(&mut c, &uniq("g"), &uniq("name"), "d", GroupKind::Static, "", "me").await.unwrap();
-    assert!(matches!(groups::create(&mut c, &uniq("g"), &g.name, "", GroupKind::Static, "", "me").await, Err(fc_store::StoreError::Conflict(_))));
+    let g = groups::create(&mut c, &uniq("g"), &uniq("name"), "d", GroupKind::Static, "", None, "me").await.unwrap();
+    assert!(matches!(groups::create(&mut c, &uniq("g"), &g.name, "", GroupKind::Static, "", None, "me").await, Err(fc_store::StoreError::Conflict(_))));
     let mut ask = ids[..4].to_vec();
     ask.push(format!("{p}-nobody"));
     ask.push(ids[0].clone());
@@ -93,7 +95,7 @@ async fn blueprints_are_versioned_and_assigned_in_sets() {
 
     let p = uniq("as");
     let ids = enrollments(&pool, &format!("{p}-"), 3).await;
-    let g = groups::create(&mut c, &uniq("g"), &uniq("n"), "", GroupKind::Static, "", "me").await.unwrap();
+    let g = groups::create(&mut c, &uniq("g"), &uniq("n"), "", GroupKind::Static, "", None, "me").await.unwrap();
     let new = blueprints::assign(&mut c, &b.id, "group", std::slice::from_ref(&g.id), "me").await.unwrap();
     assert_eq!(new, vec![g.id.clone()]);
     assert!(blueprints::assign(&mut c, &b.id, "group", std::slice::from_ref(&g.id), "me").await.unwrap().is_empty(), "again adds nothing");
@@ -128,7 +130,7 @@ async fn the_inputs_of_a_device_are_its_facts_its_blueprints_and_its_state_in_on
     let mut off = b3.clone();
     off.enabled = false;
     blueprints::create(&mut c, &off, "me").await.unwrap();
-    let g = groups::create(&mut c, &uniq("g"), &uniq("n"), "", GroupKind::Static, "", "me").await.unwrap();
+    let g = groups::create(&mut c, &uniq("g"), &uniq("n"), "", GroupKind::Static, "", None, "me").await.unwrap();
     groups::add_members(&mut c, &g.id, &[ids[0].clone(), ids[1].clone()]).await.unwrap();
     blueprints::assign(&mut c, &b1.id, "group", std::slice::from_ref(&g.id), "me").await.unwrap();
     blueprints::assign(&mut c, &b2.id, "enrollment", &[ids[0].clone()], "me").await.unwrap();
@@ -279,7 +281,7 @@ async fn dirty_enrollments_are_claimed_without_overlap_and_a_newer_mark_survives
     // Only enrollments something manages are marked by `mark_dirty_if_managed`.
     sqlx::query("DELETE FROM reconcile_dirty").execute(&mut *c).await.unwrap();
     assert_eq!(desired::mark_dirty_if_managed(&mut c, &ids[..3]).await.unwrap(), 0);
-    let g = groups::create(&mut c, &uniq("g"), &uniq("n"), "", GroupKind::Static, "", "me").await.unwrap();
+    let g = groups::create(&mut c, &uniq("g"), &uniq("n"), "", GroupKind::Static, "", None, "me").await.unwrap();
     groups::add_members(&mut c, &g.id, &[ids[1].clone()]).await.unwrap();
     assert_eq!(desired::mark_dirty_if_managed(&mut c, &ids[..3]).await.unwrap(), 1);
 }
@@ -292,7 +294,7 @@ async fn jobs_are_taken_one_at_a_time_resumed_after_their_lease_and_expanded_by_
     sqlx::query("DELETE FROM reconcile_jobs").execute(&mut *c).await.unwrap();
     let p = uniq("jb");
     let ids = enrollments(&pool, &format!("{p}-"), 25).await;
-    let g = groups::create(&mut c, &uniq("g"), &uniq("n"), "", GroupKind::Static, "", "me").await.unwrap();
+    let g = groups::create(&mut c, &uniq("g"), &uniq("n"), "", GroupKind::Static, "", None, "me").await.unwrap();
     groups::add_members(&mut c, &g.id, &ids).await.unwrap();
     let j1 = desired::create_job(&mut c, "first", "me", &json!([{"kind": "group", "id": g.id}]), false, Some(25)).await.unwrap();
     let j2 = desired::create_job(&mut c, "second", "me", &json!([{"kind": "all"}]), true, None).await.unwrap();
@@ -559,4 +561,125 @@ async fn batches_over_different_devices_do_not_wait_for_each_other_and_a_batch_t
     t.commit().await.unwrap();
     let mut c = conn(&pool).await;
     assert_eq!(desired::lock_devices(&mut c, &[]).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_blueprint_keeps_its_history_scope_and_rings_and_its_applications_are_listed() {
+    let _serial = SERIAL.lock().await;
+    let pool = pool().await;
+    let mut c = conn(&pool).await;
+    let p = uniq("ep");
+    let ids = enrollments(&pool, &format!("{p}-"), 2).await;
+    sqlx::query("UPDATE enrollments SET serial_number = 'C02EP0', device_name = 'Desk' WHERE id = $1").bind(&ids[0]).execute(&mut *c).await.unwrap();
+    let id = format!("{p}-bp");
+    let mut b = bp(&uniq("n"));
+    b.id = id.clone();
+    b.scope = Some(json!({"field": "serial", "op": "prefix", "value": "C0"}));
+    b.rings = vec![Ring { name: "pilot".into(), percent: 50, after_seconds: 0 }, Ring { name: "rest".into(), percent: 100, after_seconds: 3600 }];
+
+    let row = blueprints::create(&mut c, &b, "me").await.unwrap();
+    assert_eq!((row.blueprint.id.as_str(), row.blueprint.revision), (id.as_str(), 1));
+    assert_eq!(row.blueprint.scope, b.scope);
+    assert_eq!(row.blueprint.rings, b.rings);
+    assert!(matches!(blueprints::create(&mut c, &b, "me").await, Err(fc_store::StoreError::Conflict(_))), "the id is taken");
+
+    b.description = "second".into();
+    blueprints::update(&mut c, &b, None, "you").await.unwrap().unwrap();
+    let revs = blueprints::list_revisions(&mut c, &id, 10).await.unwrap();
+    assert_eq!(revs.iter().map(|r| r.revision).collect::<Vec<_>>(), vec![2, 1], "newest first");
+    assert_eq!((revs[0].items, revs[0].created_by.as_str()), (1, "you"));
+    let one = blueprints::get_revision(&mut c, &id, 1).await.unwrap().unwrap();
+    assert_eq!((one.blueprint.description.as_str(), one.created_by.as_str()), ("", "me"));
+    assert_eq!((one.blueprint.scope.clone(), one.blueprint.rings.clone()), (b.scope.clone(), b.rings.clone()));
+    assert!(blueprints::get_revision(&mut c, &id, 99).await.unwrap().is_none());
+
+    // The history outlives the blueprint, and an id used again continues its revision numbers.
+    assert!(blueprints::delete(&mut c, &id).await.unwrap());
+    assert!(blueprints::get_revision(&mut c, &id, 1).await.unwrap().is_some());
+    let mut again = b.clone();
+    again.name = uniq("again");
+    let row2 = blueprints::create(&mut c, &again, "me").await.unwrap();
+    assert_eq!(row2.blueprint.revision, 3);
+
+    // A scope rule is read for every device; a group's rule is kept.
+    let rule = json!({"field": "platform", "op": "eq", "value": "macOS"});
+    let g = groups::create(&mut c, &uniq("g"), &uniq("gn"), "", GroupKind::Static, "", Some(&rule), "me").await.unwrap();
+    assert_eq!(g.rule, Some(rule));
+    groups::add_members(&mut c, &g.id, &[ids[0].clone()]).await.unwrap();
+    let input = desired::inputs(&mut c, &[ids[0].clone()]).await.unwrap();
+    assert_eq!(input.devices[0].groups, vec![g.id.clone()]);
+    assert!(input.devices[0].scoped.iter().any(|(i, _)| i == &id), "a scoped blueprint is read whatever the device is");
+    assert!(input.devices[0].blueprints.is_empty(), "and it is not an assignment");
+
+    // A staged rollout becomes due once, and the marker moves to the next boundary.
+    blueprints::set_ring_due(&mut c, &id, Some(1_000)).await.unwrap();
+    let due = blueprints::due_rings(&mut c, 10).await.unwrap();
+    assert_eq!(due.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(), vec![id.as_str()]);
+    assert!(due[0].1 > 1_000, "the claim says when the database thinks now is");
+    assert!(blueprints::due_rings(&mut c, 10).await.unwrap().is_empty(), "claimed once");
+    assert!(blueprints::set_ring_due(&mut c, &id, None).await.is_ok());
+
+    // One item on one device, as the application listings read it.
+    let declaration = format!("fc.{id}.a");
+    let items = json!([
+        {"b": id, "i": "a", "k": "declaration", "s": "applies", "n": "", "h": "h1", "d": declaration, "a": true},
+        {"b": id, "i": "p", "k": "profile", "s": "applies", "n": "", "h": "h2", "d": "p:com.example.p", "a": false},
+        {"b": id, "i": "x", "k": "command", "s": "not_applicable", "n": "not for this platform", "h": "h3", "d": ""},
+    ]);
+    let applied = json!({"p:com.example.p": {"h": "h2", "s": "failed", "u": "u", "n": 2, "t": 1, "c": "profile", "p": "com.example.p", "e": "payload rejected"}});
+    let w = StateWrite { id: ids[0].clone(), token: "T".into(), manifest: json!([{"k": "configuration", "i": declaration, "t": "tok"}]), items: items.clone(), applied: applied.clone(), blueprints: json!([id]) };
+    desired::write_states(&mut c, &[w], 1).await.unwrap();
+    // What the device reported: the declaration invalid, a status item.
+    let mut statuses = serde_json::Map::new();
+    statuses.insert(declaration.clone(), json!({"identifier": declaration, "t": "tok", "a": true, "v": "invalid"}));
+    sqlx::query("INSERT INTO device_status (enrollment_id, declarations, items, reported_at) VALUES ($1, $2, $3, now())")
+        .bind(&ids[0])
+        .bind(serde_json::Value::Object(statuses))
+        .bind(json!({"device.model.identifier": "Mac14,3"}))
+        .execute(&mut *c)
+        .await
+        .unwrap();
+
+    let rows = desired::applications_of_blueprint(&mut c, &id, None, None, None, 10).await.unwrap();
+    assert_eq!(rows.iter().map(|r| r.item.as_str()).collect::<Vec<_>>(), vec!["a", "p", "x"], "ordered by device, then item");
+    assert_eq!((rows[0].state.as_str(), rows[0].identifier.as_str(), rows[0].delivery.as_str()), ("failed", "", "declarative"), "the device reported it invalid");
+    assert_eq!((rows[1].state.as_str(), rows[1].identifier.as_str(), rows[1].error.as_str()), ("failed", "com.example.p", "payload rejected"));
+    assert_eq!(rows[1].attempts, 2);
+    assert_eq!((rows[2].state.as_str(), rows[2].note.as_str()), ("not_applicable", "not for this platform"));
+    assert_eq!(rows[0].serial, "C02EP0", "the inventory's serial comes with the row");
+    let page = desired::applications_of_blueprint(&mut c, &id, None, None, None, 2).await.unwrap();
+    assert_eq!(page.len(), 2);
+    let rest = desired::applications_of_blueprint(&mut c, &id, None, None, Some((&page[1].device, &page[1].item)), 10).await.unwrap();
+    assert_eq!(rest.len(), 1, "a page never repeats or skips");
+    let failed = desired::applications_of_blueprint(&mut c, &id, Some("failed"), None, None, 10).await.unwrap();
+    assert_eq!(failed.len(), 2);
+    let text = desired::applications_of_blueprint(&mut c, &id, None, Some("PAYLOAD"), None, 10).await.unwrap();
+    assert_eq!(text.len(), 1, "text matches literally and without regard to case");
+    assert!(desired::applications_of_blueprint(&mut c, &id, None, Some("%"), None, 10).await.unwrap().is_empty(), "not a pattern");
+    let across = desired::applications_across(&mut c, "failed", Some(&id), Some("no space"), None, 10).await.unwrap();
+    assert!(across.is_empty());
+    let across = desired::applications_across(&mut c, "failed", Some(&id), None, None, 10).await.unwrap();
+    assert_eq!(across.len(), 2);
+    let by = desired::applications_by_delivery(&mut c).await.unwrap();
+    assert!(by.iter().any(|(kind, delivery, state, n)| kind == "profile" && delivery == "profile" && state == "failed" && *n >= 1), "{by:?}");
+
+    // DDM: the device's manifest and token, and what it last reported.
+    let d = desired::ddm_device(&mut c, &ids[0]).await.unwrap().unwrap();
+    assert_eq!((d.token.as_str(), d.manifest[0]["i"].as_str()), ("T", Some(declaration.as_str())));
+    assert!(d.reported_at.is_some() && d.status_items["device.model.identifier"] == json!("Mac14,3"));
+
+    // Unanswered commands per enrollment, in one read.
+    sqlx::query("INSERT INTO command_queue (enrollment_id, command_uuid, state) VALUES ($1, 'c1', 'queued'), ($1, 'c2', 'not_now'), ($2, 'c3', 'queued'), ($2, 'c4', 'acknowledged')")
+        .bind(&ids[0])
+        .bind(&ids[1])
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    let counts = desired::pending_counts(&mut c).await.unwrap();
+    assert!(counts.contains(&(ids[0].clone(), 1)), "a NotNow answer is not pending: {counts:?}");
+    assert!(counts.contains(&(ids[1].clone(), 1)), "{counts:?}");
+
+    // Leave no scoped blueprint behind: the other tests in this file share the tables and would be looked at by it.
+    blueprints::delete(&mut c, &id).await.unwrap();
+    groups::delete(&mut c, &g.id).await.unwrap();
 }

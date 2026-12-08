@@ -47,6 +47,7 @@ pub(crate) fn connect_router(shared: Arc<Shared>) -> Router {
         .add_service(Arc::new(desired::Blueprints(shared.clone())))
         .add_service(Arc::new(desired::Reconcile(shared.clone())))
         .add_service(Arc::new(desired::Compliances(shared.clone())))
+        .add_service(Arc::new(desired::Ddms(shared.clone())))
         .add_service(Arc::new(desired::Catalogs(shared.clone())))
         .add_service(Arc::new(workflow::Workflows(shared.clone())))
         .add_service(Arc::new(vault::Vault(shared.clone())))

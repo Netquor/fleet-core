@@ -134,6 +134,115 @@ impl App {
         store::record_profile_list(&mut c, id.as_str(), identifiers).await?;
         Ok(())
     }
+
+    /// What the engine delivers declaratively: every item of every enabled blueprint, and how the applications stand by
+    /// kind and delivery. `profile_payloads_with_native_declarations` is the product's translator's count, which the
+    /// engine cannot make (it does not translate profiles), so it is 0.
+    pub async fn ddm_coverage(&self) -> Result<DdmCoverage> {
+        let mut c = self.acquire().await?;
+        let blueprints = fc_store::blueprints::list_enabled(&mut c).await?;
+        let by_delivery = store::applications_by_delivery(&mut c).await?;
+        let mut items = Vec::new();
+        for b in &blueprints {
+            for it in &b.blueprint.items {
+                let (delivery, payloads) = match &it.spec {
+                    fc_domain::blueprint::ItemSpec::Declaration { payload, .. } | fc_domain::blueprint::ItemSpec::Asset { payload, .. } => ("declarative", vec![payload.clone()]),
+                    fc_domain::blueprint::ItemSpec::Profile { .. } => ("profile", Vec::new()),
+                    _ => ("", Vec::new()),
+                };
+                items.push(CoverageItem { blueprint: b.blueprint.id.clone(), item: it.id.clone(), kind: it.spec.kind_name().to_owned(), delivery: delivery.to_owned(), payloads });
+            }
+        }
+        Ok(DdmCoverage {
+            items,
+            applications_by_delivery: by_delivery.into_iter().map(|(kind, delivery, state, count)| DeliveryCount { kind, delivery, state, count }).collect(),
+            profile_payloads_with_native_declarations: 0,
+        })
+    }
+
+    /// One device's declarative state: the declarations it holds, how in step it is, and what it last reported. An
+    /// enrollment the engine does not know is a 404; one it knows but manages nothing on has an empty state.
+    pub async fn ddm_device_state(&self, id: &EnrollmentId) -> Result<DdmDeviceState> {
+        let row = {
+            let mut c = self.acquire().await?;
+            let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM enrollments WHERE id = $1)").bind(id.as_str()).fetch_one(&mut *c).await?;
+            if !known {
+                return Err(AppError::NotFound(format!("enrollment {id}")));
+            }
+            store::ddm_device(&mut c, id.as_str()).await?
+        };
+        let Some(row) = row else {
+            return Ok(DdmDeviceState::default());
+        };
+        let manifest: Vec<ManifestItem> = serde_json::from_value(row.manifest).unwrap_or_default();
+        let declarations: Vec<Value> = manifest.iter().map(|m| json!({"kind": m.kind.as_str(), "identifier": m.identifier, "serverToken": m.token})).collect();
+        let reported: std::collections::BTreeMap<String, DeclarationStatus> = serde_json::from_value(row.declarations.clone()).unwrap_or_default();
+        let in_step = !manifest.is_empty()
+            && manifest.iter().all(|m| reported.get(&m.identifier).is_some_and(|s| s.server_token == m.token && s.valid == Validity::Valid));
+        let sync = DdmSyncState {
+            token: Some(row.token.clone()),
+            updated_at: Some(row.token_at),
+            notified_token: None,
+            notified_at: row.notified_at,
+            synced_token: in_step.then(|| row.token.clone()),
+            synced_at: in_step.then_some(row.reported_at).flatten(),
+        };
+        Ok(DdmDeviceState {
+            declarations: Some(declarations),
+            sync: Some(sync),
+            status: row.reported_at.map(|_| row.declarations.clone()),
+            status_items: row.reported_at.map(|_| row.status_items.clone()),
+            status_at: row.reported_at,
+        })
+    }
+}
+
+/// One item of an enabled blueprint, as the coverage report lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoverageItem {
+    pub blueprint: String,
+    pub item: String,
+    pub kind: String,
+    /// `declarative`, `profile`, or empty for an item that is neither.
+    pub delivery: String,
+    pub payloads: Vec<Value>,
+}
+
+/// How many applications of one kind are in one state through one delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryCount {
+    pub kind: String,
+    pub delivery: String,
+    pub state: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DdmCoverage {
+    pub items: Vec<CoverageItem>,
+    pub applications_by_delivery: Vec<DeliveryCount>,
+    pub profile_payloads_with_native_declarations: i64,
+}
+
+/// How in step a device is with the declarations the server has for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DdmSyncState {
+    pub token: Option<String>,
+    pub updated_at: Option<time::OffsetDateTime>,
+    pub notified_token: Option<String>,
+    pub notified_at: Option<time::OffsetDateTime>,
+    pub synced_token: Option<String>,
+    pub synced_at: Option<time::OffsetDateTime>,
+}
+
+/// One device's declarative state.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DdmDeviceState {
+    pub declarations: Option<Vec<Value>>,
+    pub sync: Option<DdmSyncState>,
+    pub status: Option<Value>,
+    pub status_items: Option<Value>,
+    pub status_at: Option<time::OffsetDateTime>,
 }
 
 /// A stored declaration status, as the compliance rules read it.

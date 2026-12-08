@@ -130,10 +130,12 @@ impl CommandService for Commands {
         let stale_after = (req.stale_after_seconds > 0).then(|| Duration::from_secs(u64::from(req.stale_after_seconds)));
         let limit = i32::try_from(req.stale_enrollments_limit).unwrap_or(i32::MAX);
         let s = self.0.app.queue_summary(stale_after, limit).await.map_err(connect_err)?;
+        let per = self.0.app.pending_by_enrollment().await.map_err(connect_err)?;
         Response::ok(QueueSummaryResponse {
             pending: s.pending,
             stale: s.stale,
             stale_enrollment_ids: s.stale_ids.into_iter().map(|i| i.0).collect(),
+            pending_by_enrollment: per.into_iter().map(|(id, n)| EnrollmentPending { enrollment_id: id.0, pending: u64::try_from(n).unwrap_or(0), ..Default::default() }).collect(),
             ..Default::default()
         })
     }

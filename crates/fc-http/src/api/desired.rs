@@ -8,7 +8,7 @@ use fc_api::connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult
 use fc_api::v1 as pb;
 use fc_app::{BlueprintDraft, BlueprintInfo, Change, Group, ReconcileJob};
 use fc_domain::applicability::Override;
-use fc_domain::blueprint::{Item, ItemSpec};
+use fc_domain::blueprint::{Item, ItemSpec, Ring};
 use fc_domain::compliance::Compliance;
 use fc_domain::group::GroupKind;
 use fc_domain::platform::Platform;
@@ -40,12 +40,36 @@ fn group(g: &Group) -> pb::Group {
         }
         .into(),
         external_ref: g.external_ref.clone(),
+        rule_json: g.rule.as_ref().map(serde_json::Value::to_string).unwrap_or_default(),
         member_count: g.member_count,
         created_at: ts_opt(Some(g.created_at)),
         created_by: g.created_by.clone(),
         updated_at: ts_opt(Some(g.updated_at)),
         ..Default::default()
     }
+}
+
+/// A rule as the request carries it: absent for empty text, and a 400 when the text is not JSON (a rule that is JSON but
+/// cannot be understood is refused by the use case with 422).
+fn rule_of(text: &str) -> Result<Option<serde_json::Value>, ConnectError> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(text).map(Some).map_err(|e| ConnectError::invalid_argument(format!("rule_json is not valid JSON: {e}")))
+}
+
+fn scope_of(text: &str) -> Result<Option<serde_json::Value>, ConnectError> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(text).map(Some).map_err(|e| ConnectError::invalid_argument(format!("scope_json is not valid JSON: {e}")))
+}
+
+fn rings_of(text: &str) -> Result<Vec<Ring>, ConnectError> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(text).map_err(|e| ConnectError::invalid_argument(format!("rings_json is not valid JSON: {e}")))
 }
 
 #[allow(refining_impl_trait)]
@@ -57,7 +81,9 @@ impl pb::GroupService for Groups {
             Some(pb::GroupKind::GROUP_KIND_STATIC) | Some(pb::GroupKind::GROUP_KIND_UNSPECIFIED) => GroupKind::Static,
             None => return Err(ConnectError::invalid_argument("kind is not one this API knows")),
         };
-        let g = self.0.app.create_group(&req.name, &req.description, kind, &req.external_ref, &actor(&ctx)).await.map_err(connect_err)?;
+        let id = (!req.id.is_empty()).then_some(req.id.as_str());
+        let rule = rule_of(&req.rule_json)?;
+        let g = self.0.app.create_group_with_id(id, &req.name, &req.description, kind, &req.external_ref, rule, &actor(&ctx)).await.map_err(connect_err)?;
         Response::ok(group(&g))
     }
 
@@ -78,7 +104,8 @@ impl pb::GroupService for Groups {
 
     async fn update(&self, ctx: RequestContext, request: ServiceRequest<'_, pb::UpdateGroupRequest>) -> ServiceResult<pb::Group> {
         need(request.id, "id")?;
-        let g = self.0.app.update_group(request.id, request.name, request.description, request.external_ref, &actor(&ctx)).await.map_err(connect_err)?;
+        let rule = rule_of(request.rule_json)?;
+        let g = self.0.app.update_group_with_rule(request.id, request.name, request.description, request.external_ref, rule, &actor(&ctx)).await.map_err(connect_err)?;
         Response::ok(group(&g))
     }
 
@@ -129,10 +156,12 @@ fn item_to_pb(i: &Item) -> pb::BlueprintItem {
             out.no_activation = *no_activation;
             out.predicate = predicate.clone().unwrap_or_default();
         }
-        ItemSpec::Asset { declaration_type, payload } => {
+        ItemSpec::Asset { declaration_type, payload, asset_data, content_type } => {
             out.kind = pb::BlueprintItemKind::BLUEPRINT_ITEM_KIND_ASSET.into();
             out.declaration_type = declaration_type.clone();
-            out.payload_json = payload.to_string();
+            out.payload_json = if payload.is_null() { String::new() } else { payload.to_string() };
+            out.asset_data = asset_data.clone().unwrap_or_default();
+            out.content_type = content_type.clone().unwrap_or_default();
         }
         ItemSpec::Profile { identifier, profile } => {
             out.kind = pb::BlueprintItemKind::BLUEPRINT_ITEM_KIND_PROFILE.into();
@@ -180,7 +209,12 @@ fn item_from_pb(i: pb::BlueprintItem) -> Result<Item, ConnectError> {
         }
         Some(pb::BlueprintItemKind::BLUEPRINT_ITEM_KIND_ASSET) => {
             let payload = json_of(&i.payload_json, "payload_json", &i.id)?;
-            ItemSpec::Asset { declaration_type: i.declaration_type, payload: if payload.is_null() { serde_json::json!({}) } else { payload } }
+            ItemSpec::Asset {
+                declaration_type: i.declaration_type,
+                payload: if payload.is_null() { serde_json::json!({}) } else { payload },
+                asset_data: Some(i.asset_data).filter(|d| !d.is_empty()),
+                content_type: Some(i.content_type).filter(|c| !c.is_empty()),
+            }
         }
         Some(pb::BlueprintItemKind::BLUEPRINT_ITEM_KIND_PROFILE) => {
             let tree = fc_apple::decode_tree(&i.profile).map_err(|e| ConnectError::invalid_argument(format!("item {}: the profile is not a property list: {e}", i.id)))?;
@@ -209,6 +243,16 @@ fn item_from_pb(i: pb::BlueprintItem) -> Result<Item, ConnectError> {
 }
 
 fn blueprint(b: &BlueprintInfo) -> pb::Blueprint {
+    blueprint_with(b, true)
+}
+
+/// A blueprint as a listing shows it: a profile's bytes are left out (a list of a hundred blueprints would carry every
+/// profile), and a read of one blueprint has them.
+fn blueprint_summary(b: &BlueprintInfo) -> pb::Blueprint {
+    blueprint_with(b, false)
+}
+
+fn blueprint_with(b: &BlueprintInfo, profiles: bool) -> pb::Blueprint {
     let bp = &b.blueprint;
     pb::Blueprint {
         id: bp.id.clone(),
@@ -216,7 +260,17 @@ fn blueprint(b: &BlueprintInfo) -> pb::Blueprint {
         description: bp.description.clone(),
         enabled: bp.enabled,
         priority: bp.priority,
-        items: bp.items.iter().map(item_to_pb).collect(),
+        items: bp
+            .items
+            .iter()
+            .map(|i| {
+                let mut out = item_to_pb(i);
+                if !profiles && matches!(i.spec, ItemSpec::Profile { .. }) {
+                    out.profile = Vec::new();
+                }
+                out
+            })
+            .collect(),
         status_items: bp.status_items.clone(),
         keep_on_leave: bp.keep_on_leave,
         revision: bp.revision,
@@ -225,12 +279,15 @@ fn blueprint(b: &BlueprintInfo) -> pb::Blueprint {
         created_by: b.created_by.clone(),
         updated_at: ts_opt(Some(b.updated_at)),
         updated_by: b.updated_by.clone(),
+        scope_json: bp.scope.as_ref().map(serde_json::Value::to_string).unwrap_or_default(),
+        rings_json: if bp.rings.is_empty() { String::new() } else { serde_json::to_string(&bp.rings).unwrap_or_default() },
         ..Default::default()
     }
 }
 
-fn draft(name: String, description: String, enabled: bool, priority: i32, items: Vec<pb::BlueprintItem>, status_items: Vec<String>, keep_on_leave: bool) -> Result<BlueprintDraft, ConnectError> {
-    Ok(BlueprintDraft { name, description, enabled, priority, items: items.into_iter().map(item_from_pb).collect::<Result<_, _>>()?, status_items, keep_on_leave })
+#[allow(clippy::too_many_arguments)]
+fn draft(name: String, description: String, enabled: bool, priority: i32, items: Vec<pb::BlueprintItem>, status_items: Vec<String>, keep_on_leave: bool, scope: Option<serde_json::Value>, rings: Vec<Ring>) -> Result<BlueprintDraft, ConnectError> {
+    Ok(BlueprintDraft { name, description, enabled, priority, items: items.into_iter().map(item_from_pb).collect::<Result<_, _>>()?, status_items, keep_on_leave, scope, rings })
 }
 
 fn assignment(a: &fc_app::Assignment) -> pb::Assignment {
@@ -241,8 +298,9 @@ fn assignment(a: &fc_app::Assignment) -> pb::Assignment {
 impl pb::BlueprintService for Blueprints {
     async fn create(&self, ctx: RequestContext, request: ServiceRequest<'_, pb::CreateBlueprintRequest>) -> ServiceResult<pb::Blueprint> {
         let r = request.to_owned_message();
-        let d = draft(r.name, r.description, r.enabled, r.priority, r.items, r.status_items, r.keep_on_leave)?;
-        let b = self.0.app.create_blueprint(d, &actor(&ctx)).await.map_err(connect_err)?;
+        let d = draft(r.name, r.description, r.enabled, r.priority, r.items, r.status_items, r.keep_on_leave, scope_of(&r.scope_json)?, rings_of(&r.rings_json)?)?;
+        let id = (!r.id.is_empty()).then_some(r.id.as_str());
+        let b = self.0.app.create_blueprint_with_id(id, d, &actor(&ctx)).await.map_err(connect_err)?;
         Response::ok(blueprint(&b))
     }
 
@@ -258,13 +316,13 @@ impl pb::BlueprintService for Blueprints {
         let rows = self.0.app.list_blueprints(limit + 1, after.as_deref()).await.map_err(connect_err)?;
         let (rows, more) = split_page(rows, limit);
         let next = if more { rows.last().map(|r| encode_token(&r.blueprint.id)) } else { None };
-        Response::ok(pb::ListBlueprintsResponse { blueprints: rows.iter().map(blueprint).collect(), next_page_token: next.unwrap_or_default(), ..Default::default() })
+        Response::ok(pb::ListBlueprintsResponse { blueprints: rows.iter().map(blueprint_summary).collect(), next_page_token: next.unwrap_or_default(), ..Default::default() })
     }
 
     async fn update(&self, ctx: RequestContext, request: ServiceRequest<'_, pb::UpdateBlueprintRequest>) -> ServiceResult<pb::UpdateBlueprintResponse> {
         let r = request.to_owned_message();
         need(&r.id, "id")?;
-        let d = draft(r.name, r.description, r.enabled, r.priority, r.items, r.status_items, r.keep_on_leave)?;
+        let d = draft(r.name, r.description, r.enabled, r.priority, r.items, r.status_items, r.keep_on_leave, scope_of(&r.scope_json)?, rings_of(&r.rings_json)?)?;
         let (b, job) = self.0.app.update_blueprint(&r.id, d, (r.expected_revision > 0).then_some(r.expected_revision), &actor(&ctx)).await.map_err(connect_err)?;
         Response::ok(pb::UpdateBlueprintResponse { blueprint: blueprint(&b).into(), reconcile_job_id: job.unwrap_or(0), ..Default::default() })
     }
@@ -312,6 +370,139 @@ impl pb::BlueprintService for Blueprints {
         };
         let d = self.0.app.dry_run(&change).await.map_err(connect_err)?;
         Response::ok(pb::DryRunResponse { upper_bound: d.upper_bound, exact_known: d.exact.is_some(), exact: d.exact.unwrap_or(0), groups: d.groups as u32, enrollments: d.enrollments as u32, ..Default::default() })
+    }
+
+    async fn list_revisions(&self, _ctx: RequestContext, request: ServiceRequest<'_, pb::ListBlueprintRevisionsRequest>) -> ServiceResult<pb::ListBlueprintRevisionsResponse> {
+        let req = request.to_owned_message();
+        need(&req.id, "id")?;
+        let rows = self.0.app.list_blueprint_revisions(&req.id, page_limit(req.limit)).await.map_err(connect_err)?;
+        Response::ok(pb::ListBlueprintRevisionsResponse {
+            revisions: rows
+                .into_iter()
+                .map(|r| pb::BlueprintRevision { revision: r.revision, updated_at: ts_opt(Some(r.created_at)), updated_by: r.created_by, items: i32::try_from(r.items).unwrap_or(i32::MAX), ..Default::default() })
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    async fn get_revision(&self, _ctx: RequestContext, request: ServiceRequest<'_, pb::GetBlueprintRevisionRequest>) -> ServiceResult<pb::Blueprint> {
+        need(request.id, "id")?;
+        let doc = self.0.app.blueprint_revision_doc(request.id, request.revision).await.map_err(connect_err)?;
+        // A past revision has no row of its own: the document is what was saved, and the revision row says who and when.
+        let row = BlueprintInfo { blueprint: doc.blueprint, created_at: doc.created_at, created_by: doc.created_by.clone(), updated_at: doc.created_at, updated_by: doc.created_by };
+        Response::ok(blueprint(&row))
+    }
+
+    async fn rollback(&self, ctx: RequestContext, request: ServiceRequest<'_, pb::RollbackBlueprintRequest>) -> ServiceResult<pb::Blueprint> {
+        need(request.id, "id")?;
+        let b = self.0.app.rollback_blueprint(request.id, request.revision, &actor(&ctx)).await.map_err(connect_err)?;
+        Response::ok(blueprint(&b))
+    }
+
+    async fn preview(&self, _ctx: RequestContext, request: ServiceRequest<'_, pb::PreviewBlueprintRequest>) -> ServiceResult<pb::BlueprintPreview> {
+        need(request.id, "id")?;
+        let p = self.0.app.preview_blueprint(request.id).await.map_err(connect_err)?;
+        Response::ok(preview_pb(&p))
+    }
+
+    async fn preview_draft(&self, _ctx: RequestContext, request: ServiceRequest<'_, pb::PreviewBlueprintDraftRequest>) -> ServiceResult<pb::BlueprintPreview> {
+        let req = request.to_owned_message();
+        let id = (!req.id.is_empty()).then_some(req.id.as_str());
+        // The items are accepted and not looked at: only the scope and the rings decide who a draft reaches.
+        let p = self.0.app.preview_draft(id, scope_of(&req.scope_json)?, rings_of(&req.rings_json)?).await.map_err(connect_err)?;
+        Response::ok(preview_pb(&p))
+    }
+
+    async fn presets(&self, _ctx: RequestContext, _request: ServiceRequest<'_, pb::PresetsRequest>) -> ServiceResult<pb::PresetsResponse> {
+        Response::ok(pb::PresetsResponse {
+            presets: self
+                .0
+                .app
+                .blueprint_presets()
+                .into_iter()
+                .map(|p| pb::PlatformSsoPreset { name: p.name.to_owned(), title: p.title.to_owned(), note: p.note.to_owned(), parameters_json: p.schema().to_string(), ..Default::default() })
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    async fn list_applications(&self, _ctx: RequestContext, request: ServiceRequest<'_, pb::ListBlueprintApplicationsRequest>) -> ServiceResult<pb::BlueprintApplicationsResponse> {
+        let req = request.to_owned_message();
+        need(&req.id, "id")?;
+        let q = req.query.as_option().cloned().unwrap_or_default();
+        let state = (!q.state.is_empty()).then(|| q.state.clone());
+        let text = (!q.q.is_empty()).then_some(q.q);
+        let after = cursor_pair(&q.cursor)?;
+        let limit = page_limit(q.limit);
+        let (rows, more) = self.0.app.list_blueprint_applications(&req.id, state.as_deref(), text.as_deref(), after.as_ref().map(|(d, i)| (d.as_str(), i.as_str())), limit).await.map_err(connect_err)?;
+        let next = if more { rows.last().map(|r| encode_token(&format!("{}\u{1f}{}", r.device, r.item))) } else { None };
+        Response::ok(pb::BlueprintApplicationsResponse { applications: rows.iter().map(application_pb).collect(), next_page_token: next.unwrap_or_default(), ..Default::default() })
+    }
+
+    async fn find_applications(&self, _ctx: RequestContext, request: ServiceRequest<'_, pb::FindBlueprintApplicationsRequest>) -> ServiceResult<pb::BlueprintApplicationsResponse> {
+        let q = request.query.as_option().cloned().unwrap_or_default();
+        if q.state.is_empty() {
+            return Err(ConnectError::invalid_argument("state is required"));
+        }
+        let blueprint = (!q.blueprint.is_empty()).then_some(q.blueprint);
+        let text = (!q.q.is_empty()).then_some(q.q);
+        let after = cursor_triple(q.cursor)?;
+        let limit = page_limit(q.limit);
+        let (rows, more) = self
+            .0
+            .app
+            .find_blueprint_applications(q.state, blueprint, text, after.as_ref().map(|(b, d, i)| (b.as_str(), d.as_str(), i.as_str())), limit)
+            .await
+            .map_err(connect_err)?;
+        let next = if more { rows.last().map(|r| encode_token(&format!("{}\u{1f}{}\u{1f}{}", r.blueprint, r.device, r.item))) } else { None };
+        Response::ok(pb::BlueprintApplicationsResponse { applications: rows.iter().map(application_pb).collect(), next_page_token: next.unwrap_or_default(), ..Default::default() })
+    }
+}
+
+fn preview_pb(p: &fc_app::Preview) -> pb::BlueprintPreview {
+    pb::BlueprintPreview {
+        devices_in_scope: p.devices_in_scope,
+        sample: p.sample.iter().map(|d| pb::PreviewDevice { id: d.id.clone(), serial: d.serial.clone(), name: d.name.clone(), platform: d.platform.clone(), ..Default::default() }).collect(),
+        rollout: p.rollout.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        ..Default::default()
+    }
+}
+
+fn application_pb(a: &fc_app::ApplicationRow) -> pb::BlueprintApplication {
+    pb::BlueprintApplication {
+        device: a.device.clone(),
+        blueprint: a.blueprint.clone(),
+        item: a.item.clone(),
+        kind: a.kind.clone(),
+        identifier: a.identifier.clone(),
+        delivery: a.delivery.clone(),
+        state: a.state.clone(),
+        note: a.note.clone(),
+        error: a.error.clone(),
+        attempts: u32::try_from(a.attempts).unwrap_or(0),
+        updated_at: ts_opt(Some(a.updated_at)),
+        device_name: a.device_name.clone(),
+        serial: a.serial.clone(),
+        ..Default::default()
+    }
+}
+
+/// The `(device, item)` of a page token, or `None` for the first page. A token this server did not give is a 400.
+fn cursor_pair(token: &str) -> Result<Option<(String, String)>, ConnectError> {
+    let Some(text) = decode_token(token)? else { return Ok(None) };
+    match text.split_once('\u{1f}') {
+        Some((d, i)) if !d.is_empty() && !i.is_empty() => Ok(Some((d.to_owned(), i.to_owned()))),
+        _ => Err(ConnectError::invalid_argument("cursor is not one this server gave")),
+    }
+}
+
+/// The `(blueprint, device, item)` of a page token, or `None` for the first page.
+fn cursor_triple(token: &str) -> Result<Option<(String, String, String)>, ConnectError> {
+    let Some(text) = decode_token(token)? else { return Ok(None) };
+    let parts: Vec<&str> = text.split('\u{1f}').collect();
+    match parts.as_slice() {
+        [b, d, i] if !b.is_empty() && !d.is_empty() && !i.is_empty() => Ok(Some(((*b).to_owned(), (*d).to_owned(), (*i).to_owned()))),
+        _ => Err(ConnectError::invalid_argument("cursor is not one this server gave")),
     }
 }
 
@@ -525,5 +716,64 @@ impl pb::CatalogService for Catalogs {
         need(request.id, "id")?;
         self.0.app.delete_override(request.id, &actor(&ctx)).await.map_err(connect_err)?;
         Response::ok(pb::DeleteOverrideResponse::default())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Declarative management for a product
+// ---------------------------------------------------------------------------------------------------------------
+
+pub(crate) struct Ddms(pub Arc<Shared>);
+
+fn sync_pb(s: &fc_app::DdmSyncState) -> pb::DdmSyncState {
+    pb::DdmSyncState {
+        token: s.token.clone().unwrap_or_default(),
+        updated_at: ts_opt(s.updated_at),
+        notified_token: s.notified_token.clone().unwrap_or_default(),
+        notified_at: ts_opt(s.notified_at),
+        synced_token: s.synced_token.clone().unwrap_or_default(),
+        synced_at: ts_opt(s.synced_at),
+        ..Default::default()
+    }
+}
+
+#[allow(refining_impl_trait)]
+impl pb::DdmService for Ddms {
+    async fn coverage(&self, _ctx: RequestContext, _request: ServiceRequest<'_, pb::DdmCoverageRequest>) -> ServiceResult<pb::DdmCoverage> {
+        let c = self.0.app.ddm_coverage().await.map_err(connect_err)?;
+        Response::ok(pb::DdmCoverage {
+            items: c
+                .items
+                .into_iter()
+                .map(|i| pb::DdmCoverageItem {
+                    blueprint: i.blueprint,
+                    item: i.item,
+                    kind: i.kind,
+                    delivery: i.delivery,
+                    payload_json: i.payloads.iter().map(serde_json::Value::to_string).collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            applications_by_delivery: c
+                .applications_by_delivery
+                .into_iter()
+                .map(|d| pb::DdmDeliveryCount { kind: d.kind, delivery: d.delivery, state: d.state, count: d.count, ..Default::default() })
+                .collect(),
+            profile_payloads_with_native_declarations: c.profile_payloads_with_native_declarations,
+            ..Default::default()
+        })
+    }
+
+    async fn device_state(&self, _ctx: RequestContext, request: ServiceRequest<'_, pb::DdmDeviceStateRequest>) -> ServiceResult<pb::DdmDeviceState> {
+        need(request.enrollment_id, "enrollment_id")?;
+        let d = self.0.app.ddm_device_state(&EnrollmentId(request.enrollment_id.to_owned())).await.map_err(connect_err)?;
+        Response::ok(pb::DdmDeviceState {
+            declarations_json: d.declarations.as_ref().map(|v| serde_json::Value::Array(v.clone()).to_string()).unwrap_or_default(),
+            sync: d.sync.as_ref().map(sync_pb).into(),
+            status_json: d.status.as_ref().map(serde_json::Value::to_string).unwrap_or_default(),
+            status_items_json: d.status_items.as_ref().map(serde_json::Value::to_string).unwrap_or_default(),
+            status_at: ts_opt(d.status_at),
+            ..Default::default()
+        })
     }
 }

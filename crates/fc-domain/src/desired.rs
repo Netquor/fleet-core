@@ -329,12 +329,20 @@ pub fn compute(f: &DeviceFacts, blueprints: &[&Blueprint], env: &Env<'_>) -> Com
                             c.outcomes.push(o);
                             per_item.push((c.outcomes.len() - 1, decls, asset_refs(payload)));
                         }
-                        ItemSpec::Asset { declaration_type, payload } => {
+                        ItemSpec::Asset { declaration_type, payload, asset_data, content_type } => {
                             if let Err(why) = env.schemas.declaration_gate(f, declaration_type) {
                                 c.outcomes.push(outcome(bp, it, OutcomeState::NotApplicable, why, &hash));
                                 continue;
                             }
-                            let d = Declaration { kind: DeclKind::Asset, ty: declaration_type.clone(), identifier: id.clone(), payload: payload.clone() };
+                            let mut body = payload.clone();
+                            if let Some(data) = asset_data.as_deref().filter(|d| !d.is_empty()) {
+                                if !body.is_object() {
+                                    body = json!({});
+                                }
+                                body["Data"] = json!(data);
+                                body["ContentType"] = json!(content_type.as_deref().unwrap_or_default());
+                            }
+                            let d = Declaration { kind: DeclKind::Asset, ty: declaration_type.clone(), identifier: id.clone(), payload: body };
                             let mut o = outcome(bp, it, OutcomeState::Applies, "", &format!("{hash}|{}", d.token()));
                             o.declaration = id;
                             c.outcomes.push(o);
@@ -717,7 +725,7 @@ mod tests {
     }
 
     fn bp(id: &str, priority: i32, items: Vec<Item>) -> Blueprint {
-        Blueprint { id: id.into(), name: id.into(), description: String::new(), enabled: true, priority, items, status_items: vec![], keep_on_leave: false, revision: 1, rollout_at: 0 }
+        Blueprint { id: id.into(), name: id.into(), description: String::new(), enabled: true, priority, items, status_items: vec![], keep_on_leave: false, revision: 1, rollout_at: 0, scope: None, rings: vec![] }
     }
 
     fn decl(id: &str, ty: &str, payload: Value) -> Item {
@@ -871,7 +879,7 @@ mod tests {
     fn a_configuration_that_needs_an_asset_follows_the_asset() {
         let set = small_set();
         let rel = Catalog::default();
-        let asset = |ty: &str| Item { id: "cred".into(), name: String::new(), spec: ItemSpec::Asset { declaration_type: ty.into(), payload: json!({"Reference": {}}) } };
+        let asset = |ty: &str| Item { id: "cred".into(), name: String::new(), spec: ItemSpec::Asset { declaration_type: ty.into(), payload: json!({"Reference": {}}), asset_data: None, content_type: None } };
         let cfg = decl("acct", "com.apple.configuration.cfg", json!({"Credential": "$asset:cred"}));
         let fine = bp("b", 0, vec![asset("com.apple.asset.fine"), cfg.clone()]);
         let c = compute(&ios("17.0"), &[&fine], &env(&set, &rel));

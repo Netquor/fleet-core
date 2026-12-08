@@ -26,6 +26,7 @@ use base64::Engine;
 use fc_domain::blueprint::Blueprint;
 use fc_domain::desired::{deterministic_uuid, reconcile_device, Applied, Env, Install, Reconciled};
 use fc_domain::plist_value::Value as Plist;
+use fc_domain::rule::{Facts as ScopeFacts, Rule};
 use fc_domain::{Command, EnrollmentId, Event, EventKind};
 use fc_store::desired::{self as store, BodyWrite, JobRow, Progress, StateWrite};
 use fc_store::{blueprints, push};
@@ -171,7 +172,7 @@ impl App {
         store::lock_devices(tx, ids).await?;
         let inputs = store::inputs(tx, ids).await?;
         // Blueprints this batch needs that are not held at their current revision.
-        let stale: BTreeSet<String> = inputs.devices.iter().flat_map(|d| d.blueprints.iter()).filter(|(id, rev)| cache.held.get(id).is_none_or(|b| b.revision < *rev)).map(|(id, _)| id.clone()).collect();
+        let stale: BTreeSet<String> = inputs.devices.iter().flat_map(|d| d.blueprints.iter().chain(d.scoped.iter())).filter(|(id, rev)| cache.held.get(id).is_none_or(|b| b.revision < *rev)).map(|(id, _)| id.clone()).collect();
         if !stale.is_empty() {
             let ids: Vec<String> = stale.into_iter().collect();
             for row in blueprints::get_many(tx, &ids).await? {
@@ -187,7 +188,33 @@ impl App {
         let mut plans: HashMap<String, Reconciled> = HashMap::new();
         let mut old_tokens: HashMap<String, String> = HashMap::new();
         for d in &inputs.devices {
-            let bps: Vec<&Blueprint> = d.blueprints.iter().filter_map(|(id, _)| cache.held.get(id)).map(|b| &**b).collect();
+            let facts = ScopeFacts {
+                platform: d.facts.platform.map(|p| p.as_str()),
+                model: d.facts.model.as_deref(),
+                serial: d.facts.serial_number.as_deref(),
+                name: Some(d.device_name.as_str()).filter(|n| !n.is_empty()),
+                enroll_type: d.facts.kind.as_str(),
+                os_version: d.facts.os_version.as_deref(),
+                groups: &d.groups,
+            };
+            let mut ids: Vec<&str> = d.blueprints.iter().map(|(id, _)| id.as_str()).collect();
+            for (id, _) in &d.scoped {
+                if ids.contains(&id.as_str()) {
+                    continue;
+                }
+                let matches = cache.held.get(id).and_then(|b| b.scope.as_ref()).and_then(|s| Rule::parse(s).ok().flatten()).is_some_and(|r| r.matches(&facts));
+                if matches {
+                    ids.push(id);
+                }
+            }
+            // A staged rollout holds a device back until its ring's turn: a device outside every ring is never reached.
+            // The database's clock decides, because `rollout_at` was written with it.
+            let bps: Vec<&Blueprint> = ids
+                .into_iter()
+                .filter_map(|id| cache.held.get(id))
+                .filter(|b| b.rolled_out(&d.facts.id, inputs.now))
+                .map(|b| &**b)
+                .collect();
             let had_state = d.state.is_some();
             if bps.is_empty() && !had_state {
                 out.unchanged += 1;
@@ -533,6 +560,28 @@ impl App {
         Ok(Some(out))
     }
 
+    /// Queues a job for every blueprint whose next ring became due, so the devices in it are looked at then. The due
+    /// boundaries are claimed in one statement, so two instances never queue the same one. Returns how many were due.
+    pub async fn reconcile_ring_round(&self) -> Result<usize> {
+        let ids = {
+            let mut c = self.acquire().await?;
+            blueprints::due_rings(&mut c, 100).await?
+        };
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.begin().await?;
+        for (id, _) in &ids {
+            if let Some(row) = blueprints::get(&mut tx, id).await? {
+                blueprints::schedule_next_ring(&mut tx, id).await?;
+                self.create_job(&mut tx, &format!("ring of blueprint {:?} due", row.blueprint.name), "ring", &[Target::All], false).await?;
+            }
+        }
+        tx.commit().await?;
+        self.inner.reconcile_wake.notify_waiters();
+        Ok(ids.len())
+    }
+
     /// Runs the reconciler until nothing is left to do: every queued job and every dirty enrollment. For tests and tools
     /// that do not run the workers.
     pub async fn reconcile_until_idle(&self) -> Result<ReconcileRound> {
@@ -567,10 +616,13 @@ impl App {
     /// Looks again at everything a blueprint is assigned to. `retry_failed` also sends again what failed with unchanged content.
     pub async fn reconcile_blueprint(&self, id: &str, retry_failed: bool, actor: &str) -> Result<ReconcileJob> {
         let mut tx = self.begin().await?;
-        if blueprints::get(&mut tx, id).await?.is_none() {
-            return Err(AppError::NotFound(format!("blueprint {id}")));
-        }
-        let targets = self.blueprint_targets(&mut tx, id).await?;
+        let bp = blueprints::get(&mut tx, id).await?.ok_or_else(|| AppError::NotFound(format!("blueprint {id}")))?;
+        // A scope rule reaches devices no assignment names: look at every device channel then.
+        let targets = if bp.blueprint.scope.is_some() {
+            vec![Target::All]
+        } else {
+            self.blueprint_targets(&mut tx, id).await?
+        };
         let job = self.create_job(&mut tx, "reconcile requested", actor, &targets, retry_failed).await?;
         tx.commit().await?;
         self.inner.reconcile_wake.notify_waiters();
@@ -615,6 +667,9 @@ impl App {
             supervised,
         };
         if facts == store::FactsUpdate::default() {
+            // A device whose facts are not known yet may still be in a blueprint's scope: a rule that tests nothing it
+            // knows can match it, so it is looked at when a scope exists.
+            store::mark_dirty_if_scoped(tx, &[id.to_owned()]).await?;
             return Ok(false);
         }
         let changed = store::set_facts(tx, id, &facts).await?;
@@ -678,6 +733,7 @@ enum Step {
 /// The workers: one takes jobs, the other the dirty enrollments. They are separate so a job of a million devices does not
 /// hold up the one device a person just added to a group.
 pub(crate) async fn reconcile_job_loop(app: App, mut rx: watch::Receiver<bool>) {
+    let mut last_ring = Instant::now();
     loop {
         let did = match app.reconcile_job_round(Some(&mut rx)).await {
             Ok(Some(_)) => true,
@@ -692,6 +748,15 @@ pub(crate) async fn reconcile_job_loop(app: App, mut rx: watch::Receiver<bool>) 
         }
         if did {
             continue;
+        }
+        // A staged rollout becomes due on a clock, not on a change: look for a boundary at most every few seconds.
+        if last_ring.elapsed() >= Duration::from_secs(5) {
+            last_ring = Instant::now();
+            match app.reconcile_ring_round().await {
+                Ok(n) if n > 0 => continue,
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "a ring could not be looked at"),
+            }
         }
         let poll = Duration::from_millis(app.settings().get_i64("desired.poll_interval_ms").unwrap_or(2000).max(50) as u64);
         tokio::select! {

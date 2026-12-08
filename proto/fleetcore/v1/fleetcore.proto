@@ -4,6 +4,8 @@ syntax = "proto3";
 
 package fleetcore.v1;
 
+option go_package = "fleet-core/gen/go/fleetcore/v1/fleetcore;fleetcorev1";
+
 import "google/protobuf/timestamp.proto";
 
 service CommandService {
@@ -117,6 +119,13 @@ message QueueSummaryResponse {
   uint64 pending = 1;
   uint64 stale = 2;
   repeated string stale_enrollment_ids = 3;
+  // Unanswered commands per enrollment (state queued only: a NotNow answer is not pending), in one call.
+  repeated EnrollmentPending pending_by_enrollment = 4;
+}
+
+message EnrollmentPending {
+  string enrollment_id = 1;
+  uint64 pending = 2;
 }
 
 enum EnrollmentKind {
@@ -1106,6 +1115,9 @@ message Group {
   google.protobuf.Timestamp created_at = 7;
   string created_by = 8;
   google.protobuf.Timestamp updated_at = 9;
+  // A product's rule for a group it computes, as JSON. Kept and returned; fleetcore does not evaluate it (membership is
+  // pushed through ChangeMembers).
+  string rule_json = 10;
 }
 
 message CreateGroupRequest {
@@ -1113,6 +1125,9 @@ message CreateGroupRequest {
   string description = 2;
   GroupKind kind = 3;
   string external_ref = 4;
+  // The caller's id; empty: the engine assigns one.
+  string id = 5;
+  string rule_json = 6;
 }
 
 message GetGroupRequest {
@@ -1136,6 +1151,8 @@ message UpdateGroupRequest {
   string name = 2;
   string description = 3;
   string external_ref = 4;
+  // Replaces the stored rule; empty clears it.
+  string rule_json = 5;
 }
 
 message DeleteGroupRequest {
@@ -1194,6 +1211,22 @@ service BlueprintService {
   rpc ListAssignments(ListAssignmentsRequest) returns (ListAssignmentsResponse);
   // How many enrollments a change would make the reconciler look at, before it is made. Writes nothing.
   rpc DryRun(DryRunRequest) returns (DryRunResponse);
+  // Every saved revision, newest first. The history outlives the blueprint.
+  rpc ListRevisions(ListBlueprintRevisionsRequest) returns (ListBlueprintRevisionsResponse);
+  // One saved revision, whole. Works after the blueprint was deleted.
+  rpc GetRevision(GetBlueprintRevisionRequest) returns (Blueprint);
+  // Saves one past revision as the next revision.
+  rpc Rollback(RollbackBlueprintRequest) returns (Blueprint);
+  // Who a saved blueprint reaches (its scope rule, its assignments and its rings), and when.
+  rpc Preview(PreviewBlueprintRequest) returns (BlueprintPreview);
+  // Who an unsaved draft would reach. Writes nothing; a scope or rings a save would refuse is refused here too.
+  rpc PreviewDraft(PreviewBlueprintDraftRequest) returns (BlueprintPreview);
+  // The Platform SSO presets a `platform_sso` item may name, with the JSON Schema of their parameters.
+  rpc Presets(PresetsRequest) returns (PresetsResponse);
+  // One blueprint's items on every device, a page at a time, ordered by device and item.
+  rpc ListApplications(ListBlueprintApplicationsRequest) returns (BlueprintApplicationsResponse);
+  // Every blueprint's items in one state, ordered by blueprint, device and item.
+  rpc FindApplications(FindBlueprintApplicationsRequest) returns (BlueprintApplicationsResponse);
 }
 
 enum BlueprintItemKind {
@@ -1245,6 +1278,9 @@ message BlueprintItem {
   string attributes_json = 21;
   bool remove_on_unenroll = 22;
   bool prevent_backup = 23;
+  // An asset's binary data, as base64, and its media type.
+  string asset_data = 24;
+  string content_type = 25;
 }
 
 message Blueprint {
@@ -1268,6 +1304,10 @@ message Blueprint {
   string created_by = 12;
   google.protobuf.Timestamp updated_at = 13;
   string updated_by = 14;
+  // The scope rule as JSON; empty when the blueprint reaches only what it is assigned to. "{}" reaches every device.
+  string scope_json = 15;
+  // The staged rollout as JSON: [{"name": "...", "percent": 50, "after_seconds": 0}].
+  string rings_json = 16;
 }
 
 message CreateBlueprintRequest {
@@ -1278,6 +1318,10 @@ message CreateBlueprintRequest {
   repeated BlueprintItem items = 5;
   repeated string status_items = 6;
   bool keep_on_leave = 7;
+  // The caller's id; empty: the engine assigns one. A duplicate is refused with already_exists.
+  string id = 8;
+  string scope_json = 9;
+  string rings_json = 10;
 }
 
 message GetBlueprintRequest {
@@ -1305,6 +1349,8 @@ message UpdateBlueprintRequest {
   bool keep_on_leave = 8;
   // Refuse the update if the blueprint is not at this revision (0: do not check).
   int64 expected_revision = 9;
+  string scope_json = 10;
+  string rings_json = 11;
 }
 
 message UpdateBlueprintResponse {
@@ -1385,6 +1431,120 @@ message DryRunResponse {
   int64 exact = 3;
   uint32 groups = 4;
   uint32 enrollments = 5;
+}
+
+message BlueprintRevision {
+  int64 revision = 1;
+  google.protobuf.Timestamp updated_at = 2;
+  string updated_by = 3;
+  // How many items the revision held.
+  int32 items = 4;
+}
+
+message ListBlueprintRevisionsRequest {
+  string id = 1;
+  // 1 to 1000; the engine's default is 50.
+  uint32 limit = 2;
+}
+
+message ListBlueprintRevisionsResponse {
+  repeated BlueprintRevision revisions = 1;
+}
+
+message GetBlueprintRevisionRequest {
+  string id = 1;
+  int64 revision = 2;
+}
+
+message RollbackBlueprintRequest {
+  string id = 1;
+  int64 revision = 2;
+}
+
+message BlueprintPreview {
+  int64 devices_in_scope = 1;
+  // Up to 20 devices, in id order.
+  repeated PreviewDevice sample = 2;
+  // "immediately", "after <seconds>s" or "not reached" -> how many devices.
+  map<string, int64> rollout = 3;
+}
+
+message PreviewDevice {
+  string id = 1;
+  string serial = 2;
+  string name = 3;
+  string platform = 4;
+}
+
+message PreviewBlueprintRequest {
+  string id = 1;
+}
+
+message PreviewBlueprintDraftRequest {
+  // Seeds the rings' device buckets: pass the id of the blueprint being edited.
+  string id = 1;
+  string scope_json = 2;
+  string rings_json = 3;
+  // Accepted and not looked at: only the scope and the rings decide reach.
+  repeated BlueprintItem items = 4;
+}
+
+message PresetsRequest {}
+
+message PresetsResponse {
+  repeated PlatformSsoPreset presets = 1;
+}
+
+message PlatformSsoPreset {
+  string name = 1;
+  string title = 2;
+  string note = 3;
+  // A JSON Schema in which every parameter is a required, non-empty string.
+  string parameters_json = 4;
+}
+
+message BlueprintApplication {
+  string device = 1;
+  string blueprint = 2;
+  string item = 3;
+  string kind = 4;
+  // A profile's PayloadIdentifier, when the item is a profile.
+  string identifier = 5;
+  // "profile" or "declarative".
+  string delivery = 6;
+  // pending | applied | failed | removing | not_applicable | licensing
+  string state = 7;
+  string note = 8;
+  string error = 9;
+  uint32 attempts = 10;
+  google.protobuf.Timestamp updated_at = 11;
+  string device_name = 12;
+  string serial = 13;
+}
+
+message ApplicationQuery {
+  // One of the states above; empty: any.
+  string state = 1;
+  // Literal text, case-insensitive, in the device id, item id, identifier, error or note.
+  string q = 2;
+  uint32 limit = 3;
+  string cursor = 4;
+  // Narrows FindApplications to one blueprint.
+  string blueprint = 5;
+}
+
+message ListBlueprintApplicationsRequest {
+  string id = 1;
+  ApplicationQuery query = 2;
+}
+
+message FindBlueprintApplicationsRequest {
+  ApplicationQuery query = 1;
+}
+
+message BlueprintApplicationsResponse {
+  repeated BlueprintApplication applications = 1;
+  string next_page_token = 2;
 }
 
 service ReconcileService {
@@ -1548,6 +1708,65 @@ message ComplianceCounts {
 message RequestComplianceRollupRequest {}
 
 message RequestComplianceRollupResponse {}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Declarative management, for a product that shows what the engine delivers and how a device stands with it.
+// ---------------------------------------------------------------------------------------------------------------
+
+service DdmService {
+  // Every item of every enabled blueprint, and how applications stand by kind, delivery and state.
+  rpc Coverage(DdmCoverageRequest) returns (DdmCoverage);
+  // One device's declarations, how in step it is, and what it last reported.
+  rpc DeviceState(DdmDeviceStateRequest) returns (DdmDeviceState);
+}
+
+message DdmCoverageRequest {}
+
+message DdmCoverageItem {
+  string blueprint = 1;
+  string item = 2;
+  string kind = 3;
+  // "declarative", "profile", or empty for an item that is neither.
+  string delivery = 4;
+  // The payloads the item delivers, as JSON objects.
+  repeated string payload_json = 5;
+}
+
+message DdmDeliveryCount {
+  string kind = 1;
+  string delivery = 2;
+  string state = 3;
+  int64 count = 4;
+}
+
+message DdmCoverage {
+  repeated DdmCoverageItem items = 1;
+  repeated DdmDeliveryCount applications_by_delivery = 2;
+  int64 profile_payloads_with_native_declarations = 3;
+}
+
+message DdmDeviceStateRequest {
+  string enrollment_id = 1;
+}
+
+message DdmSyncState {
+  string token = 1;
+  google.protobuf.Timestamp updated_at = 2;
+  string notified_token = 3;
+  google.protobuf.Timestamp notified_at = 4;
+  string synced_token = 5;
+  google.protobuf.Timestamp synced_at = 6;
+}
+
+message DdmDeviceState {
+  // The declarations the device holds: [{"kind": "...", "identifier": "...", "serverToken": "..."}]. Empty when none.
+  string declarations_json = 1;
+  DdmSyncState sync = 2;
+  // The device's latest report of its declarations and of its status items, as JSON objects.
+  string status_json = 3;
+  string status_items_json = 4;
+  google.protobuf.Timestamp status_at = 5;
+}
 
 service CatalogService {
   rpc GetSchemaStatus(GetSchemaStatusRequest) returns (SchemaStatus);

@@ -15,6 +15,10 @@ pub enum AppError {
     /// The request is malformed or breaks a protocol rule (400, `invalid_argument`).
     #[error("{0}")]
     Invalid(String),
+    /// The request is well-formed but cannot be stored: a rule that cannot be understood, a rollout that cannot exist,
+    /// a declaration with no object (422, `invalid_argument` with the `unprocessable` marker and the HTTP status 422).
+    #[error("{0}")]
+    Unprocessable(String),
     /// The server is not set up for this yet: a setting is missing, or there is no push certificate or authority
     /// (503, `failed_precondition`). The message says what to do and is safe to show.
     #[error("{0}")]

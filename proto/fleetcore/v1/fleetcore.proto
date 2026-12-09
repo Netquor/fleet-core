@@ -55,6 +55,9 @@ message EnqueueRequest {
   bool no_push = 3;
   // A retry with the same key answers what the first call answered and queues nothing.
   string idempotency_key = 4;
+  // Fleet's own reason for the command (for example "inventory", "deployment:<id>"), opaque to the engine,
+  // stored with the command and echoed on its result so a consumer does not need a second table to know why it was sent.
+  string correlation_id = 5;
 }
 
 message EnqueueResponse {
@@ -94,6 +97,8 @@ message QueuedCommand {
   google.protobuf.Timestamp answered_at = 6;
   // The device's report plist; only when asked for.
   bytes result = 7;
+  // The caller's correlation id, as sent with the command.
+  string correlation_id = 8;
 }
 
 message ListQueueRequest {
@@ -237,6 +242,16 @@ message Event {
   string payload_json = 5;
   // The device's plist, whole, when there is one.
   bytes raw = 6;
+  // On command_result: the command's RequestType, so a consumer does not need a command table to read the answer.
+  string request_type = 7;
+  // On command_result: the caller's correlation id, echoed from EnqueueRequest.
+  string correlation_id = 8;
+  // On command_result: the engine's typed result (JSON), when commands.typed_results typed it.
+  string result_json = 9;
+  // On command_result: the engine's typed error (JSON), when the answer was an error.
+  string error_json = 10;
+  // On enrollment events: how the device enrolled (link, ADE, account-driven, invite) as JSON, from EnrollmentOriginService.
+  string origin_json = 11;
 }
 
 message EventBatch {

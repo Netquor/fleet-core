@@ -188,7 +188,7 @@ fn token_msg(token: &[u8], unlock: Option<&[u8]>) -> CheckIn {
 }
 
 fn cmd(uuid: &str) -> Command {
-    Command { uuid: uuid.into(), request_type: "DeviceInformation".into(), payload: format!("plist-{uuid}").into_bytes(), queries: Vec::new() }
+    Command { uuid: uuid.into(), request_type: "DeviceInformation".into(), payload: format!("plist-{uuid}").into_bytes(), queries: Vec::new(), correlation_id: String::new() }
 }
 
 fn report(status: ReportStatus, uuid: Option<&str>) -> CommandReport {
@@ -276,14 +276,16 @@ async fn the_life_of_a_device() {
         kinds,
         ["authenticate", "token_update", "token_update", "idle", "command_result", "command_result", "command_result", "command_result", "checkout"]
     );
-    use serde_json::json;
     assert_eq!(evs[0].2.as_deref(), Some(&b"auth"[..]));
-    assert_eq!(evs[1].1, json!({ "first": true }));
+    assert_eq!(evs[1].1["first"], true);
+    assert!(evs[1].1["last_seen_at"].is_i64());
     assert_eq!(evs[1].2, None, "a TokenUpdate with an unlock token carries no raw plist");
-    assert_eq!(evs[2].1, json!({ "first": false }));
+    assert_eq!(evs[2].1["first"], false);
+    assert!(evs[2].1["last_seen_at"].is_i64());
     assert_eq!(evs[2].2.as_deref(), Some(&b"tu2"[..]));
     assert_eq!(evs[3].2.as_deref(), Some(&b"report-Idle-"[..]));
-    assert_eq!(evs[5].1, json!({ "command_uuid": c1, "status": "Acknowledged", "request_type": "DeviceInformation" }));
+    assert_eq!((evs[5].1["command_uuid"].as_str(), evs[5].1["status"].as_str(), evs[5].1["request_type"].as_str(), evs[5].1["correlation_id"].as_str()), (Some(c1.as_str()), Some("Acknowledged"), Some("DeviceInformation"), Some("")));
+    assert!(evs[5].1["last_seen_at"].is_i64());
     assert_eq!(evs[6].1["status"], "NotNow");
     assert_eq!(evs[7].1["status"], "Error");
     assert_eq!(evs[7].2.as_deref(), q[0].result.as_deref());

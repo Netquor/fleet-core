@@ -28,7 +28,7 @@ pub fn user(device: &str, user: &str) -> Resolved {
 }
 
 pub fn command(uuid: &str) -> Command {
-    Command { uuid: uuid.into(), request_type: "DeviceInformation".into(), payload: format!("plist-{uuid}").into_bytes(), queries: Vec::new() }
+    Command { uuid: uuid.into(), request_type: "DeviceInformation".into(), payload: format!("plist-{uuid}").into_bytes(), queries: Vec::new(), correlation_id: String::new() }
 }
 
 /// Inserts bare enrollments in one statement.

@@ -416,12 +416,14 @@ impl App {
             supervise("catalog", &app, &rx, crate::catalog::catalog_loop),
             supervise("reconcile-jobs", &app, &rx, crate::desired::reconcile_job_loop),
             supervise("reconcile-dirty", &app, &rx, crate::desired::reconcile_dirty_loop),
+            supervise("group-recompute", &app, &rx, crate::groups::group_recompute_loop),
             supervise("compliance", &app, &rx, crate::compliance::compliance_loop),
             supervise("workflows", &app, &rx, crate::workflows::workflow_loop),
             supervise("apps-licenses", &app, &rx, crate::apps::apps_license_loop),
             supervise("apps-events", &app, &rx, crate::apps::apps_event_loop),
             supervise("apps-sync", &app, &rx, crate::apps::apps_sync_loop),
             supervise("repush", &app, &rx, repush_loop),
+            supervise("inventory", &app, &rx, crate::inventory::inventory_loop),
         ];
         Background { app: self.clone(), stop: tx, handles }
     }

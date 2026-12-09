@@ -1,11 +1,12 @@
 //! Groups and their members. Membership changes are set-based: one statement for any number of ids.
 
 use crate::error::conflict_if_unique;
-use crate::{Result, StoreError};
+use crate::{secs, Result, StoreError};
 use fc_domain::group::GroupKind;
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row};
+use std::time::Duration;
 use time::OffsetDateTime;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,7 +16,8 @@ pub struct GroupRow {
     pub description: String,
     pub kind: GroupKind,
     pub external_ref: String,
-    /// A product's rule for a group it computes. fleetcore stores it and does not evaluate it: membership is pushed.
+    /// The group's rule. fleetcore evaluates it for a dynamic group; for a computed group it is kept for the product that
+    /// pushes the membership.
     pub rule: Option<Value>,
     /// Kept exact by triggers on `group_members`, whatever removes a member.
     pub member_count: i64,
@@ -160,6 +162,126 @@ pub async fn list_members(conn: &mut PgConnection, group: &str, after: Option<&s
         .bind(limit)
         .fetch_all(conn)
         .await?)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Dynamic groups: a rule fleetcore evaluates over the facts it holds
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A group whose membership fleetcore computes from its rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DynamicGroup {
+    pub id: String,
+    pub name: String,
+    /// The rule, as stored (already checked when it was written).
+    pub rule: Value,
+}
+
+/// Whether any group is computed by fleetcore (so a change is worth a full pass over the devices).
+pub async fn any_dynamic(conn: &mut PgConnection) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM groups WHERE kind = 'dynamic')").fetch_one(conn).await?)
+}
+
+/// The groups fleetcore computes, in id order.
+pub async fn dynamic(conn: &mut PgConnection) -> Result<Vec<DynamicGroup>> {
+    let rows = sqlx::query("SELECT id, name, rule FROM groups WHERE kind = 'dynamic' AND rule IS NOT NULL ORDER BY id").fetch_all(conn).await?;
+    rows.iter()
+        .map(|r| Ok(DynamicGroup { id: r.try_get("id")?, name: r.try_get("name")?, rule: r.try_get("rule")? }))
+        .collect()
+}
+
+/// What a dynamic group's rule is judged by, for one device channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactsRow {
+    pub id: String,
+    /// `fc_domain::EnrollmentKind::as_str`.
+    pub kind: String,
+    pub platform: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub name: String,
+    pub os_version: Option<String>,
+    /// The ids of the groups the device is in now.
+    pub groups: Vec<String>,
+}
+
+/// The facts of these device channels, in id order. Ids that are not device channels are left out.
+pub async fn facts_for(conn: &mut PgConnection, ids: &[String]) -> Result<Vec<FactsRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT e.id, e.kind, e.platform, e.model, e.serial_number, COALESCE(e.device_name, '') AS device_name, e.os_version,
+                COALESCE(g.groups, '{}') AS groups
+         FROM enrollments e
+         LEFT JOIN LATERAL (SELECT array_agg(m.group_id ORDER BY m.group_id) AS groups FROM group_members m WHERE m.enrollment_id = e.id) g ON true
+         WHERE e.id = ANY($1) AND e.parent_id IS NULL
+         ORDER BY e.id",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(FactsRow {
+                id: r.try_get("id")?,
+                kind: r.try_get("kind")?,
+                platform: r.try_get("platform")?,
+                model: r.try_get("model")?,
+                serial: r.try_get("serial_number")?,
+                name: r.try_get("device_name")?,
+                os_version: r.try_get("os_version")?,
+                groups: r.try_get("groups")?,
+            })
+        })
+        .collect()
+}
+
+/// Marks these enrollments to have their dynamic-group membership worked out again, in one statement.
+pub async fn mark_recompute(conn: &mut PgConnection, ids: &[String]) -> Result<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    Ok(sqlx::query(
+        "INSERT INTO group_recompute (enrollment_id) SELECT DISTINCT id FROM unnest($1::text[]) AS id ORDER BY id
+         ON CONFLICT (enrollment_id) DO UPDATE SET queued_at = now(), claimed_until = NULL",
+    )
+    .bind(ids)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
+/// Claims up to `limit` enrollments to work out, for `lease`; a claim that is not finished expires and is taken again.
+pub async fn claim_recompute(conn: &mut PgConnection, limit: i64, lease: Duration) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "WITH c AS (
+             SELECT enrollment_id FROM group_recompute
+             WHERE claimed_until IS NULL OR claimed_until < now()
+             ORDER BY queued_at LIMIT $1 FOR UPDATE SKIP LOCKED
+         ), u AS (
+             UPDATE group_recompute g SET claimed_until = now() + make_interval(secs => $2::float8)
+             FROM c WHERE g.enrollment_id = c.enrollment_id RETURNING g.enrollment_id
+         )
+         SELECT enrollment_id FROM u ORDER BY enrollment_id",
+    )
+    .bind(limit)
+    .bind(secs(lease))
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Removes the claims of enrollments a batch handled. Returns how many rows were removed.
+pub async fn finish_recompute(conn: &mut PgConnection, ids: &[String]) -> Result<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    Ok(sqlx::query("DELETE FROM group_recompute WHERE enrollment_id = ANY($1)").bind(ids).execute(conn).await?.rows_affected())
+}
+
+/// How many enrollments wait to have their membership worked out.
+pub async fn recompute_count(conn: &mut PgConnection) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT count(*) FROM group_recompute").fetch_one(conn).await?)
 }
 
 /// The groups an enrollment is in.

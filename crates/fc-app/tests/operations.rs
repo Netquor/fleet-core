@@ -261,6 +261,7 @@ async fn rig() -> Rig {
         "DELETE FROM command_queue",
         "DELETE FROM commands WHERE uuid LIKE 'FC%' OR uuid LIKE 'OP-%' OR uuid ~ '^[0-9A-F]{8}-[0-9A-F]{4}-4'",
         "DELETE FROM enrollments WHERE id LIKE 'op-%'",
+        "DELETE FROM enrollments WHERE id LIKE '0inv-%'",
         "DELETE FROM leases WHERE name LIKE 'apps-sync:%'",
         "DELETE FROM settings",
     ] {
@@ -376,7 +377,7 @@ fn ids(v: &[String]) -> Vec<EnrollmentId> {
 }
 
 fn typed(command: TypedCommand, target: CommandTarget) -> TypedRequest {
-    TypedRequest { command, target, no_push: false, idempotency_key: None, actor: "tester".into() }
+    TypedRequest { command, target, no_push: false, idempotency_key: None, correlation_id: String::new(), actor: "tester".into() }
 }
 
 fn custom(name: &str, steps: Vec<StepSpec>, target: CommandTarget) -> StartRequest {
@@ -521,13 +522,20 @@ async fn answers_to_the_common_commands_are_read_into_typed_results_and_a_secret
     let r = rig().await;
     let d = "op-r-1";
     r.device(d, "iPhone15,2", Some(true)).await;
-    let out = r.app.enqueue_typed(typed(TypedCommand::DeviceInformation { queries: vec!["OSVersion".into(), "IsSupervised".into()] }, CommandTarget::Enrollments(ids(&[d.into()])))).await.unwrap();
+    let out = r
+        .app
+        .enqueue_typed(TypedRequest { correlation_id: "deployment:42".into(), ..typed(TypedCommand::DeviceInformation { queries: vec!["OSVersion".into(), "IsSupervised".into()] }, CommandTarget::Enrollments(ids(&[d.into()]))) })
+        .await
+        .unwrap();
     let c = r.idle(d).await.unwrap();
     assert_eq!(c.uuid, out.command_uuid);
     r.answer(d, &c.uuid, "Acknowledged", "<key>QueryResponses</key><dict><key>OSVersion</key><string>18.2</string><key>IsSupervised</key><true/></dict>").await;
     let e = r.events("command_result", d).await;
     assert_eq!((e[0].0["result"]["type"].as_str(), e[0].0["result"]["responses"]["OSVersion"].as_str(), e[0].0["result"]["responses"]["IsSupervised"].as_bool()), (Some("device_information"), Some("18.2"), Some(true)));
     assert!(e[0].1.as_ref().is_some_and(|raw| String::from_utf8_lossy(raw).contains("QueryResponses")), "the raw answer is in the event too");
+    // The answer says which command it was and why it was sent, and when the device was last seen.
+    assert_eq!((e[0].0["request_type"].as_str(), e[0].0["correlation_id"].as_str()), (Some("DeviceInformation"), Some("deployment:42")));
+    assert!(e[0].0["last_seen_at"].is_i64());
 
     // A list is renamed; a failure says why in a line.
     r.app.enqueue_typed(typed(TypedCommand::ProfileList { managed_only: false }, CommandTarget::Enrollments(ids(&[d.into()])))).await.unwrap();
@@ -552,7 +560,7 @@ async fn answers_to_the_common_commands_are_read_into_typed_results_and_a_secret
     // A command whose answer is a secret, sent by hand (a raw plist through the older call): the secret is not kept.
     let raw_cmd = fc_domain::typed::TypedCommand::ActivationLockBypassCode.build().unwrap().plist("OP-RAW-1");
     let payload = fc_apple::encode_xml(&raw_cmd).unwrap();
-    r.app.enqueue(Command { uuid: "OP-RAW-1".into(), request_type: "ActivationLockBypassCode".into(), payload, queries: vec![] }, &[eid(d)], true, None).await.unwrap();
+    r.app.enqueue(Command { uuid: "OP-RAW-1".into(), request_type: "ActivationLockBypassCode".into(), payload, queries: vec![], correlation_id: String::new() }, &[eid(d)], true, None).await.unwrap();
     let c = r.idle(d).await.unwrap();
     r.answer(d, &c.uuid, "Acknowledged", "<key>ActivationLockBypassCode</key><string>SECRET-CODE-1234</string>").await;
     let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT result FROM command_queue WHERE enrollment_id = $1 AND command_uuid = 'OP-RAW-1'").bind(d).fetch_one(&r.pool).await.unwrap();
@@ -1097,4 +1105,37 @@ async fn a_license_assigned_outside_fleetcore_is_found_by_the_sync_and_the_insta
     assert_eq!(r.queue(&ds[0]).await.iter().filter(|c| c.0 == "InstallApplication").count(), 1);
     assert!(r.app.apps_license_round().await.unwrap().is_none(), "the license is in step: no one asks Apple for it");
     assert!(r.apple.calls().is_empty(), "nothing was asked of Apple for a license it already gave");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_queues_inventory_for_a_due_device_once_and_records_the_answer() {
+    let r = rig().await;
+    // Sorts before every other test's ids, so the batch the worker takes first holds it.
+    let d = "0inv-1";
+    r.device(d, "iPhone15,2", Some(true)).await;
+    // A device that has never answered is due; one round queues the five commands, all under the inventory correlation.
+    // The round is asked for directly, so the test does not turn the worker on for the other test binaries' devices.
+    r.app.inventory_round_now().await.unwrap();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.request_type, c.correlation_id FROM command_queue q JOIN commands c ON c.uuid = q.command_uuid
+         WHERE q.enrollment_id = $1 AND q.state = 'queued' ORDER BY c.request_type",
+    )
+    .bind(d)
+    .fetch_all(&r.pool)
+    .await
+    .unwrap();
+    let types: Vec<&str> = rows.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(types, ["CertificateList", "DeviceInformation", "InstalledApplicationList", "ProfileList", "SecurityInfo"]);
+    assert!(rows.iter().all(|(_, c)| c == "inventory"));
+
+    // It is not due again while those wait, so a second round adds nothing for it.
+    r.app.inventory_round_now().await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM command_queue q JOIN commands c ON c.uuid = q.command_uuid WHERE q.enrollment_id = $1 AND c.correlation_id = 'inventory'").bind(d).fetch_one(&r.pool).await.unwrap();
+    assert_eq!(n, 5);
+
+    // An answer moves the next refresh on.
+    let uuid: String = sqlx::query_scalar("SELECT q.command_uuid FROM command_queue q JOIN commands c ON c.uuid = q.command_uuid WHERE q.enrollment_id = $1 AND c.request_type = 'DeviceInformation'").bind(d).fetch_one(&r.pool).await.unwrap();
+    r.answer(d, &uuid, "Acknowledged", "<key>QueryResponses</key><dict><key>OSVersion</key><string>18.2</string></dict>").await;
+    let answered: Option<time::OffsetDateTime> = sqlx::query_scalar("SELECT last_answered_at FROM inventory_state WHERE enrollment_id = $1").bind(d).fetch_one(&r.pool).await.unwrap();
+    assert!(answered.is_some(), "the answer was recorded");
 }

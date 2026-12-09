@@ -27,6 +27,21 @@ pub(crate) fn with_params(payload: &mut serde_json::Value, cert: DeviceCert<'_>)
     }
 }
 
+/// The request time, in the payload as `last_seen_at`, so a consumer of the stream can keep presence current from the
+/// event without a second read. The enrollment's stored `last_seen_at` is written in batches; this is the request itself.
+fn with_seen(payload: &mut serde_json::Value, at: i64) {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("last_seen_at".into(), serde_json::json!(at));
+    }
+}
+
+/// How the enrollment came in, as the certificate records it, in the payload as `origin`.
+fn with_origin(payload: &mut serde_json::Value, origin: Option<&fc_store::certs::Origin>) {
+    if let (Some(o), Some(obj)) = (origin.and_then(|o| o.certificate.as_ref()), payload.as_object_mut()) {
+        obj.insert("origin".into(), o.origin.clone());
+    }
+}
+
 fn event(kind: EventKind, id: &EnrollmentId, payload: serde_json::Value, raw: Option<&[u8]>) -> Event {
     Event { kind, enrollment_id: id.clone(), payload, raw: raw.map(<[u8]>::to_vec) }
 }
@@ -61,7 +76,13 @@ impl App {
                 let mut tx = self.begin().await?;
                 let tally = enrollments::token_update(&mut tx, &who, &info).await?;
                 let raw = if t.unlock_token.is_some() { None } else { Some(raw) };
-                let mut payload = serde_json::json!({ "first": tally == 1 });
+                let first = tally == 1;
+                let mut payload = serde_json::json!({ "first": first });
+                with_seen(&mut payload, self.inner.clock.now().unix_timestamp());
+                if first {
+                    let device = who.parent.as_ref().unwrap_or(&who.id);
+                    with_origin(&mut payload, fc_store::certs::get_origin(&mut tx, device).await?.as_ref());
+                }
                 with_params(&mut payload, cert);
                 self.append_event(&mut tx, &event(EventKind::TokenUpdate, id, payload, raw)).await?;
                 tx.commit().await?;
@@ -71,6 +92,7 @@ impl App {
                 let mut tx = self.begin().await?;
                 if enrollments::checkout(&mut tx, id).await? {
                     let mut payload = serde_json::json!({});
+                    with_seen(&mut payload, self.inner.clock.now().unix_timestamp());
                     with_params(&mut payload, cert);
                     self.append_event(&mut tx, &event(EventKind::Checkout, id, payload, Some(raw))).await?;
                 }
@@ -86,6 +108,7 @@ impl App {
                     return Err(AppError::NotFound(format!("enrollment {id}")));
                 }
                 let mut payload = serde_json::json!({});
+                with_seen(&mut payload, self.inner.clock.now().unix_timestamp());
                 with_params(&mut payload, cert);
                 self.append_event(&mut tx, &event(EventKind::BootstrapToken, id, payload, None)).await?;
                 tx.commit().await?;
@@ -152,6 +175,7 @@ impl App {
             self.note_facts(&mut tx, who.id.as_str(), info.model, info.os_version, None).await?;
         }
         let mut payload = serde_json::json!({});
+        with_seen(&mut payload, self.inner.clock.now().unix_timestamp());
         if who.kind.is_device_channel() {
             cert_auth::replace(&mut tx, device, cert.sha256).await?;
             if let Some(own) = &own {
@@ -159,7 +183,11 @@ impl App {
                 fc_store::certs::bind(&mut tx, cert.sha256, device).await?;
                 payload["link_id"] = serde_json::json!(own.link_id);
             }
+            // The device enrolled (or re-enrolled): its inventory is due now.
+            fc_store::inventory::mark_due(&mut tx, device.as_str()).await?;
         }
+        // How it came in: the link, Apple Business profile or account sign-in the certificate records.
+        with_origin(&mut payload, fc_store::certs::get_origin(&mut tx, device).await?.as_ref());
         with_params(&mut payload, cert);
         self.append_event(&mut tx, &event(EventKind::Authenticate, &who.id, payload, Some(raw))).await?;
         tx.commit().await?;

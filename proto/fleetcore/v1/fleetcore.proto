@@ -252,6 +252,9 @@ message Event {
   string error_json = 10;
   // On enrollment events: how the device enrolled (link, ADE, account-driven, invite) as JSON, from EnrollmentOriginService.
   string origin_json = 11;
+  // The enrollment's last check-in as the engine records it (written in batches; the event's `at` is this request's
+  // time). Lets a consumer keep presence current from the stream without a second read per event.
+  google.protobuf.Timestamp last_seen_at = 12;
 }
 
 message EventBatch {
@@ -1103,8 +1106,9 @@ service GroupService {
   rpc Update(UpdateGroupRequest) returns (Group);
   // Refused while a blueprint is assigned to the group.
   rpc Delete(DeleteGroupRequest) returns (DeleteGroupResponse);
-  // Adds and removes any number of members (up to 50,000 ids a call) in one transaction. This is also how a product that
-  // computes a smart group pushes its membership: fleetcore stores and acts on membership and does not evaluate queries.
+  // Adds and removes any number of members (up to 50,000 ids a call) in one transaction. This is how a product keeps a
+  // computed group up to date. A dynamic group's membership is computed by fleetcore from its rule: this call is refused
+  // for one.
   rpc ChangeMembers(ChangeGroupMembersRequest) returns (ChangeGroupMembersResponse);
   // Keyset paging by enrollment id.
   rpc ListMembers(ListGroupMembersRequest) returns (ListGroupMembersResponse);
@@ -1117,6 +1121,9 @@ enum GroupKind {
   GROUP_KIND_STATIC = 1;
   // Computed by a product, which pushes the membership through ChangeMembers. external_ref names it there.
   GROUP_KIND_COMPUTED = 2;
+  // Computed by fleetcore from the group's rule over the facts it holds (platform, model, serial number, name, enrollment
+  // kind, OS version and group memberships). Membership follows the rule; ChangeMembers is refused.
+  GROUP_KIND_DYNAMIC = 3;
 }
 
 message Group {
@@ -1130,8 +1137,8 @@ message Group {
   google.protobuf.Timestamp created_at = 7;
   string created_by = 8;
   google.protobuf.Timestamp updated_at = 9;
-  // A product's rule for a group it computes, as JSON. Kept and returned; fleetcore does not evaluate it (membership is
-  // pushed through ChangeMembers).
+  // The group's rule as JSON. For GROUP_KIND_DYNAMIC it is required and fleetcore evaluates it; for GROUP_KIND_COMPUTED it
+  // is kept for the product that pushes the membership and is not evaluated.
   string rule_json = 10;
 }
 
@@ -1142,6 +1149,7 @@ message CreateGroupRequest {
   string external_ref = 4;
   // The caller's id; empty: the engine assigns one.
   string id = 5;
+  // The rule as JSON (see Group.rule_json). Required for GROUP_KIND_DYNAMIC.
   string rule_json = 6;
 }
 
@@ -1891,6 +1899,8 @@ message EnqueueTypedRequest {
   bool no_push = 4;
   // A retry with the same key answers what the first call answered and queues nothing.
   string idempotency_key = 5;
+  // Fleet's own reason for the command, opaque to the engine, stored with the command and echoed on its result.
+  string correlation_id = 6;
 }
 
 message EnqueueTypedResponse {

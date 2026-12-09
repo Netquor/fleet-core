@@ -100,7 +100,7 @@ impl App {
             }
             let res = async {
                 let mut tx = self.begin().await?;
-                let mut payload = serde_json::json!({});
+                let mut payload = serde_json::json!({ "last_seen_at": self.inner.clock.now().unix_timestamp() });
                 crate::checkin::with_params(&mut payload, cert);
                 let e = Event { kind: EventKind::Idle, enrollment_id: id.clone(), payload, raw: Some(report.raw.clone()) };
                 self.append_event(&mut tx, &e).await?;
@@ -121,13 +121,24 @@ impl App {
         };
         let status = report.status;
         let mut raw = report.raw;
+        let now = self.inner.clock.now();
         let mut tx = self.begin().await?;
         let mut answered = None;
         let mut workflow_waiting = false;
-        if let Some((current, request_type)) = commands::state_for_update(&mut tx, id, uuid).await? {
+        if let Some((current, request_type, correlation_id)) = commands::state_for_update(&mut tx, id, uuid).await? {
             if let Some(to) = current.after(status) {
                 answered = Some(request_type.clone());
-                let mut payload = serde_json::json!({ "command_uuid": uuid, "status": status_str(status), "request_type": request_type });
+                let mut payload = serde_json::json!({
+                    "command_uuid": uuid,
+                    "status": status_str(status),
+                    "request_type": request_type,
+                    "correlation_id": correlation_id,
+                    "last_seen_at": now.unix_timestamp(),
+                });
+                // An inventory answer moves the device's next refresh on; the command was queued with this correlation.
+                if correlation_id == "inventory" {
+                    self.inventory_answered(&mut tx, id).await?;
+                }
                 // A workflow's command: the workflow is told, a secret in the answer goes to the vault, and the report that is stored
                 // and announced no longer holds it. Any other answer that carries a secret is stored without it too.
                 if uuid.starts_with(fc_domain::workflow::WORKFLOW_UUID_PREFIX) {

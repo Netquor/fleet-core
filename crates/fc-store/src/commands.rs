@@ -16,9 +16,9 @@ fn state(s: &str) -> Result<QueueState> {
 pub async fn enqueue(conn: &mut PgConnection, cmd: &Command, ids: &[EnrollmentId]) -> Result<(u64, Vec<EnrollmentId>)> {
     let row = sqlx::query(
         "WITH c AS (
-             INSERT INTO commands (uuid, request_type, payload) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+             INSERT INTO commands (uuid, request_type, payload, correlation_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING
          ), want AS (
-             SELECT DISTINCT id FROM unnest($4::text[]) AS id
+             SELECT DISTINCT id FROM unnest($5::text[]) AS id
          ), known AS (
              SELECT w.id FROM want w JOIN enrollments e ON e.id = w.id
          ), ins AS (
@@ -32,6 +32,7 @@ pub async fn enqueue(conn: &mut PgConnection, cmd: &Command, ids: &[EnrollmentId
     .bind(&cmd.uuid)
     .bind(&cmd.request_type)
     .bind(&cmd.payload)
+    .bind(&cmd.correlation_id)
     .bind(strs(ids))
     .fetch_one(conn)
     .await?;
@@ -52,13 +53,13 @@ pub async fn next(conn: &mut PgConnection, id: &EnrollmentId, include_not_now: b
              UPDATE command_queue q SET sent_at = now() FROM n
              WHERE q.enrollment_id = $1 AND q.command_uuid = n.command_uuid RETURNING q.command_uuid
          )
-         SELECT c.uuid, c.request_type, c.payload FROM u JOIN commands c ON c.uuid = u.command_uuid",
+         SELECT c.uuid, c.request_type, c.payload, c.correlation_id FROM u JOIN commands c ON c.uuid = u.command_uuid",
     )
     .bind(id.as_str())
     .bind(include_not_now)
     .fetch_optional(conn)
     .await?;
-    row.map(|r| Ok(Command { uuid: r.try_get("uuid")?, request_type: r.try_get("request_type")?, payload: r.try_get("payload")?, queries: Vec::new() }))
+    row.map(|r| Ok(Command { uuid: r.try_get("uuid")?, request_type: r.try_get("request_type")?, payload: r.try_get("payload")?, queries: Vec::new(), correlation_id: r.try_get("correlation_id")? }))
         .transpose()
 }
 
@@ -67,7 +68,7 @@ pub async fn next(conn: &mut PgConnection, id: &EnrollmentId, include_not_now: b
 /// [`mark_sent`], in a batch, when it suits.
 pub async fn peek_next(conn: &mut PgConnection, id: &EnrollmentId, include_not_now: bool) -> Result<Option<Command>> {
     let row = sqlx::query(
-        "SELECT c.uuid, c.request_type, c.payload
+        "SELECT c.uuid, c.request_type, c.payload, c.correlation_id
          FROM (SELECT command_uuid FROM command_queue
                WHERE enrollment_id = $1 AND state IN ('queued', 'not_now') AND (state = 'queued' OR $2)
                ORDER BY (state = 'not_now'), seq LIMIT 1) n
@@ -77,7 +78,7 @@ pub async fn peek_next(conn: &mut PgConnection, id: &EnrollmentId, include_not_n
     .bind(include_not_now)
     .fetch_optional(conn)
     .await?;
-    row.map(|r| Ok(Command { uuid: r.try_get("uuid")?, request_type: r.try_get("request_type")?, payload: r.try_get("payload")?, queries: Vec::new() }))
+    row.map(|r| Ok(Command { uuid: r.try_get("uuid")?, request_type: r.try_get("request_type")?, payload: r.try_get("payload")?, queries: Vec::new(), correlation_id: r.try_get("correlation_id")? }))
         .transpose()
 }
 
@@ -109,11 +110,11 @@ pub async fn mark_sent(conn: &mut PgConnection, sent: &[(EnrollmentId, String)])
     Ok(r.rows_affected())
 }
 
-/// Locks the queue row of a command and returns its state and request type. Call inside a transaction, then
-/// [`finish`].
-pub async fn state_for_update(conn: &mut PgConnection, id: &EnrollmentId, command_uuid: &str) -> Result<Option<(QueueState, String)>> {
+/// Locks the queue row of a command and returns its state, request type and the caller's correlation id. Call inside a
+/// transaction, then [`finish`].
+pub async fn state_for_update(conn: &mut PgConnection, id: &EnrollmentId, command_uuid: &str) -> Result<Option<(QueueState, String, String)>> {
     let row = sqlx::query(
-        "SELECT q.state, c.request_type FROM command_queue q JOIN commands c ON c.uuid = q.command_uuid
+        "SELECT q.state, c.request_type, c.correlation_id FROM command_queue q JOIN commands c ON c.uuid = q.command_uuid
          WHERE q.enrollment_id = $1 AND q.command_uuid = $2 FOR UPDATE OF q",
     )
     .bind(id.as_str())
@@ -122,7 +123,7 @@ pub async fn state_for_update(conn: &mut PgConnection, id: &EnrollmentId, comman
     .await?;
     row.map(|r| {
         let s: String = r.try_get("state")?;
-        Ok((state(&s)?, r.try_get("request_type")?))
+        Ok((state(&s)?, r.try_get("request_type")?, r.try_get("correlation_id")?))
     })
     .transpose()
 }
@@ -152,13 +153,15 @@ pub struct QueueEntry {
     pub answered_at: Option<OffsetDateTime>,
     /// The report plist; only read when asked for.
     pub result: Option<Vec<u8>>,
+    /// The caller's correlation id, as sent with the command.
+    pub correlation_id: String,
 }
 
 /// Newest first. Page with `before`: the `seq` of the last entry of the previous page.
 pub async fn list(conn: &mut PgConnection, id: &EnrollmentId, limit: i64, before: Option<i64>, include_results: bool) -> Result<Vec<QueueEntry>> {
     let rows = sqlx::query(
-        "SELECT q.seq, q.command_uuid, COALESCE(c.request_type, '') AS request_type, q.state, q.queued_at, q.sent_at,
-                q.answered_at, CASE WHEN $4 THEN q.result END AS result
+        "SELECT q.seq, q.command_uuid, COALESCE(c.request_type, '') AS request_type, COALESCE(c.correlation_id, '') AS correlation_id,
+                q.state, q.queued_at, q.sent_at, q.answered_at, CASE WHEN $4 THEN q.result END AS result
          FROM command_queue q LEFT JOIN commands c ON c.uuid = q.command_uuid
          WHERE q.enrollment_id = $1 AND ($3::bigint IS NULL OR q.seq < $3)
          ORDER BY q.seq DESC LIMIT $2",
@@ -181,6 +184,7 @@ pub async fn list(conn: &mut PgConnection, id: &EnrollmentId, limit: i64, before
                 sent_at: r.try_get("sent_at")?,
                 answered_at: r.try_get("answered_at")?,
                 result: r.try_get("result")?,
+                correlation_id: r.try_get("correlation_id")?,
             })
         })
         .collect()
@@ -265,7 +269,7 @@ pub const SAMPLE: i64 = 20;
 
 const BULK_SQL: &str = "
 WITH c AS (
-    INSERT INTO commands (uuid, request_type, payload) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+    INSERT INTO commands (uuid, request_type, payload, correlation_id) VALUES ($1, $2, $3, $9) ON CONFLICT DO NOTHING
 ), known AS (
     __KNOWN__
 ), ok AS (
@@ -317,6 +321,7 @@ pub async fn enqueue_bulk_ids(conn: &mut PgConnection, cmd: &Command, ids: &[Enr
         .bind(&app.supervised_on)
         .bind(SAMPLE)
         .bind(strs(ids))
+        .bind(&cmd.correlation_id)
         .fetch_one(conn)
         .await?;
     let unknown: Vec<String> = row.try_get("unknown_ids")?;
@@ -338,6 +343,7 @@ pub async fn enqueue_bulk_group(conn: &mut PgConnection, cmd: &Command, group_id
         .bind(&app.supervised_on)
         .bind(SAMPLE)
         .bind(group_id)
+        .bind(&cmd.correlation_id)
         .fetch_one(conn)
         .await?;
     outcome_of(&row, Vec::new(), 0)

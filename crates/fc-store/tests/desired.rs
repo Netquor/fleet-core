@@ -229,7 +229,7 @@ async fn commands_are_queued_for_many_in_one_statement_and_a_waiting_sync_is_not
     let mut c = conn(&pool).await;
     let p = uniq("eq");
     let ids = enrollments(&pool, &format!("{p}-"), 5).await;
-    let dm = |u: &str| fc_domain::Command { uuid: u.into(), request_type: "DeclarativeManagement".into(), payload: b"dm".to_vec(), queries: vec![] };
+    let dm = |u: &str| fc_domain::Command { uuid: u.into(), request_type: "DeclarativeManagement".into(), payload: b"dm".to_vec(), queries: vec![], correlation_id: String::new() };
     let (u1, u2) = (format!("{p}-u1"), format!("{p}-u2"));
     let pairs: Vec<(String, String, bool)> = ids.iter().map(|i| (i.clone(), u1.clone(), true)).collect();
     let queued = desired::enqueue_many(&mut c, &[dm(&u1)], &pairs).await.unwrap();

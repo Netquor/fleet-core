@@ -28,6 +28,8 @@ pub struct TypedRequest {
     /// Queue the command without waking the devices.
     pub no_push: bool,
     pub idempotency_key: Option<String>,
+    /// The caller's reason for the command, stored with it and echoed on its result.
+    pub correlation_id: String,
     /// Who asked (the `X-Actor` header): recorded in the event.
     pub actor: String,
 }
@@ -114,7 +116,7 @@ impl App {
             built = with_unlock_token(built, t);
         }
         let plist = self.encode_plist(&built.plist(uuid))?;
-        Ok(Command { uuid: uuid.to_owned(), request_type: built.request_type, payload: self.storable_payload(plist, typed.carries_secret()), queries: built.queries })
+        Ok(Command { uuid: uuid.to_owned(), request_type: built.request_type, payload: self.storable_payload(plist, typed.carries_secret()), queries: built.queries, correlation_id: String::new() })
     }
 
     /// Queues a typed command for the enrollments named, or for every member of a group, and wakes them (unless `no_push`),
@@ -176,10 +178,11 @@ impl App {
 
         let outcome = if req.command.needs_unlock_token() {
             let CommandTarget::Enrollments(ids) = &req.target else { unreachable!("checked above") };
-            self.enqueue_with_unlock_tokens(&mut tx, &req.command, ids, req.no_push, &request_type).await?
+            self.enqueue_with_unlock_tokens(&mut tx, &req.command, ids, req.no_push, &request_type, &req.correlation_id).await?
         } else {
             let uuid = random_uuid();
-            let command = self.make_command(&req.command, &uuid, None)?;
+            let mut command = self.make_command(&req.command, &uuid, None)?;
+            command.correlation_id = req.correlation_id.clone();
             let wake = !req.no_push;
             let r = match &req.target {
                 CommandTarget::Enrollments(ids) => commands::enqueue_bulk_ids(&mut tx, &command, ids, &applicability, wake).await?,
@@ -225,7 +228,7 @@ impl App {
 
     /// `ClearPasscode`: one command for each device, each with that device's own unlock token. The tokens are sealed in the
     /// database, so they are read and opened here, and the commands go in with the one statement `desired::enqueue_many` is.
-    async fn enqueue_with_unlock_tokens(&self, tx: &mut sqlx::PgConnection, typed: &TypedCommand, ids: &[EnrollmentId], no_push: bool, request_type: &str) -> Result<TypedOutcome> {
+    async fn enqueue_with_unlock_tokens(&self, tx: &mut sqlx::PgConnection, typed: &TypedCommand, ids: &[EnrollmentId], no_push: bool, request_type: &str, correlation: &str) -> Result<TypedOutcome> {
         let mut wanted: Vec<EnrollmentId> = ids.to_vec();
         wanted.sort();
         wanted.dedup();
@@ -241,7 +244,9 @@ impl App {
                 continue;
             };
             let uuid = random_uuid();
-            cmds.push(self.make_command(typed, &uuid, Some(&token))?);
+            let mut command = self.make_command(typed, &uuid, Some(&token))?;
+            command.correlation_id = correlation.to_owned();
+            cmds.push(command);
             pairs.push((id.0.clone(), uuid, false));
         }
         let queued = desired::enqueue_many(tx, &cmds, &pairs).await?;

@@ -521,6 +521,24 @@ pub static DEFINITIONS: &[SettingDef] = &[
     ),
     SettingDef::text("push.apns_url", "https://api.push.apple.com", "The APNs endpoint wake-ups are sent to. A change applies to the next wake-up.")
         .starting_with(&["https://", "http://"]),
+    SettingDef::boolean(
+        "inventory.enabled",
+        false,
+        "Whether the engine keeps device inventory fresh by sending the inventory commands (DeviceInformation, SecurityInfo, \
+         ProfileList, InstalledApplicationList, CertificateList) when a device's answer is older than \
+         inventory.refresh_after_seconds. Off until a deployment turns it on, so an upgrade does not start sending commands \
+         by itself. A product that reads the answers from the event feed does not need to send them.",
+    ),
+    SettingDef::seconds(
+        "inventory.refresh_after_seconds",
+        86_400,
+        300,
+        2_592_000,
+        "How long a device's inventory answer stays fresh. A device whose last answer is older is asked again, unless an \
+         inventory command is still waiting.",
+    ),
+    SettingDef::seconds("inventory.poll_seconds", 60, 5, 3_600, "How often the inventory worker looks for devices whose inventory is due."),
+    SettingDef::int("inventory.batch", 500, 1, 5_000, "Devices the inventory worker queues the inventory commands for in one round."),
     SettingDef::seconds("housekeeping.interval_seconds", 3600, 10, 86_400, "How often one instance creates and drops event partitions and prunes old idempotency keys."),
     SettingDef::int("idempotency.retention_days", 7, 1, 365, "How many days a management call's idempotency key is remembered."),
     SettingDef::choice(
@@ -603,6 +621,14 @@ pub struct Settings {
     pub push_poll_interval: Duration,
     /// `push.repush_after_seconds`; zero means the sweeper is off.
     pub push_repush_after: Duration,
+    /// `inventory.enabled`
+    pub inventory_enabled: bool,
+    /// `inventory.refresh_after_seconds`
+    pub inventory_refresh_after: Duration,
+    /// `inventory.poll_seconds`
+    pub inventory_poll: Duration,
+    /// `inventory.batch`
+    pub inventory_batch: i64,
     /// `housekeeping.interval_seconds`
     pub housekeeping_interval: Duration,
     /// `idempotency.retention_days`
@@ -674,6 +700,10 @@ impl Settings {
                 None => cfg.push_poll_interval,
             },
             push_repush_after: dur("push.repush_after_seconds", Duration::from_secs(3600), 1),
+            inventory_enabled: values["inventory.enabled"].as_bool().unwrap_or(false),
+            inventory_refresh_after: dur("inventory.refresh_after_seconds", Duration::from_secs(86_400), 1),
+            inventory_poll: dur("inventory.poll_seconds", Duration::from_secs(60), 1),
+            inventory_batch: int("inventory.batch"),
             housekeeping_interval: dur("housekeeping.interval_seconds", cfg.housekeeping_interval, 1),
             idempotency_retention: dur("idempotency.retention_days", cfg.idempotency_retention, 86_400),
             device_db_wait: Duration::from_millis(int("device.db_wait_ms").max(1) as u64),

@@ -88,8 +88,21 @@ pub(crate) fn queued_command(e: QueueEntry) -> pb::QueuedCommand {
         sent_at: ts_opt(e.sent_at),
         answered_at: ts_opt(e.answered_at),
         result: e.result.unwrap_or_default(),
+        correlation_id: e.correlation_id,
         ..Default::default()
     }
+}
+
+/// A field of the event's small JSON facts as text (`""` when absent).
+fn payload_text(payload: &serde_json::Value, key: &str) -> String {
+    payload.get(key).and_then(serde_json::Value::as_str).unwrap_or_default().to_owned()
+}
+
+/// A field of the event's small JSON facts as JSON text (`""` when absent). The typed result, the typed error and the
+/// enrollment origin are already JSON in the payload; the wire carries them as their JSON so a consumer does not have to
+/// know which keys of the payload hold them.
+fn payload_json(payload: &serde_json::Value, key: &str) -> String {
+    payload.get(key).map(serde_json::Value::to_string).unwrap_or_default()
 }
 
 pub(crate) fn event(e: StoredEvent) -> pb::Event {
@@ -100,6 +113,12 @@ pub(crate) fn event(e: StoredEvent) -> pb::Event {
         at: ts_opt(Some(e.at)),
         payload_json: e.payload.to_string(),
         raw: e.raw.unwrap_or_default(),
+        request_type: payload_text(&e.payload, "request_type"),
+        correlation_id: payload_text(&e.payload, "correlation_id"),
+        result_json: payload_json(&e.payload, "result"),
+        error_json: payload_json(&e.payload, "error"),
+        origin_json: payload_json(&e.payload, "origin"),
+        last_seen_at: e.payload.get("last_seen_at").and_then(serde_json::Value::as_i64).map(|s| Timestamp::from_unix(s, 0)).into(),
         ..Default::default()
     }
 }
@@ -188,6 +207,41 @@ mod tests {
         assert_eq!(connect_err(AppError::NotFound("x".into())).code, ErrorCode::NotFound);
         assert_eq!(connect_err(AppError::Invalid("x".into())).code, ErrorCode::InvalidArgument);
         assert_eq!(connect_err(AppError::Unauthorized("x".into())).code, ErrorCode::PermissionDenied);
+    }
+
+    #[test]
+    fn an_event_exposes_the_commands_answer_without_the_payload() {
+        let e = StoredEvent {
+            shard: 0,
+            timeline: 1,
+            txid: 7,
+            seq: 3,
+            kind: fc_domain::EventKind::CommandResult,
+            enrollment_id: EnrollmentId("A".into()),
+            payload: serde_json::json!({
+                "command_uuid": "C", "status": "Acknowledged", "request_type": "DeviceInformation",
+                "correlation_id": "inventory", "result": {"type": "device_information", "responses": {"OSVersion": "18.2"}},
+                "last_seen_at": 1_700_000_000_i64,
+            }),
+            raw: Some(b"plist".to_vec()),
+            at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let p = event(e);
+        assert_eq!((p.request_type.as_str(), p.correlation_id.as_str()), ("DeviceInformation", "inventory"));
+        assert!(p.result_json.contains("\"OSVersion\":\"18.2\""));
+        assert!(p.error_json.is_empty());
+        assert_eq!(p.last_seen_at.as_option().map(|t| t.seconds), Some(1_700_000_000));
+        assert_eq!(p.raw, b"plist".to_vec());
+
+        let e = StoredEvent {
+            shard: 0, timeline: 1, txid: 8, seq: 1, kind: fc_domain::EventKind::CommandResult,
+            enrollment_id: EnrollmentId("A".into()),
+            payload: serde_json::json!({"request_type": "InstallProfile", "error": "Unable to find the item."}),
+            raw: None, at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let p = event(e);
+        assert_eq!(p.error_json, "\"Unable to find the item.\"");
+        assert!(p.result_json.is_empty() && p.last_seen_at.is_unset());
     }
 
     #[test]

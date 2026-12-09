@@ -107,7 +107,7 @@ async fn one_command_for_a_hundred_thousand_enrollments_and_ten_thousand_workflo
     let ids: Vec<EnrollmentId> = sqlx::query_scalar::<_, String>("SELECT id FROM enrollments WHERE id LIKE 'scale-%' ORDER BY id").fetch_all(&pool).await.unwrap().into_iter().map(EnrollmentId).collect();
     let t = Instant::now();
     let before = statements();
-    let out = app.enqueue_typed(TypedRequest { command: TypedCommand::SecurityInfo, target: CommandTarget::Enrollments(ids), no_push: false, idempotency_key: None, actor: "scale".into() }).await.unwrap();
+    let out = app.enqueue_typed(TypedRequest { command: TypedCommand::SecurityInfo, target: CommandTarget::Enrollments(ids), no_push: false, idempotency_key: None, correlation_id: String::new(), actor: "scale".into() }).await.unwrap();
     let by_ids = t.elapsed().as_secs_f64();
     println!("queued SecurityInfo for {} enrollments by a list of ids: {by_ids:.2} s ({:.0} a second), {} statements, queued {}", n, n as f64 / by_ids, statements() - before, out.queued);
     assert_eq!(out.queued as usize, n);
@@ -115,7 +115,7 @@ async fn one_command_for_a_hundred_thousand_enrollments_and_ten_thousand_workflo
     // Another, by group: no list crosses the wire.
     let t = Instant::now();
     let before = statements();
-    let out = app.enqueue_typed(TypedRequest { command: TypedCommand::ProfileList { managed_only: false }, target: CommandTarget::Group(g.id.clone()), no_push: false, idempotency_key: None, actor: "scale".into() }).await.unwrap();
+    let out = app.enqueue_typed(TypedRequest { command: TypedCommand::ProfileList { managed_only: false }, target: CommandTarget::Group(g.id.clone()), no_push: false, idempotency_key: None, correlation_id: String::new(), actor: "scale".into() }).await.unwrap();
     let by_group = t.elapsed().as_secs_f64();
     println!("queued ProfileList for a group of {} enrollments: {by_group:.2} s ({:.0} a second), {} statements, queued {}", n, n as f64 / by_group, statements() - before, out.queued);
     assert_eq!(out.queued as usize, n);

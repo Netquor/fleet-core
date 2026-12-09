@@ -12,6 +12,9 @@ pub struct Command {
     /// For `DeviceInformation`: the names in `Queries`, so a restricted enrollment can be refused what it may not be
     /// asked. Empty for every other command, and not stored.
     pub queries: Vec<String>,
+    /// The caller's reason for the command (for example `inventory` or `deployment:<id>`), opaque to the engine. Stored
+    /// with the command and echoed on its result so a consumer does not need a second table to know why it was sent.
+    pub correlation_id: String,
 }
 
 /// What a stored payload starts with when the command holds a secret (a PIN, a password) and the plist after it is sealed.

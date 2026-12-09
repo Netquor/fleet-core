@@ -43,7 +43,7 @@ async fn queued_come_before_not_now_and_not_now_can_be_skipped() {
         q::enqueue(&mut c, cmd, std::slice::from_ref(&d)).await.unwrap();
     }
     // The device answered NotNow to the oldest.
-    assert_eq!(q::state_for_update(&mut c, &d, &a.uuid).await.unwrap(), Some((QueueState::Queued, "DeviceInformation".into())));
+    assert_eq!(q::state_for_update(&mut c, &d, &a.uuid).await.unwrap(), Some((QueueState::Queued, "DeviceInformation".into(), String::new())));
     assert!(q::finish(&mut c, &d, &a.uuid, QueueState::NotNow, b"nn").await.unwrap());
 
     assert_eq!(q::next(&mut c, &d, true).await.unwrap(), Some(b.clone()));
@@ -244,4 +244,25 @@ async fn a_device_report_is_never_held_up_by_the_flush_beyond_a_short_bound() {
         tx.commit().await.unwrap();
     }
     flush.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commands_correlation_is_stored_and_echoed_on_the_queue() {
+    let pool = pool().await;
+    let mut c = pool.acquire().await.unwrap();
+    let d = id(&uniq("corr"));
+    seed(&pool, std::slice::from_ref(&d)).await;
+    let mut cmd = command(&uniq("cmd"));
+    cmd.correlation_id = "inventory".into();
+    q::enqueue(&mut c, &cmd, std::slice::from_ref(&d)).await.unwrap();
+
+    let next = q::next(&mut c, &d, true).await.unwrap().unwrap();
+    assert_eq!((next.uuid.as_str(), next.correlation_id.as_str()), (cmd.uuid.as_str(), "inventory"));
+    let (_, _, correlation) = q::state_for_update(&mut c, &d, &cmd.uuid).await.unwrap().unwrap();
+    assert_eq!(correlation, "inventory");
+    let listed = q::list(&mut c, &d, 10, None, false).await.unwrap();
+    assert_eq!(listed[0].correlation_id, "inventory");
+    q::finish(&mut c, &d, &cmd.uuid, QueueState::Acknowledged, b"ok").await.unwrap();
+    let listed = q::list(&mut c, &d, 10, None, false).await.unwrap();
+    assert_eq!(listed[0].correlation_id, "inventory", "it stays with the answered command");
 }

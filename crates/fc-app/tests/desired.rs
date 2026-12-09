@@ -1175,3 +1175,55 @@ async fn the_application_listings_page_filter_and_span_blueprints() {
         assert!(props.values().all(|v| v["type"] == "string"));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dynamic_groups_members_follow_its_rule_and_the_facts() {
+    let r = rig().await;
+    let mac = "ds-dyn-mac";
+    let phone = "ds-dyn-phone";
+    r.device(mac, "Mac14,3", "15.1").await;
+    r.device(phone, "iPhone15,2", "17.0").await;
+    // Only these two carry this serial prefix, so the rule sees no device another test left behind.
+    for (id, serial) in [(mac, "DYN-MAC"), (phone, "DYN-PHONE")] {
+        sqlx::query("UPDATE enrollments SET serial_number = $2 WHERE id = $1").bind(id).bind(serial).execute(&r.pool).await.unwrap();
+    }
+    let g = r
+        .app
+        .create_group_with_id(
+            None,
+            "Macs",
+            "",
+            GroupKind::Dynamic,
+            "",
+            Some(json!({"all": [{"field": "platform", "op": "eq", "value": "macOS"}, {"field": "serial", "op": "prefix", "value": "DYN-"}]})),
+            "test",
+        )
+        .await
+        .unwrap();
+    // The rule is worked out for every device when the group is created.
+    r.app.reconcile_until_idle().await.unwrap();
+    assert_eq!(r.app.list_group_members(&g.id, None, 100).await.unwrap(), vec![mac.to_owned()]);
+
+    // The engine owns a dynamic group's membership.
+    assert!(matches!(r.app.change_group_members(&g.id, &[phone.to_owned()], &[], "test").await, Err(AppError::Conflict(_))));
+    // A dynamic group needs a rule and no external_ref.
+    assert!(matches!(r.app.create_group("No rule", "", GroupKind::Dynamic, "", "test").await, Err(AppError::Invalid(_))));
+    assert!(matches!(r.app.create_group("With ref", "", GroupKind::Dynamic, "fleet:x", "test").await, Err(AppError::Invalid(_))));
+
+    // The phone becomes a Mac in the engine's facts: it joins on the next recompute.
+    r.app.set_enrollment_facts(&eid(phone), Some("macOS"), None, Some("17.0"), Some("Mac14,3")).await.unwrap();
+    r.app.groups_until_idle().await.unwrap();
+    let mut members = r.app.list_group_members(&g.id, None, 100).await.unwrap();
+    members.sort();
+    let mut want = vec![mac.to_owned(), phone.to_owned()];
+    want.sort();
+    assert_eq!(members, want);
+
+    // Changing the rule moves membership too.
+    r.app
+        .update_group_with_rule(&g.id, "Macs", "", "", Some(json!({"all": [{"field": "serial", "op": "prefix", "value": "DYN-"}, {"field": "os_version", "op": "gte", "value": "17.0"}]})), "test")
+        .await
+        .unwrap();
+    r.app.reconcile_until_idle().await.unwrap();
+    assert_eq!(r.app.list_group_members(&g.id, None, 100).await.unwrap(), vec![phone.to_owned()]);
+}

@@ -47,6 +47,8 @@ pub enum Target {
     BlueprintEnrollments { id: String },
     /// Every device channel.
     All,
+    /// Every device channel, to work out dynamic group membership again (a rule changed).
+    GroupRules,
 }
 
 impl Target {
@@ -55,6 +57,7 @@ impl Target {
             Self::Group { id } => ("group", id),
             Self::BlueprintEnrollments { id } => ("blueprint_enrollments", id),
             Self::All => ("all", ""),
+            Self::GroupRules => ("group_rules", ""),
         }
     }
 }
@@ -112,14 +115,14 @@ fn dm_command(app: &App, uuid: &str) -> Result<Command> {
         .into_iter()
         .collect(),
     );
-    Ok(Command { uuid: uuid.into(), request_type: "DeclarativeManagement".into(), payload: app.encode_plist(&dict)?, queries: Vec::new() })
+    Ok(Command { uuid: uuid.into(), request_type: "DeclarativeManagement".into(), payload: app.encode_plist(&dict)?, queries: Vec::new(), correlation_id: "reconcile".into() })
 }
 
 fn classic_command(app: &App, uuid: &str, request_type: &str, extra: BTreeMap<String, Plist>) -> Result<Command> {
     let mut command = extra;
     command.insert("RequestType".into(), Plist::String(request_type.into()));
     let dict = Plist::Dict([("CommandUUID".to_string(), Plist::String(uuid.into())), ("Command".to_string(), Plist::Dict(command))].into_iter().collect());
-    Ok(Command { uuid: uuid.into(), request_type: request_type.into(), payload: app.encode_plist(&dict)?, queries: Vec::new() })
+    Ok(Command { uuid: uuid.into(), request_type: request_type.into(), payload: app.encode_plist(&dict)?, queries: Vec::new(), correlation_id: "reconcile".into() })
 }
 
 impl App {
@@ -514,7 +517,13 @@ impl App {
             let _ = tx.rollback().await;
             return Ok(Step::Done);
         };
-        let out = self.reconcile_ids(&mut tx, &ids, job.epoch, job.retry_failed, cache).await?;
+        // A rule change works out group membership only; the devices whose membership moved are marked for a reconcile.
+        let out = if matches!(target, Target::GroupRules) {
+            let r = self.recompute_groups_for(&mut tx, &ids).await?;
+            BatchOutcome { looked_at: ids.len(), changed: r.changed_devices, ..Default::default() }
+        } else {
+            self.reconcile_ids(&mut tx, &ids, job.epoch, job.retry_failed, cache).await?
+        };
         let p = Progress { target_index: idx as i32, cursor: last.clone(), processed: ids.len() as i64, changed: out.changed as i64, commands: out.commands as i64 };
         if !store::job_progress(&mut tx, job.id, holder, lease, &p).await? {
             let _ = tx.rollback().await;
@@ -666,6 +675,9 @@ impl App {
             model: model.filter(|m| !m.is_empty()).map(str::to_owned),
             supervised,
         };
+        // A device's name, serial number and kind also change on Authenticate: any of them can move it in or out of a
+        // dynamic group, so the rules are worked out again for it whether or not the facts below changed.
+        fc_store::groups::mark_recompute(tx, &[id.to_owned()]).await?;
         if facts == store::FactsUpdate::default() {
             // A device whose facts are not known yet may still be in a blueprint's scope: a rule that tests nothing it
             // knows can match it, so it is looked at when a scope exists.
@@ -704,6 +716,7 @@ impl App {
         let changed = store::set_facts(&mut tx, id.as_str(), &facts).await?;
         if changed {
             store::mark_dirty_if_managed(&mut tx, &[id.as_str().to_owned()]).await?;
+            fc_store::groups::mark_recompute(&mut tx, &[id.as_str().to_owned()]).await?;
         }
         tx.commit().await?;
         if changed {

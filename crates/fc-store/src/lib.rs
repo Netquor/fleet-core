@@ -24,6 +24,7 @@ pub mod health;
 pub mod idempotency;
 pub mod import;
 pub mod instances;
+pub mod inventory;
 pub mod leases;
 pub mod links;
 pub mod notify;

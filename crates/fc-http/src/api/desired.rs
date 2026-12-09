@@ -37,6 +37,7 @@ fn group(g: &Group) -> pb::Group {
         kind: match g.kind {
             GroupKind::Static => pb::GroupKind::GROUP_KIND_STATIC,
             GroupKind::Computed => pb::GroupKind::GROUP_KIND_COMPUTED,
+            GroupKind::Dynamic => pb::GroupKind::GROUP_KIND_DYNAMIC,
         }
         .into(),
         external_ref: g.external_ref.clone(),
@@ -78,6 +79,7 @@ impl pb::GroupService for Groups {
         let req = request.to_owned_message();
         let kind = match req.kind.as_known() {
             Some(pb::GroupKind::GROUP_KIND_COMPUTED) => GroupKind::Computed,
+            Some(pb::GroupKind::GROUP_KIND_DYNAMIC) => GroupKind::Dynamic,
             Some(pb::GroupKind::GROUP_KIND_STATIC) | Some(pb::GroupKind::GROUP_KIND_UNSPECIFIED) => GroupKind::Static,
             None => return Err(ConnectError::invalid_argument("kind is not one this API knows")),
         };

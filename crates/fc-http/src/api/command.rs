@@ -25,7 +25,7 @@ impl CommandService for Commands {
         }
         let key = (!req.idempotency_key.is_empty()).then_some(req.idempotency_key.as_str());
         let ids = ids(req.enrollment_ids);
-        let command = Command { uuid: uuid.clone(), request_type: request_type.clone(), payload: req.command, queries: info.queries };
+        let command = Command { uuid: uuid.clone(), request_type: request_type.clone(), payload: req.command, queries: info.queries, correlation_id: req.correlation_id };
         let out = self.0.app.enqueue(command, &ids, req.no_push, key).await.map_err(connect_err)?;
         Response::ok(EnqueueResponse {
             command_uuid: uuid,
@@ -89,7 +89,7 @@ impl CommandService for Commands {
         let out = self
             .0
             .app
-            .enqueue_typed(fc_app::TypedRequest { command, target, no_push: req.no_push, idempotency_key: key, actor: super::settings::actor(&_ctx) })
+            .enqueue_typed(fc_app::TypedRequest { command, target, no_push: req.no_push, idempotency_key: key, correlation_id: req.correlation_id, actor: super::settings::actor(&_ctx) })
             .await
             .map_err(connect_err)?;
         let n = |v: i64| u64::try_from(v).unwrap_or_default();

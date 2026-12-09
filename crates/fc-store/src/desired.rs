@@ -387,7 +387,7 @@ pub async fn expand(conn: &mut PgConnection, kind: &str, id: &str, after: &str, 
     let sql = match kind {
         "group" => "SELECT enrollment_id FROM group_members WHERE group_id = $1 AND enrollment_id > $2 ORDER BY enrollment_id LIMIT $3",
         "blueprint_enrollments" => "SELECT target_id FROM assignments WHERE blueprint_id = $1 AND target_kind = 'enrollment' AND target_id > $2 ORDER BY target_id LIMIT $3",
-        "all" => "SELECT id FROM enrollments WHERE parent_id IS NULL AND $1::text = $1::text AND id > $2 ORDER BY id LIMIT $3",
+        "all" | "group_rules" => "SELECT id FROM enrollments WHERE parent_id IS NULL AND $1::text = $1::text AND id > $2 ORDER BY id LIMIT $3",
         other => return Err(StoreError::Corrupt(format!("reconcile target kind {other:?}"))),
     };
     Ok(sqlx::query_scalar(sql).bind(id).bind(after).bind(limit).fetch_all(conn).await?)
@@ -671,12 +671,13 @@ pub async fn enqueue_many(conn: &mut PgConnection, commands: &[Command], pairs: 
     let uuids: Vec<&str> = commands.iter().map(|c| c.uuid.as_str()).collect();
     let types: Vec<&str> = commands.iter().map(|c| c.request_type.as_str()).collect();
     let payloads: Vec<&[u8]> = commands.iter().map(|c| c.payload.as_slice()).collect();
+    let correlations: Vec<&str> = commands.iter().map(|c| c.correlation_id.as_str()).collect();
     let ids: Vec<&str> = pairs.iter().map(|p| p.0.as_str()).collect();
     let cmd: Vec<&str> = pairs.iter().map(|p| p.1.as_str()).collect();
     let coalesce: Vec<bool> = pairs.iter().map(|p| p.2).collect();
     let queued: Vec<String> = sqlx::query_scalar(
-        "WITH c AS (INSERT INTO commands (uuid, request_type, payload)
-                    SELECT * FROM unnest($1::text[], $2::text[], $3::bytea[]) ORDER BY 1 ON CONFLICT DO NOTHING),
+        "WITH c AS (INSERT INTO commands (uuid, request_type, payload, correlation_id)
+                    SELECT * FROM unnest($1::text[], $2::text[], $3::bytea[], $7::text[]) ORDER BY 1 ON CONFLICT DO NOTHING),
               want AS (SELECT DISTINCT t.id, t.uuid, t.merge_dm FROM unnest($4::text[], $5::text[], $6::bool[]) AS t(id, uuid, merge_dm)),
               ins AS (INSERT INTO command_queue (enrollment_id, command_uuid)
                       SELECT w.id, w.uuid FROM want w JOIN enrollments e ON e.id = w.id
@@ -693,6 +694,7 @@ pub async fn enqueue_many(conn: &mut PgConnection, commands: &[Command], pairs: 
     .bind(ids)
     .bind(cmd)
     .bind(coalesce)
+    .bind(correlations)
     .fetch_all(conn)
     .await?;
     Ok(queued.into_iter().map(EnrollmentId).collect())

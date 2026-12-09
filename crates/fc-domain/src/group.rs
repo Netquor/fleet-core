@@ -1,6 +1,6 @@
-//! Groups: named sets of enrollments. Membership is data: fleetcore stores it and acts on it, and does not evaluate
-//! queries over inventory it does not own. A group the product computes (a smart group) is pushed in as membership
-//! changes, through the same calls as a hand-kept one; `kind` only says who is expected to keep it.
+//! Groups: named sets of enrollments. Membership is data: fleetcore stores it and acts on it. A group the product
+//! computes is pushed in as membership changes; a dynamic group's rule is evaluated by fleetcore over the facts it
+//! holds (see `rule.rs`). `kind` says who keeps the membership.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -17,6 +17,9 @@ pub enum GroupKind {
     Static,
     /// Computed by a product, which pushes the membership: `external_ref` names the group there.
     Computed,
+    /// Computed by fleetcore from the group's rule over the facts it holds. Membership follows the rule; a manual
+    /// membership change is refused.
+    Dynamic,
 }
 
 impl GroupKind {
@@ -24,6 +27,7 @@ impl GroupKind {
         match self {
             Self::Static => "static",
             Self::Computed => "computed",
+            Self::Dynamic => "dynamic",
         }
     }
 
@@ -31,6 +35,7 @@ impl GroupKind {
         match s {
             "static" => Some(Self::Static),
             "computed" => Some(Self::Computed),
+            "dynamic" => Some(Self::Dynamic),
             _ => None,
         }
     }
@@ -104,7 +109,7 @@ mod tests {
     fn a_change_may_not_add_and_remove_the_same_id() {
         assert_eq!(check_change(&v(&["a", "b"]), &v(&["c"])).unwrap(), (v(&["a", "b"]), v(&["c"])));
         assert!(check_change(&v(&["a", "b"]), &v(&["b"])).unwrap_err().contains("both"));
-        for k in [GroupKind::Static, GroupKind::Computed] {
+        for k in [GroupKind::Static, GroupKind::Computed, GroupKind::Dynamic] {
             assert_eq!(GroupKind::parse(k.as_str()), Some(k));
         }
         assert_eq!(GroupKind::parse("x"), None);

@@ -603,7 +603,7 @@ async fn housekeeping_ages_out_what_acme_leaves_behind() {
 // ---------------------------------------------------------------------------------------------------------------
 
 fn cmd(uuid: &str, rt: &str, queries: &[&str]) -> Command {
-    Command { uuid: uuid.into(), request_type: rt.into(), payload: format!("plist-{uuid}").into_bytes(), queries: queries.iter().map(|q| (*q).to_owned()).collect() }
+    Command { uuid: uuid.into(), request_type: rt.into(), payload: format!("plist-{uuid}").into_bytes(), queries: queries.iter().map(|q| (*q).to_owned()).collect(), correlation_id: String::new() }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

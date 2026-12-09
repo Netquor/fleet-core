@@ -87,6 +87,7 @@ impl App {
             self.note_facts(&mut tx, device, write.model.as_deref(), write.os_version.as_deref(), None).await?;
         }
         let mut payload = json!({
+            "last_seen_at": self.inner.clock.now().unix_timestamp(),
             "declarations": statuses.len(), "valid": valid, "invalid": invalid, "full": report.full_report,
             "status_items": report.items.keys().collect::<Vec<_>>(),
             "invalid_declarations": statuses.iter().filter(|s| s.valid == Validity::Invalid).map(|s| json!({"identifier": s.identifier, "reasons": ddm::reason_text(&s.reasons)})).collect::<Vec<_>>(),
